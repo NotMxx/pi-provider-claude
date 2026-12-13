@@ -1,7 +1,7 @@
 // The extension as pi loads it, with a fake `pi` that records what is registered and a fake UI context. The binary is
 // the scripted fake behind a wrapper that answers `--version` with the pin; nothing downloads or signs in for real.
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { normalizeContext, type AssistantMessageEvent, type Message, type Provider } from '@earendil-works/pi-ai';
@@ -13,6 +13,7 @@ import { scratch } from './fixtures/scratch.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 15_000 }, fn);
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-claude.mjs');
+const FAKE_RUN = join(import.meta.dirname, 'fixtures', 'fake-claude-run.mjs');
 // Opus 5.5 first: pi (and Gentle Shell's subagents without a route) takes the first model when none is set.
 const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'];
 
@@ -20,6 +21,7 @@ const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5
 function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[] } = {}) {
   const providers: Provider[] = [];
   const commands = new Map<string, any>();
+  const tools = new Map<string, any>();
   const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
   const shown: { notify: [string, string?][]; confirm: [string, string][]; input: string[] } = { notify: [], confirm: [], input: [] };
   const confirms = [...(ui.confirm ?? [])];
@@ -37,11 +39,29 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
   const pi: any = {
     registerProvider: (p: Provider) => providers.push(p),
     registerCommand: (name: string, options: unknown) => commands.set(name, options),
+    registerTool: (tool: any) => tools.set(tool.name, tool),
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
   createExtension({ paths })(pi);
   const emit = async (event: string) => { for (const h of handlers.get(event) ?? []) await h({ type: event }, ctx); };
-  return { providers, commands, handlers, shown, ctx, emit, setSession: (id: string) => { sessionId = id; } };
+  /** Runs a registered tool as pi's agent loop would. */
+  const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
+  return { providers, commands, tools, handlers, shown, ctx, emit, callTool, setSession: (id: string) => { sessionId = id; } };
+}
+
+/**
+ * The web tools' stand-in (fake-claude-run.mjs) as the installed pinned binary, signed in, behaving as `mode`. Its copy
+ * sits in its own folder, where it records each run in `record.json`.
+ */
+function installWeb(paths: DataPaths, mode: string) {
+  const dir = scratch('ppc-ext-web-');
+  copyFileSync(FAKE_RUN, join(dir, 'claude.mjs'));
+  writeFileSync(join(dir, 'mode'), mode);
+  mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
+  writeFileSync(binaryPath(paths), `#!/bin/sh\nif [ "$1" = --version ]; then echo "${CLAUDE_CODE_VERSION} (Claude Code)"; exit 0; fi\nexec "${process.execPath}" "${join(dir, 'claude.mjs')}" "$@"\n`, { mode: 0o700 });
+  mkdirSync(paths.configDir, { recursive: true });
+  writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
+  return { ran: () => existsSync(join(dir, 'record.json')), record: () => JSON.parse(readFileSync(join(dir, 'record.json'), 'utf8')), reset: () => rmSync(join(dir, 'record.json'), { force: true }) };
 }
 
 /** The scripted fake as the installed pinned binary, signed in, following `script`. */
@@ -77,6 +97,7 @@ test('the extension registers the claude-subscription provider with the plugin\'
   }
   assert.deepEqual([...pi.commands.keys()], ['claude-login', 'claude-logout', 'claude-status', 'claude-context', 'claude-extra-usage']);
   assert.deepEqual(pi.commands.get('claude-extra-usage').getArgumentCompletions('a').map((c: any) => c.value), ['ask', 'allow', 'allow-session']);
+  assert.deepEqual([...pi.tools.keys()], ['claude_web_search', 'claude_web_fetch']);
   assert.deepEqual([...pi.handlers.keys()].sort(), ['agent_start', 'session_shutdown', 'session_start']);
   assert.equal(existsSync(paths.data), false, 'loading writes nothing');
 });
@@ -163,4 +184,75 @@ test('commands print through pi\'s notifications and ask through its dialogs; a 
   assert.match(pi.shown.confirm[0]![1], /^Claude Code 2\.1\.311 needs a one-time download of about 127 MB \(280 MB on disk\)\. Download it now\?$/);
   assert.deepEqual(pi.shown.notify.at(-1), ['Sign-in cancelled; nothing was downloaded.', 'info']);
   assert.equal(existsSync(paths.binDir), false);
+});
+
+test('the web tools say what they use and take a query, or a URL and an optional question', () => {
+  const pi = load(dataPaths(join(scratch('ppc-ext-'), 'data')));
+  const search = pi.tools.get('claude_web_search');
+  const fetch = pi.tools.get('claude_web_fetch');
+  assert.match(search.description, /Claude Code's WebSearch/);
+  assert.match(search.description, /Claude subscription/);
+  assert.match(fetch.description, /Claude Code's WebFetch/);
+  assert.deepEqual(search.parameters.required, ['query']);
+  assert.deepEqual(Object.keys(fetch.parameters.properties).sort(), ['question', 'url']);
+  assert.deepEqual(fetch.parameters.required, ['url']);
+});
+
+test('a web tool without the binary tells the owner to run /claude-login, and downloads nothing', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const pi = load(paths);
+  await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), /is not installed for pi-provider-claude\. Run \/claude-login/);
+  assert.equal(existsSync(paths.binDir), false);
+});
+
+test('claude_web_search answers the results as a list, with the results in details, from one Claude Code run on Haiku', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'search-results');
+  const out = await load(paths).callTool('claude_web_search', { query: 'node lts' });
+  assert.deepEqual(out.content, [{ type: 'text', text: '1. Node.js 24\n   https://nodejs.org/24\n   LTS' }]);
+  assert.deepEqual(out.details, { results: [{ title: 'Node.js 24', url: 'https://nodejs.org/24', snippet: 'LTS' }] });
+  const seen = fake.record();
+  assert.equal(seen.argv[seen.argv.indexOf('--model') + 1], 'claude-haiku-5-5');
+  assert.equal(seen.argv[seen.argv.indexOf('--tools') + 1], 'WebSearch');
+  assert.equal(seen.input, 'Search the web once for: node lts');
+});
+
+test('claude_web_fetch answers the page text from WebFetch', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'fetched');
+  const out = await load(paths).callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  assert.deepEqual(out.content, [{ type: 'text', text: 'the page text' }]);
+});
+
+test('extra usage, ask (default): a billed web request asks pi\'s UI; a no stops it, and the session\'s later requests and turns stop before Claude Code', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  const pi = load(paths, { confirm: [false] });
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), { name: 'ClaudeRunError', message: /^Claude Code billing: .*not accepted for this session/ });
+  assert.equal(pi.shown.confirm.length, 1);
+  assert.equal(pi.shown.confirm[0]![0], 'Claude Extra Usage');
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), /not accepted for this session/);
+  assert.equal(fake.ran(), false, 'a declined session does not reach Claude Code again');
+  const r = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.match(r.msg.errorMessage!, /not accepted for this session/, 'the provider honours the web tool\'s no');
+  assert.equal(pi.shown.confirm.length, 1, 'asked once');
+});
+
+test('extra usage, ask: a yes holds for the session and warns; strict stops a billed web request without asking', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'billed');
+  const pi = load(paths, { confirm: [true] });
+  const out = await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  assert.deepEqual(out.content, [{ type: 'text', text: 'the answer' }]);
+  assert.deepEqual(pi.shown.notify.at(-1), [EXTRA_USAGE_WARNING, 'warning']);
+  await pi.callTool('claude_web_fetch', { url: 'https://example.com/b' });
+  assert.equal(pi.shown.confirm.length, 1, 'the yes holds for this session');
+
+  const strictPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(strictPaths, 'billed');
+  writeFileSync(join(strictPaths.data, 'settings.json'), JSON.stringify({ extraUsage: 'strict' }));
+  const strict = load(strictPaths, { confirm: [true] });
+  await assert.rejects(strict.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  assert.equal(strict.shown.confirm.length, 0);
 });

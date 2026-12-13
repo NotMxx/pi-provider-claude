@@ -25,9 +25,15 @@ import {
   type ToolCall, type TranscriptContext,
 } from '@earendil-works/pi-ai';
 import { claudeEnv, PROVIDER_ID, type DataPaths } from '../env.ts';
+import {
+  classifiedMessage, declinedMessage, EXTRA_USAGE_REJECTION, guardExtraUsage, limitMessage, billedToExtraUsage,
+  type ExtraUsageHooks, type RateLimitInfo,
+} from '../billing.ts';
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { ClaudeProcess, type McpTool, type ToolResult } from './claude-process.ts';
 import { TOOL_PREFIX, fingerprint, sessionFile, systemKey, systemReminder, toAnthropic, toolId, type Message } from './history.ts';
+
+export { ASK_QUESTION, EXTRA_USAGE_WARNING, type ExtraUsageHooks } from '../billing.ts';
 
 export interface ServiceOptions {
   paths: DataPaths;
@@ -54,22 +60,6 @@ export interface ServiceOptions {
 }
 
 /**
- * The owner's side of the usage-credit guard. `ask` returns whether the owner accepts Extra Usage for the session (false
- * when no one can be asked); `warn` shows a turn billed to Extra Usage; `allowed` holds the sessions the owner accepted
- * it for, in memory only, so a new session or a restart asks again.
- */
-export interface ExtraUsageHooks {
-  ask?: (session: string, message: string, signal?: AbortSignal) => Promise<boolean>;
-  warn?: (message: string) => void;
-  allowed?: Set<string>;
-  /**
-   * The sessions whose owner said no (or could not be asked): their next turns stop before anything reaches Claude
-   * Code, so a host retrying on another model (Gentle Shell's fallback) is not billed again. Cleared by allow-session.
-   */
-  declined?: Set<string>;
-}
-
-/**
  * A tool call's arguments from Claude's JSON text: an object is kept, empty text is `{}`, and anything else is `{}`
  * with the reason. pi-ai has `parseToolCallArguments` for this, but pi 1.2.0 does not give it to extensions.
  */
@@ -88,55 +78,6 @@ export interface ClaudeService {
   streamSimple(model: Model<string>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream;
   close(): Promise<void>;
 }
-
-/** How Claude Code names its limit windows (`rateLimitType`), as the owner reads them. */
-const WINDOWS: Record<string, string> = {
-  five_hour: '5-hour', seven_day: 'weekly', seven_day_opus: 'weekly Opus', seven_day_sonnet: 'weekly Sonnet',
-  seven_day_overage_included: 'weekly', overage: 'extra usage',
-};
-
-type RateLimitInfo = { status?: string; rateLimitType?: string; resetsAt?: number; isUsingOverage?: boolean; overageInUse?: boolean };
-
-/**
- * The error a turn ends with when the plan limit is reached: the window, and when it resets in local time. It says
- * "usage limit", which Gentle Shell's subagents read as quota and answer with their fallback model.
- */
-function limitMessage(info: RateLimitInfo): string {
-  const window = info.rateLimitType ? WINDOWS[info.rateLimitType] : undefined;
-  let text = `Claude subscription usage limit reached${window ? ` (${window} window)` : ''}`;
-  if (typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt)) {
-    // Seconds since the epoch; a value already in milliseconds is taken as it is.
-    const at = new Date(info.resetsAt < 1e12 ? info.resetsAt * 1000 : info.resetsAt);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    text += `; it resets at ${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
-  }
-  return `${text}.`;
-}
-
-// The usage-credit guard. Claude Code's `isUsingOverage` is set only when a plan window is used up and overage is
-// allowed; Anthropic's third-party Extra Usage billing shows only as `overageInUse` (the
-// `anthropic-ratelimit-unified-overage-in-use` header, with `rateLimitType: "overage"`), so any of them counts. The
-// `extraUsage` setting decides what happens (strict, ask, allow). Every message says "billing", which pi does not retry.
-const billedToExtraUsage = (info: RateLimitInfo) =>
-  info.overageInUse === true || info.isUsingOverage === true || (info.rateLimitType === 'overage' && info.status !== 'rejected');
-
-const BILLED = 'Claude Code billing: this request was billed to Extra Usage (usage credits), not your Claude plan.';
-export const EXTRA_USAGE_WARNING = 'Claude Code billing: this turn is billed to Extra Usage (usage credits), not your Claude plan.';
-const strictMessage = () =>
-  `${BILLED} The turn was stopped so no more requests are billed (extra usage: strict). Turn Extra Usage off at ` +
-  'claude.ai/settings/usage, or change the mode with /claude-extra-usage ask or /claude-extra-usage allow.';
-const declinedMessage = () =>
-  `${BILLED} The turn was stopped: Extra Usage was not accepted for this session (extra usage: ask). To accept it for this ` +
-  'session only, run /claude-extra-usage allow-session and try again.';
-export const ASK_QUESTION = `${BILLED} Continue this pi session on Extra Usage? A yes holds for this session only.`;
-
-/** Anthropic's refusal to bill a request it classified as Extra Usage. */
-const EXTRA_USAGE_REJECTION = /out of extra usage|third-party apps now draw from your extra usage|draws? from your usage credits/i;
-
-const classifiedMessage = (original: string) =>
-  'Claude Code billing: Anthropic classified this request as Extra Usage (not plan usage) and refused it, since Extra Usage is ' +
-  'off or used up. The wording of the system prompt can cause this; try /claude-context on (keep Claude Code\'s own system ' +
-  `prompt) or change pi's system prompt. Original error: ${original}`;
 
 /** pi's thinking level as Claude Code's effort, through the model's thinking-level map; none is no thinking. */
 function effortOf(model: Model<string>, level?: string): string | undefined {
@@ -360,21 +301,6 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   }
 
   /** Reads one API response from the process and streams it into `output` as pi-ai's events. */
-  /** What the `extraUsage` setting says for a turn billed to Extra Usage: go on (with a warning) or throw. */
-  async function guardExtraUsage(current: ClaudeSettings, session: string, signal?: AbortSignal) {
-    const hooks = options.extraUsage ?? {};
-    if (current.extraUsage === 'strict') throw new Error(strictMessage());
-    if (current.extraUsage === 'ask' && !hooks.allowed?.has(session)) {
-      // Claude Code keeps streaming while the owner decides; its events wait in the queue.
-      const yes = await (hooks.ask?.(session, ASK_QUESTION, signal) ?? Promise.resolve(false)).catch(() => false);
-      // A turn aborted while the owner decided ends aborted, and a late yes allows nothing.
-      signal?.throwIfAborted();
-      if (!yes) { hooks.declined?.add(session); throw new Error(declinedMessage()); }
-      hooks.allowed?.add(session);
-    }
-    hooks.warn?.(EXTRA_USAGE_WARNING);
-  }
-
   async function consume(proc: ClaudeProcess, model: Model<string>, output: AssistantMessage, stream: AssistantMessageEventStream,
     opts: SimpleStreamOptions, current: ClaudeSettings, session: string): Promise<void> {
     const signal = opts.signal;
@@ -408,7 +334,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         if (e.type === 'rate_limit_event') {
           const info: RateLimitInfo = e.rate_limit_info ?? {};
           if (billedToExtraUsage(info)) {
-            await guardExtraUsage(current, session, signal);
+            await guardExtraUsage(options.extraUsage ?? {}, current, session, signal);
             signal?.throwIfAborted();
           }
           limit = info.status === 'rejected' ? info : undefined;

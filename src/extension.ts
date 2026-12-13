@@ -1,15 +1,21 @@
-// The pi extension: registers the `claude-subscription` provider and the `/claude-*` commands. Nothing starts when it
-// loads: the warm Claude Code processes start with the first turn and close with the session, and the pinned binary is
-// downloaded only from `/claude-login`, after the owner says yes.
+// The pi extension: registers the `claude-subscription` provider, the `claude_web_search` and `claude_web_fetch` tools and
+// the `/claude-*` commands. Nothing starts when it loads: the warm Claude Code processes start with the first turn and
+// close with the session, a web tool runs one Claude Code process per call, and the pinned binary is downloaded only
+// from `/claude-login`, after the owner says yes.
 import { createProvider, type Provider, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
 import { signInState } from './account.ts';
+import { declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
 import { installedBinary, PINNED } from './binary.ts';
 import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
 import { MODELS } from './models.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
-import { EXTRA_USAGE_MODES } from './settings.ts';
+import { EXTRA_USAGE_MODES, readClaudeSettings } from './settings.ts';
+import { formatResults } from './web/prompts.ts';
+import { claudeRunner } from './web/run.ts';
+import { webRequests, type WebOptions } from './web/web.ts';
 
 export interface ExtensionOptions {
   /** The data folder's paths (default: `dataPaths()`, read when the extension loads). */
@@ -52,30 +58,29 @@ export function createExtension(options: ExtensionOptions = {}) {
     pi.on('session_start', remember);
     pi.on('agent_start', remember);
 
-    let service: ClaudeService | undefined;
-    const open = () => service ??= openClaudeService({
-      paths,
-      binary: () => usableBinary(paths),
-      extraUsage: {
-        allowed,
-        declined,
-        async ask(_session, message, signal) {
-          try {
-            // The dialog closes when the turn is aborted.
-            return latest?.hasUI ? await latest.ui.confirm('Claude Extra Usage', message, signal ? { signal } : undefined) : false;
-          } catch {
-            return false; // a context of a session that was replaced
-          }
-        },
-        warn(message) {
-          // A warning notification in pi's UI; stderr without one (print mode), where pi shows no notifications.
-          try {
-            if (latest?.hasUI) { latest.ui.notify(message, 'warning'); return; }
-          } catch { /* a replaced session's context */ }
-          process.stderr.write(`${message}\n`);
-        },
+    // The usage-credit guard's side in pi, one for the provider and the web tools: a session's yes or no holds for both.
+    const extraUsage: ExtraUsageHooks = {
+      allowed,
+      declined,
+      async ask(_session, message, signal) {
+        try {
+          // The dialog closes when the turn is aborted.
+          return latest?.hasUI ? await latest.ui.confirm('Claude Extra Usage', message, signal ? { signal } : undefined) : false;
+        } catch {
+          return false; // a context of a session that was replaced
+        }
       },
-    });
+      warn(message) {
+        // A warning notification in pi's UI; stderr without one (print mode), where pi shows no notifications.
+        try {
+          if (latest?.hasUI) { latest.ui.notify(message, 'warning'); return; }
+        } catch { /* a replaced session's context */ }
+        process.stderr.write(`${message}\n`);
+      },
+    };
+
+    let service: ClaudeService | undefined;
+    const open = () => service ??= openClaudeService({ paths, binary: () => usableBinary(paths), extraUsage });
     pi.on('session_shutdown', async () => {
       const closing = service;
       service = undefined;
@@ -94,6 +99,44 @@ export function createExtension(options: ExtensionOptions = {}) {
       api: { stream: streamSimple, streamSimple },
     });
     pi.registerProvider(provider);
+
+    // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
+    // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
+    const web = webRequests(claudeRunner(paths, () => usableBinary(paths)));
+    const webOptions = (ctx: ExtensionContext, signal: AbortSignal | undefined): WebOptions => {
+      latest = ctx;
+      const session = ctx.sessionManager.getSessionId();
+      const current = readClaudeSettings(paths.data);
+      if (current.extraUsage === 'ask' && declined.has(session) && !allowed.has(session)) throw new Error(declinedMessage());
+      return { signal, onBilled: (s) => guardExtraUsage(extraUsage, current, session, s) };
+    };
+    pi.registerTool({
+      name: 'claude_web_search',
+      label: 'Claude web search',
+      description: 'Search the web with Claude Code\'s WebSearch, on your Claude subscription (one Claude Haiku turn on the plan per ' +
+        'call). Returns up to 8 results, each with title, URL and snippet. Read a result with claude_web_fetch.',
+      promptSnippet: 'Search the web through Claude Code\'s WebSearch on the Claude subscription',
+      parameters: Type.Object({ query: Type.String({ description: 'What to search for' }) }),
+      async execute(_id, params, signal, _onUpdate, ctx) {
+        const results = await web.search(params.query, webOptions(ctx, signal));
+        return { content: [{ type: 'text', text: formatResults(results) }], details: { results } };
+      },
+    });
+    pi.registerTool({
+      name: 'claude_web_fetch',
+      label: 'Claude web fetch',
+      description: 'Read a web page with Claude Code\'s WebFetch, on your Claude subscription (one Claude Haiku turn on the plan per ' +
+        'call), and answer a question about it, or give its text when there is none. The page is treated as untrusted data.',
+      promptSnippet: 'Read a web page through Claude Code\'s WebFetch on the Claude subscription',
+      parameters: Type.Object({
+        url: Type.String({ description: 'The http or https URL of the page' }),
+        question: Type.Optional(Type.String({ description: 'What to find out from the page; omit for the page\'s text' })),
+      }),
+      async execute(_id, params, signal, _onUpdate, ctx) {
+        const text = await web.fetch(params.url, params.question, webOptions(ctx, signal));
+        return { content: [{ type: 'text', text }], details: {} };
+      },
+    });
 
     const completions: Partial<Record<CommandName, readonly string[]>> = {
       'claude-context': ['on', 'off'],

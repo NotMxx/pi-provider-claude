@@ -1,0 +1,139 @@
+// One Claude Code run for the web tools, from sottile-plugin-claude's `src/web/run.ts`: the pinned binary, signed in with
+// the owner's subscription in the extension's own config folder, answers one prompt with only the tools named
+// (`WebSearch`, `WebFetch`, or none), in a private throwaway folder under `tmpDir`, and is stopped at the time cap.
+// Nothing else of Claude Code is on: no settings, MCP servers, memory, skills or session file.
+//
+// Unlike Sottile's, it reads Claude Code's events as they come, so a request billed to Extra Usage reaches the same
+// usage-credit guard as a conversation turn (see billing.ts) while it runs, and a refusal stops it at once.
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { billedToExtraUsage, classifiedMessage, EXTRA_USAGE_REJECTION, limitMessage, type RateLimitInfo } from '../billing.ts';
+import { claudeEnv, type DataPaths } from '../env.ts';
+
+export interface ClaudeRun {
+  prompt: string;
+  system: string;
+  model: string;
+  /** Claude Code's own tools to allow, comma-separated; empty for none. */
+  tools?: string;
+  /** A tool the run must have called, or its answer is refused (an answer from memory is not a search). */
+  requireTool?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /**
+   * Called once when Claude Code reports the request is billed to Extra Usage; it throws to stop the run. The run waits
+   * for it before answering, even when Claude Code finished first.
+   */
+  onBilled?: (signal?: AbortSignal) => Promise<void>;
+}
+
+/** `limit`: the plan's usage limit or a rate limit; `billing`: Extra Usage refused; `failed`: anything else. */
+export class ClaudeRunError extends Error {
+  override name = 'ClaudeRunError';
+  readonly kind: 'limit' | 'billing' | 'failed';
+  constructor(kind: 'limit' | 'billing' | 'failed', message: string) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+export type RunClaude = (run: ClaudeRun) => Promise<string>;
+
+/** What Claude Code says when a request hit a usage or rate limit. */
+export const LIMIT = /usage limit|rate limit|rate_limit|overloaded|quota|429/i;
+
+const MAX_OUTPUT = 2 * 1024 * 1024;
+
+type Event = { type?: string; rate_limit_info?: RateLimitInfo; message?: { content?: { type?: string; name?: string }[] }; is_error?: boolean; result?: unknown; subtype?: string };
+
+/** A runner on the extension's Claude Code; `binary` gives its path, or throws why it cannot (it never downloads). */
+export function claudeRunner(paths: DataPaths, binary: () => Promise<string>): RunClaude {
+  return async (run) => {
+    let file: string;
+    try {
+      file = await binary();
+    } catch (error) {
+      throw new ClaudeRunError('failed', `Claude Code is not available (${(error as Error).message})`);
+    }
+    const tools = run.tools ?? '';
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--tools', tools, ...(tools ? ['--allowedTools', tools] : []),
+      '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--no-chrome',
+      '--model', run.model, '--system-prompt', run.system];
+    const env = claudeEnv(paths);
+    await mkdir(paths.tmpDir, { recursive: true, mode: 0o700 });
+    const cwd = await mkdtemp(join(paths.tmpDir, 'web-')); // mode 0700
+    const events: Event[] = [];
+    let stderr = '';
+    try {
+      await new Promise<void>((resolve, reject) => {
+        // Its own process group, so a stop also ends anything Claude Code started.
+        const child = spawn(file, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+        let pending = '';
+        let size = 0;
+        let settled = false;
+        let guarded: Promise<void> = Promise.resolve();
+        let billed = false;
+        const finish = (error?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          run.signal?.removeEventListener('abort', onAbort);
+          try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* already gone, or never started */ }
+          if (error) reject(error); else resolve();
+        };
+        // A stop settles at once: a helper holding the pipes open must not keep the run waiting.
+        const stop = (error: Error) => finish(error);
+        const timer = setTimeout(() => stop(new ClaudeRunError('failed', 'Claude Code took too long')), run.timeoutMs ?? 60_000);
+        const onAbort = () => stop(new ClaudeRunError('failed', 'cancelled'));
+        run.signal?.addEventListener('abort', onAbort, { once: true });
+        if (run.signal?.aborted) onAbort();
+        const onLine = (line: string) => {
+          let e: Event;
+          try { e = JSON.parse(line); } catch { return; }
+          events.push(e);
+          if (e?.type === 'rate_limit_event' && !billed && run.onBilled && billedToExtraUsage(e.rate_limit_info ?? {})) {
+            billed = true;
+            // Claude Code keeps going while the guard (and the owner) decides; a refusal stops it.
+            guarded = run.onBilled(run.signal).catch((error: Error) => stop(new ClaudeRunError('billing', error.message)));
+          }
+        };
+        child.stdout.setEncoding('utf8').on('data', (d: string) => {
+          size += d.length;
+          if (size > MAX_OUTPUT) return stop(new ClaudeRunError('failed', 'Claude Code wrote too much'));
+          const lines = (pending + d).split('\n');
+          pending = lines.pop()!;
+          for (const line of lines) onLine(line);
+        });
+        child.stderr.setEncoding('utf8').on('data', (d: string) => { stderr = (stderr + d).slice(-2000); });
+        child.stdin.on('error', () => { /* reported through the exit */ });
+        child.on('error', (error) => finish(new ClaudeRunError('failed', `Claude Code could not start (${(error as NodeJS.ErrnoException).code ?? error.name})`)));
+        child.on('close', (code) => {
+          if (pending) onLine(pending);
+          pending = '';
+          if (code !== 0 && !events.some((e) => e?.type === 'result')) {
+            return finish(new ClaudeRunError(LIMIT.test(stderr) ? 'limit' : 'failed', `Claude Code exited with ${code}`));
+          }
+          void guarded.then(() => finish());
+        });
+        child.stdin.end(run.prompt);
+      });
+      // The last event is the result. Tool calls come in the assistant events.
+      const result = events.findLast((e) => e?.type === 'result');
+      if (!result) throw new ClaudeRunError('failed', 'Claude Code gave no result');
+      const used = events.flatMap((e) => (e?.type === 'assistant' ? (e.message?.content ?? []) : []))
+        .filter((b) => b?.type === 'tool_use' || b?.type === 'server_tool_use').map((b) => b.name);
+      if (result.is_error || typeof result.result !== 'string') {
+        const limit = events.findLast((e) => e?.type === 'rate_limit_event' && e.rate_limit_info?.status === 'rejected')?.rate_limit_info;
+        if (limit) throw new ClaudeRunError('limit', limitMessage(limit));
+        const text = String(result.result ?? result.subtype ?? '');
+        if (EXTRA_USAGE_REJECTION.test(text)) throw new ClaudeRunError('billing', classifiedMessage(text));
+        throw new ClaudeRunError(LIMIT.test(text) ? 'limit' : 'failed', `Claude Code failed (${result.subtype ?? 'error'})`);
+      }
+      if (run.requireTool && !used.includes(run.requireTool)) throw new ClaudeRunError('failed', `Claude Code answered without using ${run.requireTool}`);
+      return result.result;
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  };
+}

@@ -1,0 +1,64 @@
+#!/usr/bin/env node
+// A stand-in `claude` for the web tools' one-shot runner (src/web/run.ts), from sottile-plugin-claude. It records its arguments, environment, folder and stdin into
+// `record.json` next to itself, then behaves as the `mode` file next to itself says. Tests copy it into a scratch
+// folder, so each copy has its own record and mode.
+import { spawn } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const here = import.meta.dirname;
+let input = '';
+process.stdin.on('data', (d) => { input += d; });
+process.stdin.on('end', () => {
+  writeFileSync(join(here, 'record.json'), JSON.stringify({ argv: process.argv.slice(2), env: process.env, cwd: process.cwd(), input }));
+  const mode = readFileSync(join(here, 'mode'), 'utf8');
+  const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
+  if (mode === 'hang') return setTimeout(() => {}, 60_000);
+  out({ type: 'system', subtype: 'init' });
+  const rateLimit = (info) => out({ type: 'rate_limit_event', rate_limit_info: info });
+  // Uses the tool it was allowed (`--tools`), as the real one does when asked to search or fetch.
+  const argv = process.argv.slice(2);
+  const allowed = argv[argv.indexOf('--tools') + 1];
+  const useTool = () => { if (allowed) out({ type: 'assistant', message: { content: [{ type: 'server_tool_use', name: allowed, input: {} }] } }); };
+  if (mode === 'search-results') {
+    useTool();
+    return out({ type: 'result', is_error: false, result: `Results:\n${JSON.stringify([{ title: 'Node.js 24', url: 'https://nodejs.org/24', snippet: 'LTS' }])}` });
+  }
+  if (mode === 'fetched') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text' }); }
+  // Billed to Extra Usage as Claude Code reports Anthropic's third-party billing, then (after a pause) an answer.
+  if (mode === 'billed' || mode === 'billed-hang') {
+    rateLimit({ status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false });
+    if (mode === 'billed-hang') return setTimeout(() => {}, 60_000);
+    useTool();
+    return setTimeout(() => out({ type: 'result', is_error: false, result: 'the answer' }), 300);
+  }
+  if (mode === 'plan') {
+    rateLimit({ status: 'allowed', isUsingOverage: false });
+    useTool();
+    return out({ type: 'result', is_error: false, result: 'the answer' });
+  }
+  if (mode === 'rejected') {
+    rateLimit({ status: 'rejected', rateLimitType: 'five_hour' });
+    return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
+  }
+  if (mode === 'classified') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Third-party apps now draw from your extra usage.' });
+  if (mode === 'limit') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
+  if (mode === 'error') return out({ type: 'result', is_error: true, subtype: 'error_during_execution', result: 'something broke' });
+  if (mode === 'searched') {
+    out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'WebSearch', input: {} }] } });
+    return out({ type: 'result', is_error: false, result: 'found' });
+  }
+  if (mode === 'crash') { process.stderr.write('boom'); process.exit(3); }
+  if (mode === 'partial-limit') { process.stdout.write('not json'); process.stderr.write('Rate limit exceeded'); process.exit(1); }
+  if (mode === 'flood') {
+    const line = `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'x'.repeat(64 * 1024) }] } })}\n`;
+    for (let i = 0; i < 64; i++) process.stdout.write(line);
+    return setTimeout(() => {}, 60_000);
+  }
+  if (mode === 'helper') {
+    const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' });
+    writeFileSync(join(here, 'helper.pid'), String(helper.pid));
+    return setTimeout(() => {}, 60_000);
+  }
+  out({ type: 'result', is_error: false, result: 'the answer' });
+});
