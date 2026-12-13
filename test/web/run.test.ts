@@ -140,3 +140,10 @@ test('the plan limit names its window and says "usage limit"; Anthropic refusing
   await assert.rejects((await fakeClaude('classified')).run({ prompt: 'p', system: 's', model: 'm' }),
     kind('billing', /^Claude Code billing: Anthropic classified this request as Extra Usage/));
 });
+
+test('a Claude Code that exits while the guard decides still ends with the guard\'s refusal', async () => {
+  const fake = await fakeClaude('billed-crash');
+  await assert.rejects(fake.run({ prompt: 'p', system: 's', model: 'm', onBilled: async () => { await new Promise((r) => setTimeout(r, 300)); throw new Error('Claude Code billing: no'); } }),
+    kind('billing', /^Claude Code billing: no$/));
+  assert.deepEqual(await leftIn(fake.paths.tmpDir), []);
+});

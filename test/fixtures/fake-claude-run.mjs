@@ -26,9 +26,10 @@ process.stdin.on('end', () => {
   }
   if (mode === 'fetched') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text' }); }
   // Billed to Extra Usage as Claude Code reports Anthropic's third-party billing, then (after a pause) an answer.
-  if (mode === 'billed' || mode === 'billed-hang') {
+  if (mode === 'billed' || mode === 'billed-hang' || mode === 'billed-crash') {
     rateLimit({ status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false });
     if (mode === 'billed-hang') return setTimeout(() => {}, 60_000);
+    if (mode === 'billed-crash') process.exit(3);
     useTool();
     return setTimeout(() => out({ type: 'result', is_error: false, result: 'the answer' }), 300);
   }
