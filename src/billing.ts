@@ -53,10 +53,10 @@ const BILLED = 'Claude Code billing: this request was billed to Extra Usage (usa
 export const EXTRA_USAGE_WARNING = 'Claude Code billing: this turn is billed to Extra Usage (usage credits), not your Claude plan.';
 const strictMessage = () =>
   `${BILLED} The turn was stopped so no more requests are billed (extra usage: strict). Turn Extra Usage off at ` +
-  'claude.ai/settings/usage, or change the mode with /claude-extra-usage ask or /claude-extra-usage allow.';
+  'claude.ai/settings/usage, or change the mode to ask or allow with /claude-settings.';
 export const declinedMessage = () =>
   `${BILLED} The turn was stopped: Extra Usage was not accepted for this session (extra usage: ask). To accept it for this ` +
-  'session only, run /claude-extra-usage allow-session and try again.';
+  'session only, choose allow-session under Extra usage in /claude-settings and try again.';
 export const ASK_QUESTION = `${BILLED} Continue this pi session on Extra Usage? A yes holds for this session only.`;
 
 /** Anthropic's refusal to bill a request it classified as Extra Usage. */
@@ -64,8 +64,8 @@ export const EXTRA_USAGE_REJECTION = /out of extra usage|third-party apps now dr
 
 export const classifiedMessage = (original: string) =>
   'Claude Code billing: Anthropic classified this request as Extra Usage (not plan usage) and refused it, since Extra Usage is ' +
-  'off or used up. The wording of the system prompt can cause this; try /claude-context on (keep Claude Code\'s own system ' +
-  `prompt) or change pi's system prompt. Original error: ${original}`;
+  'off or used up. The wording of the system prompt can cause this; try turning Claude Code context on in /claude-settings (keep ' +
+  `Claude Code's own system prompt) or change pi's system prompt. Original error: ${original}`;
 
 /**
  * What the `extraUsage` setting says for a request billed to Extra Usage: go on (with a warning) or throw. Shared by

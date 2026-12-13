@@ -38,7 +38,7 @@ Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11
 - Run `/claude-login` once inside Gentle Shell. It keeps its data in `~/.gentle-shell/agent/pi-provider-claude`, separate from pi's.
 - Subagents with no model route use Opus 5.5. Set a default model, or a subagent `default_model`, to use another.
 - A reached plan limit says "usage limit", which Gentle Shell reads as quota and may answer with its fallback model. The 5-hour and weekly limits cover every model of the subscription, so point fallback chains at another provider; only a per-model limit (such as the weekly Opus one) is worth a fallback within `claude-subscription`.
-- A subagent has no UI, so it cannot answer the Extra Usage question. In `ask` mode a subagent turn billed to Extra Usage fails (Gentle Shell treats it as quota and may fall back), unless the parent has a UI or the mode is `allow`. Once a session declines, its later turns stop before reaching Claude Code, on any model, so a fallback is not billed again; `/claude-extra-usage allow-session` or a new mode clears it.
+- A subagent has no UI, so it cannot answer the Extra Usage question. In `ask` mode a subagent turn billed to Extra Usage fails (Gentle Shell treats it as quota and may fall back), unless the parent has a UI or the mode is `allow`. Once a session declines, its later turns stop before reaching Claude Code, on any model, so a fallback is not billed again; allow-session or a new mode in `/claude-settings` clears it.
 
 ## Commands
 
@@ -47,17 +47,15 @@ Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11
 | `/claude-login` | Downloads the pinned Claude Code after you say yes, then signs you in to your Claude subscription |
 | `/claude-logout` | Signs out and removes the extension's Claude Code login |
 | `/claude-status` | Shows Claude Code's version, whether you are signed in, the settings and the data folder |
-| `/claude-context [on\|off]` | Shows or sets the Claude Code context switch (default off) |
-| `/claude-extra-usage [strict\|ask\|allow\|allow-session]` | Shows or sets what a turn billed to Extra Usage does (default ask) |
-| `/claude-web [on\|off]` | Shows, or turns on or off, the web tools below (default on) |
+| `/claude-settings` | A menu of the settings with their values: Claude Code context (default off), Extra usage (default ask) and Web tools (default on) |
 
-Settings apply from the next Claude turn.
+In `/claude-settings`, choose a setting, then its value: it is saved and the menu comes back with the new value, until Done or Escape. Extra usage also offers allow-session, which accepts Extra Usage for the current pi session only and saves nothing. Context and Extra usage apply from the next Claude turn, the web tools at once. Without a UI (print mode), `/claude-settings` prints the settings.
 
 ## Web tools
 
 The extension also gives pi two tools, whatever model the session runs on. Each call runs Claude Code once, on Claude Haiku 5.5, with only that one tool allowed, in an empty throwaway folder, and is stopped after 90 seconds. **Each call is a Haiku turn on your Claude plan.**
 
-`/claude-web off` hides both tools from the model at once, and every later session and subagent starts without them; `/claude-web on` brings them back. Only these two tools are shown or hidden. With the tools on, a session started without them (`pi --tools`) is left as it is.
+Turning Web tools off in `/claude-settings` hides both tools from the model at once, and every later session and subagent starts without them; turning them on brings them back. Only these two tools are shown or hidden. With the tools on, a session started without them (`pi --tools`) is left as it is.
 
 | Tool | Parameters | What it does |
 |---|---|---|
@@ -72,7 +70,7 @@ The extension also gives pi two tools, whatever model the session runs on. Each 
 
 ## The Claude Code context switch
 
-Off (the default), pi's system prompt replaces Claude Code's. On (`/claude-context on`), Claude Code keeps its own system prompt and pi's is added after it.
+Off (the default), pi's system prompt replaces Claude Code's. On (in `/claude-settings`), Claude Code keeps its own system prompt and pi's is added after it.
 
 ## System prompt changes and the cache
 
@@ -82,13 +80,13 @@ The system prompt is the start of every request, so changing it loses the prompt
 
 Anthropic can bill a request to Extra Usage (usage credits) instead of your plan: when a plan window is used up and Extra Usage is on, or when it classifies the request as third-party app usage. Claude Code reports this on each response, and the extension acts on it by the `extraUsage` mode:
 
-- `ask` (default): pi warns you and asks whether to continue on Extra Usage. A yes holds for that pi session only, kept in memory: a new session or a restart asks again. A no, or no way to ask (print mode), stops the turn; `/claude-extra-usage allow-session` then accepts it for the current session.
+- `ask` (default): pi warns you and asks whether to continue on Extra Usage. A yes holds for that pi session only, kept in memory: a new session or a restart asks again. A no, or no way to ask (print mode), stops the turn; allow-session in `/claude-settings` then accepts it for the current session.
 - `strict`: the turn stops with an error, every time.
 - `allow`: the turn goes on, with a warning notification every time.
 
 The web tools follow the same mode, and share the session's answer: a no to one stops the other's later requests too.
 
-A request Anthropic refuses as "out of extra usage" without a plan limit having been reached was classified as Extra Usage. The error says so; the wording of the system prompt can cause it, and `/claude-context on` may help. A reached plan limit ends the turn with its window and when it resets.
+A request Anthropic refuses as "out of extra usage" without a plan limit having been reached was classified as Extra Usage. The error says so; the wording of the system prompt can cause it, and turning Claude Code context on in `/claude-settings` may help. A reached plan limit ends the turn with its window and when it resets.
 
 ## Where data lives
 

@@ -12,7 +12,7 @@ import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
 import { MODELS } from './models.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
-import { EXTRA_USAGE_MODES, readClaudeSettings } from './settings.ts';
+import { readClaudeSettings } from './settings.ts';
 import { formatResults } from './web/prompts.ts';
 import { claudeRunner } from './web/run.ts';
 import { webRequests, type WebOptions } from './web/web.ts';
@@ -44,6 +44,7 @@ export function ownerOf(ctx: ExtensionContext): Owner {
     // Older pi does not know the option and ignores it.
     async ask(question) { return ctx.hasUI ? (await ctx.ui.input(question, undefined, { blockedKind: 'auth' } as Parameters<ExtensionContext['ui']['input']>[2])) ?? null : null; },
     async confirm(question) { return ctx.hasUI ? ctx.ui.confirm('Claude Code download', question.replace(/\s*\(y\/n\)$/, '')) : false; },
+    ...(ctx.hasUI ? { async choose(title: string, options: string[]) { return (await ctx.ui.select(title, options)) ?? null; } } : {}),
   };
 }
 
@@ -63,7 +64,7 @@ export function createExtension(options: ExtensionOptions = {}) {
     pi.on('session_start', remember);
     pi.on('agent_start', remember);
 
-    // `/claude-web on|off`: whether the model sees the web tools. Only this extension's own tools are shown or hidden.
+    // The web tools setting of `/claude-settings`: whether the model sees them. Only this extension's own tools are shown or hidden.
     const showWebTools = (on: boolean) => {
       const active = pi.getActiveTools();
       const next = on ? [...active, ...WEB_TOOLS.filter((n) => !active.includes(n))] : active.filter((n) => !WEB_TOOLS.includes(n));
@@ -160,16 +161,9 @@ export function createExtension(options: ExtensionOptions = {}) {
       },
     });
 
-    const completions: Partial<Record<CommandName, readonly string[]>> = {
-      'claude-context': ['on', 'off'],
-      'claude-extra-usage': [...EXTRA_USAGE_MODES, 'allow-session'],
-      'claude-web': ['on', 'off'],
-    };
     for (const name of Object.keys(COMMANDS) as CommandName[]) {
-      const choices = completions[name];
       pi.registerCommand(name, {
         description: COMMANDS[name].text,
-        ...(choices ? { getArgumentCompletions: (prefix: string) => choices.filter((c) => c.startsWith(prefix.trim())).map((c) => ({ value: c, label: c })) } : {}),
         handler: async (args, ctx) => {
           latest = ctx;
           await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear(), webToolsChanged: showWebTools }, ctx.sessionManager.getSessionId());
