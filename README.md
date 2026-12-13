@@ -12,7 +12,7 @@ Status: early (0.1.0). Linux x64 and arm64, where Claude Code's pinned binary is
 
 ## Install
 
-Supported: pi 0.99.1 or later. Recommended: the newest pi it was tested with, 1.5.2. Checked to load and run a turn with a tool call on 0.99.1, 1.0.0, 1.0.4, 1.1.0, 1.2.0, 1.3.0, 1.4.0 and 1.5.2; CI checks the oldest and the newest on every change (`test/e2e/pi.test.ts`).
+Supported: pi 0.99.1 or later. Recommended: the newest pi it was tested with, 1.10.0. Checked to load and run a turn with a tool call on 0.99.1, 1.0.0, 1.0.4, 1.1.0, 1.2.0, 1.3.0, 1.4.0, 1.5.2 and 1.10.0; CI checks 0.99.1, 1.5.2 (the version its types come from) and 1.10.0 on every change (`test/e2e/pi.test.ts`).
 
 From a local checkout or a git URL:
 
@@ -32,7 +32,7 @@ When no model is set, pi takes the first one, `claude-opus-5-5`.
 
 ## Gentle Shell
 
-Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11, pi 1.4.0): subagents, judges, reviewers, routing, compaction and fallback included.
+Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11, pi 1.4.0): subagents, judges, reviewers, routing, compaction and fallback included. Gentle Shell 5.3.0 (pi 1.10.0) installs it and lists its models; its subagents, compaction and fallback were not checked again on that version.
 
 - Install it as a package, so subagents load it too: `gentle-shell install git:github.com/NotMxx/pi-provider-claude`. An extension passed with `-e` is not passed to subagents.
 - Run `/claude-login` once inside Gentle Shell. It keeps its data in `~/.gentle-shell/agent/pi-provider-claude`, separate from pi's.
