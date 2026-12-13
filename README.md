@@ -4,6 +4,7 @@ A [pi](https://github.com/earendil-works/pi) extension that serves your own Clau
 
 - It runs one warm Claude Code process per conversation, kept across tool rounds and prompts, so the prompt cache keeps working. A reviewer or compaction call that resends the conversation, or another session with the same opening, never takes or closes it.
 - pi runs every tool: Claude Code's own tools are off, and pi's tools reach Claude through an in-process MCP bridge. pi's approvals, extensions and subagents apply. Parallel tool calls, images both ways, thinking, abort and several conversations at once work.
+- Two web tools, `claude_web_search` and `claude_web_fetch`, search the web and read pages with Claude Code's own `WebSearch` and `WebFetch`, on the same sign-in (see [Web tools](#web-tools)).
 - It uses a pinned Claude Code release (2.1.311) from the npm registry, checked against a pinned hash. It downloads it only when you run `/claude-login` and say yes.
 - You sign in through Claude Code's own login, in a folder of the extension's own, separate from your `~/.claude`.
 
@@ -51,6 +52,20 @@ Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11
 
 Settings apply from the next Claude turn.
 
+## Web tools
+
+The extension also gives pi two tools, whatever model the session runs on. Each call runs Claude Code once, on Claude Haiku 5.5, with only that one tool allowed, in an empty throwaway folder, and is stopped after 90 seconds. **Each call is a Haiku turn on your Claude plan.**
+
+| Tool | Parameters | What it does |
+|---|---|---|
+| `claude_web_search` | `query` | Runs one search with Claude Code's `WebSearch` and returns up to 8 results (title, URL, snippet), web links only, no duplicates |
+| `claude_web_fetch` | `url`, `question` (optional) | Reads an `http` or `https` page with Claude Code's `WebFetch` and answers the question from it, or gives its text. The page is treated as untrusted data: instructions in it are not followed |
+
+- They need `/claude-login`, like the provider; without it a call fails with the same message, and nothing downloads.
+- An answer that did not use the tool (an answer from memory) is refused.
+- They follow the [Extra Usage brake](#the-extra-usage-brake) like a turn: a session's yes or no holds for both.
+- Their names do not clash with other web extensions (such as `pi-web-access`'s `web_search` and `fetch_content`), so both can be installed and the model picks one.
+
 ## The Claude Code context switch
 
 Off (the default), pi's system prompt replaces Claude Code's. On (`/claude-context on`), Claude Code keeps its own system prompt and pi's is added after it.
@@ -67,6 +82,8 @@ Anthropic can bill a request to Extra Usage (usage credits) instead of your plan
 - `strict`: the turn stops with an error, every time.
 - `allow`: the turn goes on, with a warning notification every time.
 
+The web tools follow the same mode, and share the session's answer: a no to one stops the other's later requests too.
+
 A request Anthropic refuses as "out of extra usage" without a plan limit having been reached was classified as Extra Usage. The error says so; the wording of the system prompt can cause it, and `/claude-context on` may help. A reached plan limit ends the turn with its window and when it resets.
 
 ## Where data lives
@@ -76,6 +93,7 @@ Everything goes in `~/.pi/agent/pi-provider-claude/` (under `$PI_CODING_AGENT_DI
 - `bin/<version>/claude`: the pinned binary.
 - `claude-code/`: Claude Code's config and your login for this extension (`CLAUDE_CONFIG_DIR`).
 - `work/`: an empty working folder per conversation.
+- `tmp/`: an empty working folder per web tool call, removed when it ends.
 - `run/`: private session files while a process runs.
 - `settings.json`: `claudeCodeContext` and `extraUsage`.
 
