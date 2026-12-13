@@ -22,9 +22,11 @@ process.stdin.on('end', () => {
   const useTool = () => { if (allowed) out({ type: 'assistant', message: { content: [{ type: 'server_tool_use', name: allowed, input: {} }] } }); };
   if (mode === 'search-results') {
     useTool();
-    return out({ type: 'result', is_error: false, result: `Results:\n${JSON.stringify([{ title: 'Node.js 24', url: 'https://nodejs.org/24', snippet: 'LTS' }])}` });
+    return out({ type: 'result', is_error: false, result: `Results:\n${JSON.stringify([{ title: 'Node.js 24', url: 'https://nodejs.org/24', snippet: 'LTS' }])}`, usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 7 } });
   }
-  if (mode === 'fetched') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text' }); }
+  // As Claude Code reports a run's tokens on its result event.
+  const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 7, server_tool_use: { web_search_requests: 1 } };
+  if (mode === 'fetched') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text', usage }); }
   // Billed to Extra Usage as Claude Code reports Anthropic's third-party billing, then (after a pause) an answer.
   if (mode === 'billed' || mode === 'billed-hang' || mode === 'billed-crash') {
     rateLimit({ status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false });

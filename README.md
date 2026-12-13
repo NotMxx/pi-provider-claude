@@ -63,6 +63,7 @@ The extension also gives pi two tools, whatever model the session runs on. Each 
 
 - They need `/claude-login`, like the provider; without it a call fails with the same message, and nothing downloads.
 - An answer that did not use the tool (an answer from memory) is refused.
+- Each call reports the Haiku turn's tokens on its result, so pi counts them in the footer, `/session` and session totals (pi 1.5.2 or later), at no cost, as for a turn on the plan.
 - They follow the [Extra Usage brake](#the-extra-usage-brake) like a turn: a session's yes or no holds for both.
 - Their names do not clash with other web extensions (such as `pi-web-access`'s `web_search` and `fetch_content`), so both can be installed and the model picks one.
 

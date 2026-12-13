@@ -2,7 +2,7 @@
 // the `/claude-*` commands. Nothing starts when it loads: the warm Claude Code processes start with the first turn and
 // close with the session, a web tool runs one Claude Code process per call, and the pinned binary is downloaded only
 // from `/claude-login`, after the owner says yes.
-import { createProvider, type Provider, type SimpleStreamOptions } from '@earendil-works/pi-ai';
+import { createProvider, type Provider, type SimpleStreamOptions, type Usage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { signInState } from './account.ts';
@@ -118,8 +118,10 @@ export function createExtension(options: ExtensionOptions = {}) {
       promptSnippet: 'Search the web through Claude Code\'s WebSearch on the Claude subscription',
       parameters: Type.Object({ query: Type.String({ description: 'What to search for' }) }),
       async execute(_id, params, signal, _onUpdate, ctx) {
-        const results = await web.search(params.query, webOptions(ctx, signal));
-        return { content: [{ type: 'text', text: formatResults(results) }], details: { results } };
+        let usage: Usage | undefined;
+        const results = await web.search(params.query, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } });
+        // `usage` is the Haiku turn the call made: pi counts it in the footer and session totals.
+        return { content: [{ type: 'text', text: formatResults(results) }], details: { results }, ...(usage ? { usage } : {}) };
       },
     });
     pi.registerTool({
@@ -133,8 +135,9 @@ export function createExtension(options: ExtensionOptions = {}) {
         question: Type.Optional(Type.String({ description: 'What to find out from the page; omit for the page\'s text' })),
       }),
       async execute(_id, params, signal, _onUpdate, ctx) {
-        const text = await web.fetch(params.url, params.question, webOptions(ctx, signal));
-        return { content: [{ type: 'text', text }], details: {} };
+        let usage: Usage | undefined;
+        const text = await web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } });
+        return { content: [{ type: 'text', text }], details: {}, ...(usage ? { usage } : {}) };
       },
     });
 
