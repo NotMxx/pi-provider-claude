@@ -103,7 +103,7 @@ test('the extension registers the claude-subscription provider with the plugin\'
   assert.deepEqual(provider!.getModels().map((m) => m.id), PLUGIN_MODELS);
   for (const m of provider!.getModels()) {
     assert.equal(m.provider, PROVIDER_ID);
-    assert.deepEqual([m.contextWindow, m.maxTokens, m.reasoning, m.input], [1_000_000, 128_000, true, ['text', 'image']]);
+    assert.deepEqual([m.contextWindow, m.maxTokens, m.reasoning, m.input], [400_000, 128_000, true, ['text', 'image']], 'pi compacts near 400K by default, as Claude Code does');
     assert.deepEqual(m.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 'a subscription, not per-token billing');
     assert.equal(m.promptCache, undefined, 'no cache warming requests on the plan');
   }
@@ -299,6 +299,24 @@ test('web tools off in /claude-settings hides them at once and in every later se
   assert.deepEqual(next.active, ['read'], 'a new session, or a subagent, starts with them off');
   await pi.commands.get('claude-settings').handler('', pi.ctx);
   assert.deepEqual(pi.active, ['read', 'web_search', 'claude_web_search', 'claude_web_fetch']);
+});
+
+test('context window 1M in /claude-settings registers the provider again with 1M models; a new pi starts with them', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const pi = load(paths, { selects: ['Context window', '1M', 'Done'] });
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.equal(pi.providers.length, 1, 'an unchanged window is not registered again');
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.equal(pi.providers.length, 2);
+  assert.deepEqual(new Set(pi.providers[1]!.getModels().map((m) => m.contextWindow)), new Set([1_000_000]));
+  assert.equal(pi.providers[1]!.id, PROVIDER_ID);
+  const next = load(paths);
+  assert.deepEqual(new Set(next.providers[0]!.getModels().map((m) => m.contextWindow)), new Set([1_000_000]));
+  // A window changed by another pi applies from this one's next session.
+  writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ contextWindow: '400k' }));
+  await pi.emit('session_start', { reason: 'new' });
+  assert.equal(pi.providers.length, 3);
+  assert.deepEqual(new Set(pi.providers[2]!.getModels().map((m) => m.contextWindow)), new Set([400_000]));
 });
 
 test('with the web tools on, a session that left them out (pi --tools) is not changed', async () => {

@@ -8,7 +8,7 @@ import { mkdir, rm } from 'node:fs/promises';
 import { signedIn } from './account.ts';
 import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary } from './binary.ts';
 import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
-import { EXTRA_USAGE_MODES, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ExtraUsageMode } from './settings.ts';
+import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode } from './settings.ts';
 
 export interface Owner {
   print(text: string): Promise<void>;
@@ -29,6 +29,8 @@ export interface CommandDeps {
   extraUsageChanged?: () => void;
   /** Shows or hides the web tools in the running session, after `/claude-settings` saved the setting. */
   webToolsChanged?: (on: boolean) => void;
+  /** Declares the models' new context window to pi, after `/claude-settings` saved it. */
+  contextWindowChanged?: (window: ContextWindow) => void;
 }
 
 /** The commands with what they take, as pi lists them. */
@@ -36,7 +38,7 @@ export const COMMANDS = {
   'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
-  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage and the web tools' },
+  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools and the context window' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
 
@@ -56,13 +58,18 @@ const EXTRA_USAGE: Record<ExtraUsageMode, string> = {
   ask: 'ask (you are warned and asked; a yes holds for that pi session only)',
   allow: 'allow (a turn billed to Extra Usage goes on, with a warning every time)',
 };
+const CONTEXT_WINDOW: Record<ContextWindow, string> = {
+  '400k': '400K (pi compacts the conversation near 400K tokens, Claude Code\'s default)',
+  '1m': '1M (pi compacts the conversation near the models\' full 1M tokens)',
+};
+const WINDOW_LABEL: Record<ContextWindow, string> = { '400k': '400K', '1m': '1M' };
 const ALLOW_SESSION = 'allow-session (accept Extra Usage for this pi session only; the mode is kept)';
 const DONE = 'Done';
 
 /** The settings, one per line, as `/claude-status` and `/claude-settings` show them. */
 function settingsText(settings: ClaudeSettings): string {
   return `Claude Code context: ${settings.claudeCodeContext ? CONTEXT.on : CONTEXT.off}\nExtra usage: ${EXTRA_USAGE[settings.extraUsage]}\n` +
-    `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}`;
+    `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}\nContext window: ${CONTEXT_WINDOW[settings.contextWindow]}`;
 }
 
 // Terminal escape sequences (CSI, OSC, then any other ESC pair), and control or invisible characters besides new lines
@@ -199,6 +206,7 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       `Claude Code context: ${current.claudeCodeContext ? 'on' : 'off'}`,
       `Extra usage: ${current.extraUsage}`,
       `Web tools: ${current.webTools ? 'on' : 'off'}`,
+      `Context window: ${WINDOW_LABEL[current.contextWindow]}`,
       DONE,
     ];
     const picked = menu.indexOf((await choose('Claude settings', menu)) ?? DONE);
@@ -230,6 +238,14 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       await save(paths, { webTools: on });
       deps.webToolsChanged?.(on);
       out.say(`Web tools: ${on ? WEB_TOOLS.on : WEB_TOOLS.off}; it applies now.`);
+    } else if (picked === 3) {
+      const options = CONTEXT_WINDOWS.map((w) => CONTEXT_WINDOW[w]);
+      const value = await choose('Context window', options);
+      if (value === null) continue;
+      const window = CONTEXT_WINDOWS[options.indexOf(value)]!;
+      await save(paths, { contextWindow: window });
+      deps.contextWindowChanged?.(window);
+      out.say(`Context window: ${CONTEXT_WINDOW[window]}; it applies now.`);
     } else {
       return 0;
     }
