@@ -49,7 +49,7 @@ let started;
 let msgN = 0;
 async function respond() {
   const step = nextStep();
-  if (step.crash) { process.stderr.write('fake crash: something broke\n'); process.exit(3); }
+  if (step.crash) { process.stderr.write(typeof step.crash === 'string' ? step.crash : 'fake crash: something broke\n'); process.exit(3); }
   if (step.limit) {
     out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', ...step.limit } });
     out({ type: 'result', subtype: 'success', is_error: true, result: 'Claude AI usage limit reached' });

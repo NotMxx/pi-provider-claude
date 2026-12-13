@@ -17,7 +17,7 @@
 // event Claude Code prints, before it is normalized. The abort signal stops the turn, and only the proxy variables of
 // `options.env` reach Claude Code (see `claudeEnv`).
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   calculateCost, createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, parseStreamingJson,
@@ -77,6 +77,25 @@ export function toolArguments(json: string | undefined): { arguments: ToolCall['
 export interface ClaudeService {
   streamSimple(model: Model<string>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream;
   close(): Promise<void>;
+}
+
+/**
+ * What a turn ends with when Claude Code exits mid-turn. Its error output goes to a private file in the data folder, not
+ * into the message: pi (1.6.0 and later) starts a turn again when the message reads like a transient error ("500",
+ * "rate limit", "internal error"...), and that new request would be another one on the plan, unseen by the owner.
+ */
+function exitMessage(code: unknown, stderr: string, data: string): string {
+  const text = stderr.trim();
+  if (!text) return `claude exited with ${code}`;
+  const file = join(data, 'claude-stderr.log');
+  try {
+    mkdirSync(data, { recursive: true, mode: 0o700 });
+    writeFileSync(file, stderr, { mode: 0o600 });
+    chmodSync(file, 0o600);
+    return `claude exited with ${code}; its last error output is in ${file}`;
+  } catch {
+    return `claude exited with ${code}`;
+  }
 }
 
 /** pi's thinking level as Claude Code's effort, through the model's thinking-level map; none is no thinking. */
@@ -320,7 +339,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       for (;;) {
         const e = await proc.next(signal);
         if (e === undefined) throw new Error('the claude process ended before the response finished');
-        if (e.type === 'exit') throw new Error(`claude exited with ${e.code}: ${String(e.stderr).trim().slice(-500)}`);
+        if (e.type === 'exit') throw new Error(exitMessage(e.code, String(e.stderr ?? ''), paths.data));
         await opts.onProviderStreamEvent?.(e, model);
         // Claude Code keeps streaming into the queue while a hook or the guard is awaited, so an abort meanwhile must
         // end the turn here: the queued events would otherwise finish it as done.

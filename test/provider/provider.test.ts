@@ -7,7 +7,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
-import { normalizeContext, renderSystemMessageUpdate, type AssistantMessageEvent, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
+import { isRetryableAssistantError, normalizeContext, renderSystemMessageUpdate, type AssistantMessageEvent, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import { writeClaudeSettings, type ClaudeSettings } from '../../src/settings.ts';
@@ -356,7 +356,8 @@ test('a crash or an error result ends the stream with its reason, never a silent
   try {
     const crash = await step(env, [user('Hi')]);
     assert.equal(crash.msg.stopReason, 'error');
-    assert.match(crash.msg.errorMessage!, /exited with 3.*something broke/s);
+    assert.equal(crash.msg.errorMessage, `claude exited with 3; its last error output is in ${join(env.paths.data, 'claude-stderr.log')}`);
+    assert.match(readFileSync(join(env.paths.data, 'claude-stderr.log'), 'utf8'), /something broke/);
     assert.deepEqual(crash.kinds, ['start', 'error']);
     const overloaded = await step(env, [user('Hi again')]);
     assert.match(overloaded.msg.errorMessage!, /529 overloaded/);
@@ -881,5 +882,18 @@ test('pi\'s request hooks: onPayload sees what goes to Claude Code, onProviderSt
     assert.equal(payloads[0].systemPrompt, 'You are pi.');
     assert.deepEqual(payloads[0].input, [{ type: 'text', text: 'Hi' }]);
     assert.deepEqual(raw.filter((t) => t !== 'system'), ['rate_limit_event', 'message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
+  } finally { await env.service.close(); }
+});
+
+test('a crash whose error output reads like a transient error is not retried by pi: the output goes to a private file, not the message', async () => {
+  const noisy = 'Error: 500 Internal server error (rate limit, ECONNRESET, "type":"api_error")\n';
+  const env = setup([{ steps: [{ crash: noisy }] }]);
+  try {
+    const r = await step(env, [user('Hi')]);
+    assert.equal(r.msg.stopReason, 'error');
+    assert.equal(isRetryableAssistantError(r.msg), false, 'pi would start the turn again, a second request on the plan');
+    const file = join(env.paths.data, 'claude-stderr.log');
+    assert.equal(readFileSync(file, 'utf8'), noisy);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
   } finally { await env.service.close(); }
 });
