@@ -7,7 +7,7 @@ import { test as nodeTest } from 'node:test';
 import { normalizeContext, type AssistantMessageEvent, type Message, type Provider } from '@earendil-works/pi-ai';
 import { binaryPath } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';
-import { createExtension } from '../src/extension.ts';
+import { createExtension, ownerOf } from '../src/extension.ts';
 import { EXTRA_USAGE_WARNING } from '../src/provider/provider.ts';
 import { scratch } from './fixtures/scratch.ts';
 
@@ -196,6 +196,9 @@ test('the web tools say what they use and take a query, or a URL and an optional
   assert.deepEqual(search.parameters.required, ['query']);
   assert.deepEqual(Object.keys(fetch.parameters.properties).sort(), ['question', 'url']);
   assert.deepEqual(fetch.parameters.required, ['url']);
+  for (const tool of [search, fetch]) {
+    assert.deepEqual(tool.annotations, { readOnlyHint: true, openWorldHint: true }, `${tool.name} only reads, from the open web`);
+  }
 });
 
 test('a web tool without the binary tells the owner to run /claude-login, and downloads nothing', async () => {
@@ -257,4 +260,12 @@ test('extra usage, ask: a yes holds for the session and warns; strict stops a bi
   const strict = load(strictPaths, { confirm: [true] });
   await assert.rejects(strict.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
   assert.equal(strict.shown.confirm.length, 0);
+});
+
+test('the sign-in code is asked as a login (blockedKind auth), so a host shows it as one; without a UI nothing is asked', async () => {
+  const calls: unknown[][] = [];
+  const ctx: any = { hasUI: true, ui: { input: async (...args: unknown[]) => { calls.push(args); return 'the-code'; } } };
+  assert.equal(await ownerOf(ctx).ask('Paste the code from the browser:'), 'the-code');
+  assert.deepEqual(calls, [['Paste the code from the browser:', undefined, { blockedKind: 'auth' }]]);
+  assert.equal(await ownerOf({ hasUI: false } as any).ask('q'), null);
 });
