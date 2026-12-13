@@ -47,9 +47,9 @@ Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11
 | `/claude-login` | Downloads the pinned Claude Code after you say yes, then signs you in to your Claude subscription |
 | `/claude-logout` | Signs out and removes the extension's Claude Code login |
 | `/claude-status` | Shows Claude Code's version, whether you are signed in, the settings and the data folder |
-| `/claude-settings` | A menu of the settings with their values: Claude Code context (default off), Extra usage (default ask) and Web tools (default on) |
+| `/claude-settings` | A menu of the settings with their values: Claude Code context (default off), Extra usage (default ask), Web tools (default on) and Context window (default 400K) |
 
-In `/claude-settings`, choose a setting, then its value: it is saved and the menu comes back with the new value, until Done or Escape. Extra usage also offers allow-session, which accepts Extra Usage for the current pi session only and saves nothing. Context and Extra usage apply from the next Claude turn, the web tools at once. Without a UI (print mode), `/claude-settings` prints the settings.
+In `/claude-settings`, choose a setting, then its value: it is saved and the menu comes back with the new value, until Done or Escape. Extra usage also offers allow-session, which accepts Extra Usage for the current pi session only and saves nothing. Context and Extra usage apply from the next Claude turn, the web tools and the context window at once. Without a UI (print mode), `/claude-settings` prints the settings.
 
 ## Web tools
 
@@ -71,6 +71,15 @@ Turning Web tools off in `/claude-settings` hides both tools from the model at o
 ## The Claude Code context switch
 
 Off (the default), pi's system prompt replaces Claude Code's. On (in `/claude-settings`), Claude Code keeps its own system prompt and pi's is added after it.
+
+## The context window
+
+The models accept 1M tokens. pi compacts the conversation when it nears the window the models declare (by `compaction.reserveTokens`, 16,384 tokens by default), and Claude Code's own compaction is off, so pi owns it.
+
+- `400K` (the default) declares 400,000 tokens, so pi compacts near 400K, as Claude Code does on 1M models since 2.1.334.
+- `1M` declares the models' full window, so pi compacts near 1M.
+
+A change applies at once, to the running session too, and every later session and subagent starts with it.
 
 ## System prompt changes and the cache
 
@@ -97,7 +106,7 @@ Everything goes in `~/.pi/agent/pi-provider-claude/` (under `$PI_CODING_AGENT_DI
 - `work/`: an empty working folder per conversation.
 - `tmp/`: an empty working folder per web tool call, removed when it ends.
 - `run/`: private session files while a process runs.
-- `settings.json`: `claudeCodeContext`, `extraUsage` and `webTools`.
+- `settings.json`: `claudeCodeContext`, `extraUsage`, `webTools` and `contextWindow` (`400k` or `1m`).
 - `claude-stderr.log`: the error output of the last Claude Code process that exited mid-turn (private, `0600`). The turn's error points to it. It is kept out of the error message because pi starts a turn again when the message reads like a transient error, which would be another request on your plan.
 
 ## Terms

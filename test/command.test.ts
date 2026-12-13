@@ -185,7 +185,8 @@ test('status shows the version, the sign-in, the settings (defaults: context off
   signIn(paths);
   assert.equal(await runCommand('claude-status', '', owner, paths, fake.deps), 0);
   const settings = "Claude Code context: off (pi's system prompt replaces Claude Code's)\nExtra usage: ask (you are warned and asked; a yes holds for that pi session only)\n" +
-    "Web tools: on (the model sees claude_web_search and claude_web_fetch; each call is a Haiku turn on your plan)";
+    "Web tools: on (the model sees claude_web_search and claude_web_fetch; each call is a Haiku turn on your plan)\n" +
+    "Context window: 400K (pi compacts the conversation near 400K tokens, Claude Code's default)";
   assert.deepEqual(owner.printed, [
     `Claude Code ${CLAUDE_CODE_VERSION}: not downloaded yet\nSigned in: no\n${settings}\nData: ${paths.data}`,
     `Claude Code ${CLAUDE_CODE_VERSION}: downloaded\nSigned in: yes\n${settings}\nData: ${paths.data}`,
@@ -201,12 +202,14 @@ const ALLOW = 'allow (a turn billed to Extra Usage goes on, with a warning every
 const ALLOW_SESSION = 'allow-session (accept Extra Usage for this pi session only; the mode is kept)';
 const WEB_ON = 'on (the model sees claude_web_search and claude_web_fetch; each call is a Haiku turn on your plan)';
 const WEB_OFF = 'off (the model does not see claude_web_search or claude_web_fetch)';
-const menu = (context: string, extra: string, web: string): [string, string[]] =>
-  ['Claude settings', [`Claude Code context: ${context}`, `Extra usage: ${extra}`, `Web tools: ${web}`, 'Done']];
+const WINDOW_400K = "400K (pi compacts the conversation near 400K tokens, Claude Code's default)";
+const WINDOW_1M = "1M (pi compacts the conversation near the models' full 1M tokens)";
+const menu = (context: string, extra: string, web: string, window = '400K'): [string, string[]] =>
+  ['Claude settings', [`Claude Code context: ${context}`, `Extra usage: ${extra}`, `Web tools: ${web}`, `Context window: ${window}`, 'Done']];
 
-test('settings: the menu shows each setting with its value (defaults: context off, extra usage ask, web on) and Done ends it', async () => {
+test('settings: the menu shows each setting with its value (defaults: context off, extra usage ask, web on, window 400K) and Done ends it', async () => {
   const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
-  const owner = fakeOwner([], [], [3]);
+  const owner = fakeOwner([], [], [4]);
   assert.equal(await runCommand('claude-settings', '', owner, paths, fakeDeps().deps, 'session-1'), 0);
   assert.deepEqual(owner.menus, [menu('off', 'ask', 'on')]);
   assert.deepEqual(owner.printed, []);
@@ -220,7 +223,7 @@ test('settings: the menu shows each setting with its value (defaults: context of
 test('settings: Claude Code context is switched and saved, and the menu comes back with the new value', async () => {
   const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
   // context → on, context → off, Done.
-  const owner = fakeOwner([], [], [0, 0, 0, 1, 3]);
+  const owner = fakeOwner([], [], [0, 0, 0, 1, 4]);
   assert.equal(await runCommand('claude-settings', '', owner, paths, fakeDeps().deps), 0);
   assert.deepEqual(owner.menus, [
     menu('off', 'ask', 'on'), ['Claude Code context', [CONTEXT_ON, CONTEXT_OFF]],
@@ -231,7 +234,7 @@ test('settings: Claude Code context is switched and saved, and the menu comes ba
     `Claude Code context: ${CONTEXT_ON}; it applies from the next Claude turn.`,
     `Claude Code context: ${CONTEXT_OFF}; it applies from the next Claude turn.`,
   ]);
-  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: false, extraUsage: 'ask', webTools: true });
+  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k' });
   assert.equal(statSync(join(paths.data, 'settings.json')).mode & 0o777, 0o600);
 });
 
@@ -240,11 +243,11 @@ test('settings: Extra usage sets strict, ask or allow without touching the other
   let changed = 0;
   const deps = { ...fakeDeps().deps, extraUsageChanged: () => { changed++; } };
   // context → on, extra usage → strict, extra usage → allow, Done.
-  const owner = fakeOwner([], [], [0, 0, 1, 0, 1, 2, 3]);
+  const owner = fakeOwner([], [], [0, 0, 1, 0, 1, 2, 4]);
   assert.equal(await runCommand('claude-settings', '', owner, paths, deps), 0);
   assert.deepEqual(owner.menus[3], ['Extra usage', [STRICT, ASK, ALLOW]], 'no allow-session without a session to accept it for');
   assert.deepEqual(owner.menus.at(-1), menu('on', 'allow', 'on'));
-  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: true, extraUsage: 'allow', webTools: true });
+  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: true, extraUsage: 'allow', webTools: true, contextWindow: '400k' });
   assert.equal(changed, 2);
   assert.deepEqual(owner.printed.slice(1), [
     `Extra usage: ${STRICT}; it applies from the next Claude turn.`,
@@ -258,7 +261,7 @@ test('settings: allow-session accepts Extra Usage for the current pi session onl
   const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
   const allowed: string[] = [];
   const deps = { ...fakeDeps().deps, allowSession: (s: string) => allowed.push(s) };
-  const owner = fakeOwner([], [], [1, 3, 3]);
+  const owner = fakeOwner([], [], [1, 3, 4]);
   assert.equal(await runCommand('claude-settings', '', owner, paths, deps, 'session-1'), 0);
   assert.deepEqual(owner.menus[1], ['Extra usage', [STRICT, ASK, ALLOW, ALLOW_SESSION]]);
   assert.deepEqual(allowed, ['session-1']);
@@ -271,21 +274,37 @@ test('settings: Web tools are switched at once without touching the other settin
   const changes: boolean[] = [];
   const deps = { ...fakeDeps().deps, webToolsChanged: (on: boolean) => { changes.push(on); } };
   // extra usage → strict, web → off, web → on, Done.
-  const owner = fakeOwner([], [], [1, 0, 2, 1, 2, 0, 3]);
+  const owner = fakeOwner([], [], [1, 0, 2, 1, 2, 0, 4]);
   assert.equal(await runCommand('claude-settings', '', owner, paths, deps), 0);
   assert.deepEqual(owner.menus[3], ['Web tools', [WEB_ON, WEB_OFF]]);
   assert.deepEqual(owner.menus[4], menu('off', 'strict', 'off'));
   assert.deepEqual(changes, [false, true]);
-  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: false, extraUsage: 'strict', webTools: true });
+  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: false, extraUsage: 'strict', webTools: true, contextWindow: '400k' });
   assert.deepEqual(owner.printed.slice(1), [`Web tools: ${WEB_OFF}; it applies now.`, `Web tools: ${WEB_ON}; it applies now.`]);
+});
+
+test('settings: Context window is switched between 400K and 1M at once without touching the other settings', async () => {
+  const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
+  const windows: string[] = [];
+  const deps = { ...fakeDeps().deps, contextWindowChanged: (w: string) => { windows.push(w); } };
+  // web → off, window → 1M, window → 400K, Done.
+  const owner = fakeOwner([], [], [2, 1, 3, 1, 3, 0, 4]);
+  assert.equal(await runCommand('claude-settings', '', owner, paths, deps), 0);
+  assert.deepEqual(owner.menus[3], ['Context window', [WINDOW_400K, WINDOW_1M]]);
+  assert.deepEqual(owner.menus[4], menu('off', 'ask', 'off', '1M'));
+  assert.deepEqual(windows, ['1m', '400k']);
+  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: false, extraUsage: 'ask', webTools: false, contextWindow: '400k' });
+  assert.deepEqual(owner.printed.slice(1), [`Context window: ${WINDOW_1M}; it applies now.`, `Context window: ${WINDOW_400K}; it applies now.`]);
+  writeFileSync(join(paths.data, 'settings.json'), '{"contextWindow":"2m"}');
+  assert.equal(readClaudeSettings(paths.data).contextWindow, '400k', 'an unknown window reads as the default');
 });
 
 test('settings: a cancelled choice of a value changes nothing and shows the menu again', async () => {
   const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
   const changes: boolean[] = [];
-  const owner = fakeOwner([], [], [2, null, 0, null, 1, null, 3]);
+  const owner = fakeOwner([], [], [2, null, 0, null, 1, null, 3, null, 4]);
   assert.equal(await runCommand('claude-settings', '', owner, paths, { ...fakeDeps().deps, webToolsChanged: (on) => { changes.push(on); } }), 0);
-  assert.equal(owner.menus.filter(([title]) => title === 'Claude settings').length, 4);
+  assert.equal(owner.menus.filter(([title]) => title === 'Claude settings').length, 5);
   assert.deepEqual(owner.printed, []);
   assert.deepEqual(changes, []);
   assert.equal(existsSync(join(paths.data, 'settings.json')), false);
@@ -297,7 +316,7 @@ test('settings without a UI prints the settings and asks nothing', async () => {
   const printed = owner.printed;
   assert.equal(await runCommand('claude-settings', '', owner, paths, fakeDeps().deps), 0);
   assert.deepEqual(printed, [
-    `Claude Code context: ${CONTEXT_OFF}\nExtra usage: ${ASK}\nWeb tools: ${WEB_ON}\nRun /claude-settings in pi's interactive UI to change them.`,
+    `Claude Code context: ${CONTEXT_OFF}\nExtra usage: ${ASK}\nWeb tools: ${WEB_ON}\nContext window: ${WINDOW_400K}\nRun /claude-settings in pi's interactive UI to change them.`,
   ]);
 });
 

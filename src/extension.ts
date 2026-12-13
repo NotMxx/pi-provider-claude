@@ -10,9 +10,9 @@ import { declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billin
 import { installedBinary, PINNED } from './binary.ts';
 import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
-import { MODELS } from './models.ts';
+import { claudeModels } from './models.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
-import { readClaudeSettings } from './settings.ts';
+import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
 import { formatResults } from './web/prompts.ts';
 import { claudeRunner } from './web/run.ts';
 import { webRequests, type WebOptions } from './web/web.ts';
@@ -106,16 +106,26 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     const streamSimple = (model: Parameters<ClaudeService['streamSimple']>[0], context: Parameters<ClaudeService['streamSimple']>[1], opts?: SimpleStreamOptions) =>
       open().streamSimple(model, context, opts);
-    const provider: Provider = createProvider({
+    const providerFor = (window: ContextWindow): Provider => createProvider({
       id: PROVIDER_ID,
       name: 'Claude (subscription, through Claude Code)',
       // The sign-in is Claude Code's own, in its own folder; pi holds no key. Always configured, so a turn without the
       // binary or the sign-in can say to run /claude-login.
       auth: { apiKey: { name: 'Claude Code sign-in (/claude-login)', resolve: async () => ({ auth: {}, source: 'Claude Code login (/claude-login)' }) } },
-      models: MODELS,
+      // The context window of the settings: pi compacts the conversation when it nears it.
+      models: claudeModels(CONTEXT_WINDOW_TOKENS[window]),
       api: { stream: streamSimple, streamSimple },
     });
-    pi.registerProvider(provider);
+    let window = readClaudeSettings(paths.data).contextWindow;
+    pi.registerProvider(providerFor(window));
+    // A changed window registers the provider again, which pi applies at once (the warm processes are unaffected).
+    const declareWindow = (next: ContextWindow) => {
+      if (next === window) return;
+      window = next;
+      pi.registerProvider(providerFor(next));
+    };
+    // Another pi may have changed it since this one started.
+    pi.on('session_start', () => declareWindow(readClaudeSettings(paths.data).contextWindow));
 
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
@@ -166,7 +176,7 @@ export function createExtension(options: ExtensionOptions = {}) {
         description: COMMANDS[name].text,
         handler: async (args, ctx) => {
           latest = ctx;
-          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear(), webToolsChanged: showWebTools }, ctx.sessionManager.getSessionId());
+          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear(), webToolsChanged: showWebTools, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
         },
       });
     }

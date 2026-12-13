@@ -630,7 +630,7 @@ const userInputs = (env: Env) => env.log().filter((l) => l.kind === 'stdin' && l
 
 for (const claudeCodeContext of [false, true]) {
   test(`added instructions reach the warm process as a <system-reminder> before the next input (context ${claudeCodeContext ? 'on' : 'off'})`, async () => {
-    const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }] }], { settings: () => ({ claudeCodeContext, extraUsage: 'strict', webTools: true }) });
+    const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }] }], { settings: () => ({ claudeCodeContext, extraUsage: 'strict', webTools: true, contextWindow: '400k' }) });
     try {
       const messages: Message[] = [user('one')];
       messages.push((await step(env, messages)).msg, sys('Answer in Spanish.'), sys('Be brief.'), user('two'));
@@ -741,7 +741,7 @@ test("the Claude Code context switch, read from the extension's settings: off re
 });
 
 test('the settings can come from the caller instead of the settings file', async () => {
-  const env = setup([{ steps: [{ text: 'One.' }] }], { settings: () => ({ claudeCodeContext: true, extraUsage: 'strict', webTools: true }) });
+  const env = setup([{ steps: [{ text: 'One.' }] }], { settings: () => ({ claudeCodeContext: true, extraUsage: 'strict', webTools: true, contextWindow: '400k' }) });
   try {
     await step(env, [user('Hi')]);
     assert.equal(env.log().find((l) => l.kind === 'initialize').appendSystemPrompt, 'You are pi.');

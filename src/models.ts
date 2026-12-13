@@ -23,7 +23,8 @@ const ENTRIES: Entry[] = [
  */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-export const MODELS: Model<string>[] = ENTRIES.map((e) => ({
+/** The models, declaring `contextWindow` tokens: pi compacts the conversation when it nears that. */
+export const claudeModels = (contextWindow: number): Model<string>[] => ENTRIES.map((e) => ({
   id: e.id,
   name: e.name,
   api: API_ID,
@@ -34,8 +35,8 @@ export const MODELS: Model<string>[] = ENTRIES.map((e) => ({
   thinkingLevelMap: e.thinkingLevelMap,
   input: ['text', 'image'],
   cost: NO_COST,
-  contextWindow: 1_000_000,
+  contextWindow,
   maxTokens: 128_000,
 }));
 
-export const claudeModel = (id: string): Model<string> | undefined => MODELS.find((m) => m.id === id);
+export const claudeModel = (id: string, contextWindow = 1_000_000): Model<string> | undefined => claudeModels(contextWindow).find((m) => m.id === id);
