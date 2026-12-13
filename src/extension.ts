@@ -37,10 +37,12 @@ async function usableBinary(paths: DataPaths): Promise<string> {
 }
 
 /** pi's dialogs as the commands' owner; without a UI (print or JSON mode) output goes to stdout and nothing can be asked. */
-function ownerOf(ctx: ExtensionContext): Owner {
+export function ownerOf(ctx: ExtensionContext): Owner {
   return {
     async print(text) { if (ctx.hasUI) ctx.ui.notify(text, 'info'); else process.stdout.write(`${text}\n`); },
-    async ask(question) { return ctx.hasUI ? (await ctx.ui.input(question)) ?? null : null; },
+    // The only question is the sign-in code: `blockedKind: 'auth'` (pi 1.6.1 and later) lets a host show it as a login.
+    // Older pi does not know the option and ignores it.
+    async ask(question) { return ctx.hasUI ? (await ctx.ui.input(question, undefined, { blockedKind: 'auth' } as Parameters<ExtensionContext['ui']['input']>[2])) ?? null : null; },
     async confirm(question) { return ctx.hasUI ? ctx.ui.confirm('Claude Code download', question.replace(/\s*\(y\/n\)$/, '')) : false; },
   };
 }
@@ -116,6 +118,8 @@ export function createExtension(options: ExtensionOptions = {}) {
       description: 'Search the web with Claude Code\'s WebSearch, on your Claude subscription (one Claude Haiku turn on the plan per ' +
         'call). Returns up to 8 results, each with title, URL and snippet. Read a result with claude_web_fetch.',
       promptSnippet: 'Search the web through Claude Code\'s WebSearch on the Claude subscription',
+      // It only reads, from the open web: a permission extension need not ask before it runs.
+      annotations: { readOnlyHint: true, openWorldHint: true },
       parameters: Type.Object({ query: Type.String({ description: 'What to search for' }) }),
       async execute(_id, params, signal, _onUpdate, ctx) {
         let usage: Usage | undefined;
@@ -130,6 +134,7 @@ export function createExtension(options: ExtensionOptions = {}) {
       description: 'Read a web page with Claude Code\'s WebFetch, on your Claude subscription (one Claude Haiku turn on the plan per ' +
         'call), and answer a question about it, or give its text when there is none. The page is treated as untrusted data.',
       promptSnippet: 'Read a web page through Claude Code\'s WebFetch on the Claude subscription',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       parameters: Type.Object({
         url: Type.String({ description: 'The http or https URL of the page' }),
         question: Type.Optional(Type.String({ description: 'What to find out from the page; omit for the page\'s text' })),
