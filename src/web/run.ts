@@ -111,8 +111,10 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>): R
         child.on('close', (code) => {
           if (pending) onLine(pending);
           pending = '';
+          // A pending guard decides first, so its refusal is what the run ends with.
           if (code !== 0 && !events.some((e) => e?.type === 'result')) {
-            return finish(new ClaudeRunError(LIMIT.test(stderr) ? 'limit' : 'failed', `Claude Code exited with ${code}`));
+            const error = new ClaudeRunError(LIMIT.test(stderr) ? 'limit' : 'failed', `Claude Code exited with ${code}`);
+            return void guarded.then(() => finish(error));
           }
           void guarded.then(() => finish());
         });
