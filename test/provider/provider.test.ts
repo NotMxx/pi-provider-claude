@@ -356,7 +356,8 @@ test('a crash or an error result ends the stream with its reason, never a silent
   try {
     const crash = await step(env, [user('Hi')]);
     assert.equal(crash.msg.stopReason, 'error');
-    assert.equal(crash.msg.errorMessage, `claude exited with 3; its last error output is in ${join(env.paths.data, 'claude-stderr.log')}`);
+    // No path in the message: a folder named like "503" or "timeout" would make pi retry the turn.
+    assert.equal(crash.msg.errorMessage, "claude exited with 3; its error output is in claude-stderr.log in the extension's data folder (/claude-status shows the folder)");
     assert.match(readFileSync(join(env.paths.data, 'claude-stderr.log'), 'utf8'), /something broke/);
     assert.deepEqual(crash.kinds, ['start', 'error']);
     const overloaded = await step(env, [user('Hi again')]);
@@ -892,6 +893,7 @@ test('a crash whose error output reads like a transient error is not retried by 
     const r = await step(env, [user('Hi')]);
     assert.equal(r.msg.stopReason, 'error');
     assert.equal(isRetryableAssistantError(r.msg), false, 'pi would start the turn again, a second request on the plan');
+    assert.equal(r.msg.errorMessage, "claude exited with 3; its error output is in claude-stderr.log in the extension's data folder (/claude-status shows the folder)");
     const file = join(env.paths.data, 'claude-stderr.log');
     assert.equal(readFileSync(file, 'utf8'), noisy);
     assert.equal(statSync(file).mode & 0o777, 0o600);
