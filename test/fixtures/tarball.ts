@@ -6,8 +6,8 @@ import { gzipSync } from 'node:zlib';
 export const FAKE_CLAUDE = new URL('./fake-claude-bin.mjs', import.meta.url);
 
 /** The fake binary's source, reporting `version`. */
-export function fakeClaudeSource(version = '2.1.311'): string {
-  return readFileSync(FAKE_CLAUDE, 'utf8').replace("const VERSION = '2.1.311'", `const VERSION = '${version}'`);
+export function fakeClaudeSource(version = '2.1.332'): string {
+  return readFileSync(FAKE_CLAUDE, 'utf8').replace("const VERSION = '2.1.332'", `const VERSION = '${version}'`);
 }
 
 export interface Entry { name: string; body: string | Buffer; type?: string; prefix?: string }
