@@ -773,7 +773,7 @@ test('strict: a turn Claude Code reports as billed to Extra Usage (overageInUse 
     const first = await step(env, [user('Hi')]);
     assert.equal(first.msg.stopReason, 'error');
     assert.match(first.msg.errorMessage!, /^Claude Code billing: this request was billed to Extra Usage \(usage credits\), not your Claude plan\. The turn was stopped so no more requests are billed \(extra usage: strict\)\./);
-    assert.match(first.msg.errorMessage!, /\/claude-extra-usage ask or \/claude-extra-usage allow/);
+    assert.match(first.msg.errorMessage!, /change the mode to ask or allow with \/claude-settings/);
     assert.deepEqual(first.msg.content, [], 'nothing of the billed answer is passed on');
     const second = await step(env, [user('Hi again')], { sessionId: 's2' });
     assert.match(second.msg.errorMessage!, /billed to Extra Usage/);
@@ -802,7 +802,7 @@ test('ask (the default when nothing is set): the owner is asked; a yes holds for
     assert.deepEqual([...allowed], ['A']);
     const other = await step(env, [user('elsewhere')], { sessionId: 'B' });
     assert.equal(other.msg.stopReason, 'error', 'another session is asked again, and a no stops it');
-    assert.match(other.msg.errorMessage!, /Extra Usage was not accepted for this session \(extra usage: ask\)\. To accept it for this session only, run \/claude-extra-usage allow-session/);
+    assert.match(other.msg.errorMessage!, /Extra Usage was not accepted for this session \(extra usage: ask\)\. To accept it for this session only, choose allow-session under Extra usage in \/claude-settings/);
     assert.deepEqual(asked, [`A: ${ASK_QUESTION}`, `B: ${ASK_QUESTION}`]);
     assert.deepEqual(warned, [EXTRA_USAGE_WARNING, EXTRA_USAGE_WARNING]);
   } finally { await env.service.close(); }
@@ -856,14 +856,14 @@ test('allow: the turn goes on, with a warning every time it is billed to Extra U
   } finally { await env.service.close(); }
 });
 
-test('"out of extra usage" without a plan-limit rejection says the request was classified as Extra Usage and points at the prompt and /claude-context', async () => {
+test('"out of extra usage" without a plan-limit rejection says the request was classified as Extra Usage and points at the prompt and the Claude Code context setting', async () => {
   const env = setup([{ steps: [{ error: "API Error: 400 You're out of extra usage. Add more at claude.ai/settings/usage" }, { limit: { rateLimitType: 'five_hour' } }] }]);
   try {
     const r = await step(env, [user('Hi')]);
     assert.equal(r.msg.stopReason, 'error');
     assert.match(r.msg.errorMessage!, /^Claude Code billing: Anthropic classified this request as Extra Usage \(not plan usage\)/);
     assert.match(r.msg.errorMessage!, /system prompt/);
-    assert.match(r.msg.errorMessage!, /\/claude-context on/);
+    assert.match(r.msg.errorMessage!, /Claude Code context on in \/claude-settings/);
     assert.match(r.msg.errorMessage!, /You're out of extra usage/);
     assert.match((await step(env, [user('Hi again')])).msg.errorMessage!, /^Claude subscription usage limit reached \(5-hour window\)/, 'a plan rejection keeps the limit message');
   } finally { await env.service.close(); }

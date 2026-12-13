@@ -18,14 +18,16 @@ const FAKE_RUN = join(import.meta.dirname, 'fixtures', 'fake-claude-run.mjs');
 const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'];
 
 /** A fake pi API recording registrations, and a UI context recording what the extension shows and asks. */
-function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[] } = {}, otherTools: string[] = []) {
+function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = []) {
   const providers: Provider[] = [];
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
   const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
-  const shown: { notify: [string, string?][]; confirm: [string, string][]; input: string[] } = { notify: [], confirm: [], input: [] };
+  const shown: { notify: [string, string?][]; confirm: [string, string][]; input: string[]; select: [string, string[]][] } = { notify: [], confirm: [], input: [], select: [] };
   const confirms = [...(ui.confirm ?? [])];
   const inputs = [...(ui.inputs ?? [])];
+  // A select answer is the start of the option chosen; undefined is a cancel.
+  const selects = [...(ui.selects ?? [])];
   let sessionId = 'session-1';
   const ctx: any = {
     hasUI: true,
@@ -33,6 +35,11 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
       notify: (m: string, t?: string) => { shown.notify.push([m, t]); },
       confirm: async (title: string, message: string) => { shown.confirm.push([title, message]); return confirms.shift() ?? false; },
       input: async (title: string) => { shown.input.push(title); return inputs.shift(); },
+      select: async (title: string, options: string[]) => {
+        shown.select.push([title, options]);
+        const start = selects.shift();
+        return start === undefined ? undefined : options.find((o) => o.startsWith(start));
+      },
     },
     sessionManager: { getSessionId: () => sessionId },
   };
@@ -100,8 +107,7 @@ test('the extension registers the claude-subscription provider with the plugin\'
     assert.deepEqual(m.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 'a subscription, not per-token billing');
     assert.equal(m.promptCache, undefined, 'no cache warming requests on the plan');
   }
-  assert.deepEqual([...pi.commands.keys()], ['claude-login', 'claude-logout', 'claude-status', 'claude-context', 'claude-extra-usage', 'claude-web']);
-  assert.deepEqual(pi.commands.get('claude-extra-usage').getArgumentCompletions('a').map((c: any) => c.value), ['ask', 'allow', 'allow-session']);
+  assert.deepEqual([...pi.commands.keys()], ['claude-login', 'claude-logout', 'claude-status', 'claude-settings']);
   assert.deepEqual([...pi.tools.keys()], ['claude_web_search', 'claude_web_fetch']);
   assert.deepEqual([...pi.handlers.keys()].sort(), ['agent_start', 'session_shutdown', 'session_start']);
   assert.equal(existsSync(paths.data), false, 'loading writes nothing');
@@ -166,12 +172,12 @@ test('extra usage, ask (default): pi\'s UI asks; a yes holds for this session, w
   await pi.emit('session_shutdown');
 });
 
-test('extra usage: /claude-extra-usage allow-session accepts it for the current session without asking', async () => {
+test('extra usage: allow-session in /claude-settings accepts it for the current session without asking', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ overageInUse: true, text: 'billed' }] }]);
-  const pi = load(paths);
+  const pi = load(paths, { selects: ['Extra usage', 'allow-session', 'Done'] });
   pi.setSession('session-9');
-  await pi.commands.get('claude-extra-usage').handler('allow-session', pi.ctx);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
   assert.deepEqual(pi.shown.notify.at(-1), ['Extra Usage is accepted for this pi session only, from the next Claude turn.', 'info']);
   const r = await turn(pi.providers[0]!, [user('Hi')], 'session-9');
   assert.deepEqual(r.msg.content, [{ type: 'text', text: 'billed' }]);
@@ -181,8 +187,9 @@ test('extra usage: /claude-extra-usage allow-session accepts it for the current 
 
 test('commands print through pi\'s notifications and ask through its dialogs; a declined download downloads nothing', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
-  const pi = load(paths, { confirm: [false] });
-  await pi.commands.get('claude-context').handler('on', pi.ctx);
+  const pi = load(paths, { confirm: [false], selects: ['Claude Code context', 'on', 'Done'] });
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.deepEqual(pi.shown.select.map(([title]) => title), ['Claude settings', 'Claude Code context', 'Claude settings']);
   assert.deepEqual(pi.shown.notify, [["Claude Code context: on (Claude Code keeps its own system prompt and pi's is added to it); it applies from the next Claude turn.", 'info']]);
   await pi.commands.get('claude-login').handler('', pi.ctx);
   assert.equal(pi.shown.confirm[0]![0], 'Claude Code download');
@@ -277,19 +284,20 @@ test('the sign-in code is asked as a login (blockedKind auth), so a host shows i
   assert.equal(await ownerOf(ctx).ask('Paste the code from the browser:'), 'the-code');
   assert.deepEqual(calls, [['Paste the code from the browser:', undefined, { blockedKind: 'auth' }]]);
   assert.equal(await ownerOf({ hasUI: false } as any).ask('q'), null);
+  assert.equal(ownerOf({ hasUI: false } as any).choose, undefined, 'without a UI /claude-settings prints instead of asking');
 });
 
-test('/claude-web off hides the web tools at once and in every later session; on brings them back; others are untouched', async () => {
+test('web tools off in /claude-settings hides them at once and in every later session; on brings them back; others are untouched', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
-  const pi = load(paths, {}, ['read', 'web_search']);
+  const pi = load(paths, { selects: ['Web tools', 'off', 'Done', 'Web tools', 'on', 'Done'] }, ['read', 'web_search']);
   await pi.emit('session_start', { reason: 'startup' });
   assert.deepEqual(pi.activeSets, [], 'on by default: the tool set is left alone');
-  await pi.commands.get('claude-web').handler('off', pi.ctx);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
   assert.deepEqual(pi.active, ['read', 'web_search']);
   const next = load(paths, {}, ['read']);
   await next.emit('session_start', { reason: 'startup' });
   assert.deepEqual(next.active, ['read'], 'a new session, or a subagent, starts with them off');
-  await pi.commands.get('claude-web').handler('on', pi.ctx);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
   assert.deepEqual(pi.active, ['read', 'web_search', 'claude_web_search', 'claude_web_fetch']);
 });
 

@@ -1,7 +1,6 @@
-// The pi commands: `/claude-login`, `/claude-logout`, `/claude-status`, `/claude-context [on|off]` and
-// `/claude-extra-usage [strict|ask|allow|allow-session]` and `/claude-web [on|off]`.
-// Everything the owner sees goes through `owner.print` and every answer comes from `owner.ask` or
-// `owner.confirm` (pi's `ctx.ui`), so the extension never drives the terminal: Claude Code's sign-in runs with piped
+// The pi commands: `/claude-login`, `/claude-logout`, `/claude-status` and `/claude-settings`.
+// Everything the owner sees goes through `owner.print` and every answer comes from `owner.ask`, `owner.confirm` or
+// `owner.choose` (pi's `ctx.ui`), so the extension never drives the terminal: Claude Code's sign-in runs with piped
 // stdio, its output is cleaned and forwarded, and its code prompt becomes a question.
 import { spawn as nodeSpawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -17,16 +16,18 @@ export interface Owner {
   ask(question: string): Promise<string | null>;
   /** A yes or no; false when the owner cannot be asked. */
   confirm(question: string): Promise<boolean>;
+  /** One of `options`, or null when the owner cancels. Absent when the owner cannot be asked (no UI). */
+  choose?(title: string, options: string[]): Promise<string | null>;
 }
 
 export interface CommandDeps {
   ensureBinary?: typeof nodeEnsureBinary;
   spawn?: typeof nodeSpawn;
-  /** Accepts Extra Usage for one pi session (`/claude-extra-usage allow-session`), in memory only. */
+  /** Accepts Extra Usage for one pi session (from `/claude-settings`), in memory only. */
   allowSession?: (session: string) => void;
   /** The Extra Usage mode was changed: past declines no longer hold. */
   extraUsageChanged?: () => void;
-  /** Shows or hides the web tools in the running session, after `/claude-web on|off` saved the setting. */
+  /** Shows or hides the web tools in the running session, after `/claude-settings` saved the setting. */
   webToolsChanged?: (on: boolean) => void;
 }
 
@@ -35,9 +36,7 @@ export const COMMANDS = {
   'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
-  'claude-context': { args: '[on|off]', text: 'Keep Claude Code\'s own system prompt under pi\'s, or not (default off)' },
-  'claude-extra-usage': { args: '[strict|ask|allow|allow-session]', text: 'What a turn billed to Extra Usage does (default ask)' },
-  'claude-web': { args: '[on|off]', text: 'Let the model search and read the web through Claude Code, or not (default on)' },
+  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage and the web tools' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
 
@@ -57,6 +56,14 @@ const EXTRA_USAGE: Record<ExtraUsageMode, string> = {
   ask: 'ask (you are warned and asked; a yes holds for that pi session only)',
   allow: 'allow (a turn billed to Extra Usage goes on, with a warning every time)',
 };
+const ALLOW_SESSION = 'allow-session (accept Extra Usage for this pi session only; the mode is kept)';
+const DONE = 'Done';
+
+/** The settings, one per line, as `/claude-status` and `/claude-settings` show them. */
+function settingsText(settings: ClaudeSettings): string {
+  return `Claude Code context: ${settings.claudeCodeContext ? CONTEXT.on : CONTEXT.off}\nExtra usage: ${EXTRA_USAGE[settings.extraUsage]}\n` +
+    `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}`;
+}
 
 // Terminal escape sequences (CSI, OSC, then any other ESC pair), and control or invisible characters besides new lines
 // and tabs.
@@ -176,8 +183,62 @@ function usage(name: CommandName): string {
 }
 
 /**
+ * `/claude-settings`: a menu of the settings with their values; choosing one offers its values, saves the choice and
+ * applies it, then shows the menu again until Done or a cancel. Without a UI it prints the settings.
+ */
+async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<typeof speaker>, deps: CommandDeps, session?: string): Promise<number> {
+  if (!owner.choose) {
+    out.say(`${settingsText(readClaudeSettings(paths.data))}\nRun /claude-settings in pi's interactive UI to change them.`);
+    return 0;
+  }
+  // What was printed is shown before the next question.
+  const choose = async (title: string, options: string[]) => { await out.drained(); return owner.choose!(title, options); };
+  for (;;) {
+    const current = readClaudeSettings(paths.data);
+    const menu = [
+      `Claude Code context: ${current.claudeCodeContext ? 'on' : 'off'}`,
+      `Extra usage: ${current.extraUsage}`,
+      `Web tools: ${current.webTools ? 'on' : 'off'}`,
+      DONE,
+    ];
+    const picked = menu.indexOf((await choose('Claude settings', menu)) ?? DONE);
+    if (picked === 0) {
+      const value = await choose('Claude Code context', [CONTEXT.on, CONTEXT.off]);
+      if (value === null) continue;
+      const on = value === CONTEXT.on;
+      await save(paths, { claudeCodeContext: on });
+      out.say(`Claude Code context: ${on ? CONTEXT.on : CONTEXT.off}; it applies from the next Claude turn.`);
+    } else if (picked === 1) {
+      const canAllowSession = Boolean(session && deps.allowSession);
+      const options = [...EXTRA_USAGE_MODES.map((m) => EXTRA_USAGE[m]), ...(canAllowSession ? [ALLOW_SESSION] : [])];
+      const value = await choose('Extra usage', options);
+      if (value === null) continue;
+      if (value === ALLOW_SESSION) {
+        deps.allowSession!(session!);
+        const mode = readClaudeSettings(paths.data).extraUsage;
+        out.say(`Extra Usage is accepted for this pi session only, from the next Claude turn.${mode === 'ask' ? '' : ` The mode is ${mode}, so it ${mode === 'strict' ? 'still stops every such turn' : 'already lets them through'}.`}`);
+        continue;
+      }
+      const mode = EXTRA_USAGE_MODES[options.indexOf(value)]!;
+      await save(paths, { extraUsage: mode });
+      deps.extraUsageChanged?.();
+      out.say(`Extra usage: ${EXTRA_USAGE[mode]}; it applies from the next Claude turn.`);
+    } else if (picked === 2) {
+      const value = await choose('Web tools', [WEB_TOOLS.on, WEB_TOOLS.off]);
+      if (value === null) continue;
+      const on = value === WEB_TOOLS.on;
+      await save(paths, { webTools: on });
+      deps.webToolsChanged?.(on);
+      out.say(`Web tools: ${on ? WEB_TOOLS.on : WEB_TOOLS.off}; it applies now.`);
+    } else {
+      return 0;
+    }
+  }
+}
+
+/**
  * Runs one command with its argument text (what follows the command name), answering with its exit code. `session`
- * is the pi session the command runs in (for `/claude-extra-usage allow-session`).
+ * is the pi session the command runs in (for accepting Extra Usage for that session from `/claude-settings`).
  */
 export async function runCommand(name: CommandName, argText: string, owner: Owner, paths: DataPaths, deps: CommandDeps = {}, session?: string): Promise<number> {
   const out = speaker(owner);
@@ -187,42 +248,11 @@ export async function runCommand(name: CommandName, argText: string, owner: Owne
   else if (name === 'claude-logout' && args.length === 0) exit = await logout(paths, out, deps);
   else if (name === 'claude-status' && args.length === 0) {
     const downloaded = existsSync(binaryPath(paths));
-    const settings = readClaudeSettings(paths.data);
     out.say(`Claude Code ${CLAUDE_CODE_VERSION}: ${downloaded ? 'downloaded' : 'not downloaded yet'}\nSigned in: ${signedIn(paths) ? 'yes' : 'no'}\n` +
-      `Claude Code context: ${settings.claudeCodeContext ? CONTEXT.on : CONTEXT.off}\nExtra usage: ${EXTRA_USAGE[settings.extraUsage]}\n` +
-      `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}\nData: ${paths.data}`);
+      `${settingsText(readClaudeSettings(paths.data))}\nData: ${paths.data}`);
     exit = 0;
-  } else if (name === 'claude-context' && args.length === 0) {
-    out.say(`Claude Code context: ${readClaudeSettings(paths.data).claudeCodeContext ? CONTEXT.on : CONTEXT.off}`);
-    exit = 0;
-  } else if (name === 'claude-context' && args.length === 1 && (args[0] === 'on' || args[0] === 'off')) {
-    await save(paths, { claudeCodeContext: args[0] === 'on' });
-    out.say(`Claude Code context: ${CONTEXT[args[0]]}; it applies from the next Claude turn.`);
-    exit = 0;
-  } else if (name === 'claude-extra-usage' && args.length === 0) {
-    const mode = readClaudeSettings(paths.data).extraUsage;
-    out.say(`Extra usage: ${EXTRA_USAGE[mode]}\n\nModes:\n${EXTRA_USAGE_MODES.map((m) => `  ${EXTRA_USAGE[m]}`).join('\n')}\n` +
-      '  allow-session accepts Extra Usage for this pi session only (with the ask mode)');
-    exit = 0;
-  } else if (name === 'claude-extra-usage' && args.length === 1 && (EXTRA_USAGE_MODES as readonly string[]).includes(args[0]!)) {
-    const mode = args[0] as ExtraUsageMode;
-    await save(paths, { extraUsage: mode });
-    deps.extraUsageChanged?.();
-    out.say(`Extra usage: ${EXTRA_USAGE[mode]}; it applies from the next Claude turn.`);
-    exit = 0;
-  } else if (name === 'claude-extra-usage' && args.length === 1 && args[0] === 'allow-session' && session && deps.allowSession) {
-    deps.allowSession(session);
-    const mode = readClaudeSettings(paths.data).extraUsage;
-    out.say(`Extra Usage is accepted for this pi session only, from the next Claude turn.${mode === 'ask' ? '' : ` The mode is ${mode}, so it ${mode === 'strict' ? 'still stops every such turn' : 'already lets them through'}.`}`);
-    exit = 0;
-  } else if (name === 'claude-web' && args.length === 0) {
-    out.say(`Web tools: ${readClaudeSettings(paths.data).webTools ? WEB_TOOLS.on : WEB_TOOLS.off}`);
-    exit = 0;
-  } else if (name === 'claude-web' && args.length === 1 && (args[0] === 'on' || args[0] === 'off')) {
-    await save(paths, { webTools: args[0] === 'on' });
-    deps.webToolsChanged?.(args[0] === 'on');
-    out.say(`Web tools: ${WEB_TOOLS[args[0]]}; it applies now.`);
-    exit = 0;
+  } else if (name === 'claude-settings' && args.length === 0) {
+    exit = await settingsMenu(owner, paths, out, deps, session);
   } else {
     out.say(usage(name));
     exit = 2;
