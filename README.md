@@ -96,6 +96,7 @@ Everything goes in `~/.pi/agent/pi-provider-claude/` (under `$PI_CODING_AGENT_DI
 - `tmp/`: an empty working folder per web tool call, removed when it ends.
 - `run/`: private session files while a process runs.
 - `settings.json`: `claudeCodeContext` and `extraUsage`.
+- `claude-stderr.log`: the error output of the last Claude Code process that exited mid-turn (private, `0600`). The turn's error points to it. It is kept out of the error message because pi starts a turn again when the message reads like a transient error, which would be another request on your plan.
 
 ## Terms
 
