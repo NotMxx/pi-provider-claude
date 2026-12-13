@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSyn
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { normalizeContext, type AssistantMessageEvent, type Message, type Provider } from '@earendil-works/pi-ai';
-import { binaryPath } from '../src/binary.ts';
+import { binaryPath, claudePlatform, PINNED } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';
 import { createExtension, ownerOf } from '../src/extension.ts';
 import { EXTRA_USAGE_WARNING } from '../src/provider/provider.ts';
@@ -181,7 +181,11 @@ test('commands print through pi\'s notifications and ask through its dialogs; a 
   assert.deepEqual(pi.shown.notify, [["Claude Code context: on (Claude Code keeps its own system prompt and pi's is added to it); it applies from the next Claude turn.", 'info']]);
   await pi.commands.get('claude-login').handler('', pi.ctx);
   assert.equal(pi.shown.confirm[0]![0], 'Claude Code download');
-  assert.match(pi.shown.confirm[0]![1], /^Claude Code 2\.1\.332 needs a one-time download of about 177 MB \(384 MB on disk\)\. Download it now\?$/);
+  // The sizes are this machine's platform's: 177 MB (384 MB on disk) on x64, 175 MB (368 MB) on arm64.
+  const pin = PINNED[claudePlatform()]!;
+  const mb = (n: number) => Math.round(n / (1024 * 1024));
+  assert.equal(pi.shown.confirm[0]![1], `Claude Code ${CLAUDE_CODE_VERSION} needs a one-time download of about ${mb(pin.bytes!)} MB (${mb(pin.unpacked!)} MB on disk). Download it now?`);
+  assert.equal(CLAUDE_CODE_VERSION, '2.1.332');
   assert.deepEqual(pi.shown.notify.at(-1), ['Sign-in cancelled; nothing was downloaded.', 'info']);
   assert.equal(existsSync(paths.binDir), false);
 });
