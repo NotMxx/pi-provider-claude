@@ -23,7 +23,7 @@ pi install git:github.com/NotMxx/pi-provider-claude
 
 Then, in pi:
 
-1. Run `/claude-login`. It asks before downloading Claude Code (about 177 MB, 384 MB on disk, on x64), then runs Claude Code's sign-in: open the URL it shows, and paste the code from the browser.
+1. Run `/claude-login`. It asks before downloading Claude Code (about 177 MB, 384 MB on disk, on x64; 175 MB and 368 MB on arm64), then runs Claude Code's sign-in: open the URL it shows, and paste the code from the browser.
 2. Pick a model of the `claude-subscription` provider, such as `claude-opus-5-5`.
 
 Until you sign in, a turn on these models ends with an error that tells you to run `/claude-login`. Nothing downloads on its own.
