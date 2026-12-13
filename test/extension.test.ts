@@ -114,7 +114,7 @@ test('a turn without the binary ends with an error telling the owner to run /cla
   const r = await turn(pi.providers[0]!, [user('Hi')]);
   assert.deepEqual(r.kinds, ['error']);
   assert.equal(r.msg.stopReason, 'error');
-  assert.equal(r.msg.errorMessage, `Claude Code ${CLAUDE_CODE_VERSION} is not installed for pi-provider-claude. Run /claude-login: it asks before downloading it (about 127 MB) and then signs you in to your Claude subscription.`);
+  assert.equal(r.msg.errorMessage, `Claude Code ${CLAUDE_CODE_VERSION} is not installed for pi-provider-claude. Run /claude-login: it asks before downloading it (about 177 MB) and then signs you in to your Claude subscription.`);
   assert.equal(existsSync(paths.binDir), false);
 });
 
@@ -181,7 +181,7 @@ test('commands print through pi\'s notifications and ask through its dialogs; a 
   assert.deepEqual(pi.shown.notify, [["Claude Code context: on (Claude Code keeps its own system prompt and pi's is added to it); it applies from the next Claude turn.", 'info']]);
   await pi.commands.get('claude-login').handler('', pi.ctx);
   assert.equal(pi.shown.confirm[0]![0], 'Claude Code download');
-  assert.match(pi.shown.confirm[0]![1], /^Claude Code 2\.1\.311 needs a one-time download of about 127 MB \(280 MB on disk\)\. Download it now\?$/);
+  assert.match(pi.shown.confirm[0]![1], /^Claude Code 2\.1\.332 needs a one-time download of about 177 MB \(384 MB on disk\)\. Download it now\?$/);
   assert.deepEqual(pi.shown.notify.at(-1), ['Sign-in cancelled; nothing was downloaded.', 'info']);
   assert.equal(existsSync(paths.binDir), false);
 });

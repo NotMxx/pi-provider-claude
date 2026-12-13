@@ -28,10 +28,10 @@ function stubFetch(body: Buffer | (() => Response)) {
 
 const pinned = (integrity: string) => ({ 'linux-x64': { integrity } });
 
-test('PINNED holds the npm integrity of both Linux packages of Claude Code 2.1.311', () => {
-  assert.equal(CLAUDE_CODE_VERSION, '2.1.311');
-  assert.equal(PINNED['linux-x64']!.integrity, 'sha512-dk1lVMt7n+NlYucKM7dLp/PfrK32pa/4oKQkacfazlSj8rG+hkH67wnDnaFG9Gs2al3OjK8PTVHgZ2WGHXoWUg==');
-  assert.equal(PINNED['linux-arm64']!.integrity, 'sha512-yZwDmtXmoZcFcCjCaoznOKqjrjjdQyc6PVuh6brANqQcaKpP+WZGuFlgUjgQh86u8HBybHZBB60WWOumKpO6uQ==');
+test('PINNED holds the npm integrity of both Linux packages of Claude Code 2.1.332', () => {
+  assert.equal(CLAUDE_CODE_VERSION, '2.1.332');
+  assert.equal(PINNED['linux-x64']!.integrity, 'sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw==');
+  assert.equal(PINNED['linux-arm64']!.integrity, 'sha512-BlHNEtK38KBPWU31F4lUSS9sHclCyfWbThT1CErvxxH8+XcljYLZlQwdyXBkTD62rw1TgfE1u1a+quMWS0NSJg==');
   assert.deepEqual(Object.keys(PINNED).sort(), ['linux-arm64', 'linux-x64']);
   for (const pin of Object.values(PINNED)) assert.match(pin.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/);
 });
@@ -190,7 +190,7 @@ test('ensureBinary refuses a binary that reports another version', async () => {
   const paths = scratch();
   const pkg = fakePackage({ version: '2.1.299' });
   const { fetch } = stubFetch(pkg.tgz);
-  await refuses(paths, { fetch, platform: 'linux-x64', pinned: pinned(pkg.integrity) }, /reports 2\.1\.299, expected 2\.1\.311/);
+  await refuses(paths, { fetch, platform: 'linux-x64', pinned: pinned(pkg.integrity) }, new RegExp(`reports 2\\.1\\.299, expected ${CLAUDE_CODE_VERSION.replaceAll('.', '\\.')}$`));
 });
 
 test('ensureBinary refuses a platform without a pin', async () => {
@@ -219,10 +219,10 @@ test('ensureBinary asks before a download, with its size, and downloads nothing 
 });
 
 test('PINNED holds the download and unpacked sizes of both Linux packages', () => {
-  assert.deepEqual(PINNED['linux-x64']!.bytes, 132_803_556);
-  assert.deepEqual(PINNED['linux-arm64']!.bytes, 133_363_615);
-  assert.deepEqual(PINNED['linux-x64']!.unpacked, 293_777_338);
-  assert.deepEqual(PINNED['linux-arm64']!.unpacked, 293_659_402);
+  assert.deepEqual(PINNED['linux-x64']!.bytes, 186_117_258);
+  assert.deepEqual(PINNED['linux-arm64']!.bytes, 183_973_219);
+  assert.deepEqual(PINNED['linux-x64']!.unpacked, 402_326_322);
+  assert.deepEqual(PINNED['linux-arm64']!.unpacked, 385_476_434);
 });
 
 test('installedBinary finds the pinned binary without downloading, and nothing for a missing or other-version binary', async () => {
