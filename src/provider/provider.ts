@@ -82,7 +82,9 @@ export interface ClaudeService {
 /**
  * What a turn ends with when Claude Code exits mid-turn. Its error output goes to a private file in the data folder, not
  * into the message: pi (1.6.0 and later) starts a turn again when the message reads like a transient error ("500",
- * "rate limit", "internal error"...), and that new request would be another one on the plan, unseen by the owner.
+ * "rate limit", "internal error"...), and that new request would be another one on the plan, unseen by the owner. The
+ * message names the file but not its folder, whose path (a home or agent folder named like "503" or "timeout") could
+ * read as such an error too.
  */
 function exitMessage(code: unknown, stderr: string, data: string): string {
   const text = stderr.trim();
@@ -92,7 +94,7 @@ function exitMessage(code: unknown, stderr: string, data: string): string {
     mkdirSync(data, { recursive: true, mode: 0o700 });
     writeFileSync(file, stderr, { mode: 0o600 });
     chmodSync(file, 0o600);
-    return `claude exited with ${code}; its last error output is in ${file}`;
+    return `claude exited with ${code}; its error output is in claude-stderr.log in the extension's data folder (/claude-status shows the folder)`;
   } catch {
     return `claude exited with ${code}`;
   }

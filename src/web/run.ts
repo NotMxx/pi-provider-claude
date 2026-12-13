@@ -138,7 +138,8 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>): R
       // The last event is the result. Tool calls come in the assistant events.
       const result = events.findLast((e) => e?.type === 'result');
       if (!result) throw new ClaudeRunError('failed', 'Claude Code gave no result');
-      // The tokens count even when the answer is refused below: the request was made.
+      // Reported before the answer is checked below. A refused answer becomes a thrown tool error, which carries no usage to
+      // pi, so only a successful call's tokens reach the session totals.
       if (result.usage && typeof result.usage === 'object') run.onUsage?.(toUsage(result.usage));
       const used = events.flatMap((e) => (e?.type === 'assistant' ? (e.message?.content ?? []) : []))
         .filter((b) => b?.type === 'tool_use' || b?.type === 'server_tool_use').map((b) => b.name);
