@@ -49,12 +49,15 @@ Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11
 | `/claude-status` | Shows Claude Code's version, whether you are signed in, the settings and the data folder |
 | `/claude-context [on\|off]` | Shows or sets the Claude Code context switch (default off) |
 | `/claude-extra-usage [strict\|ask\|allow\|allow-session]` | Shows or sets what a turn billed to Extra Usage does (default ask) |
+| `/claude-web [on\|off]` | Shows, or turns on or off, the web tools below (default on) |
 
 Settings apply from the next Claude turn.
 
 ## Web tools
 
 The extension also gives pi two tools, whatever model the session runs on. Each call runs Claude Code once, on Claude Haiku 5.5, with only that one tool allowed, in an empty throwaway folder, and is stopped after 90 seconds. **Each call is a Haiku turn on your Claude plan.**
+
+`/claude-web off` hides both tools from the model at once, and every later session and subagent starts without them; `/claude-web on` brings them back. Only these two tools are shown or hidden. With the tools on, a session started without them (`pi --tools`) is left as it is.
 
 | Tool | Parameters | What it does |
 |---|---|---|
@@ -96,7 +99,7 @@ Everything goes in `~/.pi/agent/pi-provider-claude/` (under `$PI_CODING_AGENT_DI
 - `work/`: an empty working folder per conversation.
 - `tmp/`: an empty working folder per web tool call, removed when it ends.
 - `run/`: private session files while a process runs.
-- `settings.json`: `claudeCodeContext` and `extraUsage`.
+- `settings.json`: `claudeCodeContext`, `extraUsage` and `webTools`.
 - `claude-stderr.log`: the error output of the last Claude Code process that exited mid-turn (private, `0600`). The turn's error points to it. It is kept out of the error message because pi starts a turn again when the message reads like a transient error, which would be another request on your plan.
 
 ## Terms

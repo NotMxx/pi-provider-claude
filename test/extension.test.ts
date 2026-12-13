@@ -18,7 +18,7 @@ const FAKE_RUN = join(import.meta.dirname, 'fixtures', 'fake-claude-run.mjs');
 const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'];
 
 /** A fake pi API recording registrations, and a UI context recording what the extension shows and asks. */
-function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[] } = {}) {
+function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[] } = {}, otherTools: string[] = []) {
   const providers: Provider[] = [];
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
@@ -36,17 +36,22 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
     },
     sessionManager: { getSessionId: () => sessionId },
   };
+  // pi's active tools: another package's first, then the extension's as it registers them.
+  const active: string[] = [...otherTools];
+  const activeSets: string[][] = [];
   const pi: any = {
     registerProvider: (p: Provider) => providers.push(p),
     registerCommand: (name: string, options: unknown) => commands.set(name, options),
-    registerTool: (tool: any) => tools.set(tool.name, tool),
+    registerTool: (tool: any) => { tools.set(tool.name, tool); active.push(tool.name); },
+    getActiveTools: () => [...active],
+    setActiveTools: (names: string[]) => { active.splice(0, active.length, ...names); activeSets.push([...names]); },
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
   createExtension({ paths })(pi);
-  const emit = async (event: string) => { for (const h of handlers.get(event) ?? []) await h({ type: event }, ctx); };
+  const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   /** Runs a registered tool as pi's agent loop would. */
   const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
-  return { providers, commands, tools, handlers, shown, ctx, emit, callTool, setSession: (id: string) => { sessionId = id; } };
+  return { providers, commands, tools, handlers, shown, ctx, emit, callTool, active, activeSets, setSession: (id: string) => { sessionId = id; } };
 }
 
 /**
@@ -95,7 +100,7 @@ test('the extension registers the claude-subscription provider with the plugin\'
     assert.deepEqual(m.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 'a subscription, not per-token billing');
     assert.equal(m.promptCache, undefined, 'no cache warming requests on the plan');
   }
-  assert.deepEqual([...pi.commands.keys()], ['claude-login', 'claude-logout', 'claude-status', 'claude-context', 'claude-extra-usage']);
+  assert.deepEqual([...pi.commands.keys()], ['claude-login', 'claude-logout', 'claude-status', 'claude-context', 'claude-extra-usage', 'claude-web']);
   assert.deepEqual(pi.commands.get('claude-extra-usage').getArgumentCompletions('a').map((c: any) => c.value), ['ask', 'allow', 'allow-session']);
   assert.deepEqual([...pi.tools.keys()], ['claude_web_search', 'claude_web_fetch']);
   assert.deepEqual([...pi.handlers.keys()].sort(), ['agent_start', 'session_shutdown', 'session_start']);
@@ -272,4 +277,25 @@ test('the sign-in code is asked as a login (blockedKind auth), so a host shows i
   assert.equal(await ownerOf(ctx).ask('Paste the code from the browser:'), 'the-code');
   assert.deepEqual(calls, [['Paste the code from the browser:', undefined, { blockedKind: 'auth' }]]);
   assert.equal(await ownerOf({ hasUI: false } as any).ask('q'), null);
+});
+
+test('/claude-web off hides the web tools at once and in every later session; on brings them back; others are untouched', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const pi = load(paths, {}, ['read', 'web_search']);
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.deepEqual(pi.activeSets, [], 'on by default: the tool set is left alone');
+  await pi.commands.get('claude-web').handler('off', pi.ctx);
+  assert.deepEqual(pi.active, ['read', 'web_search']);
+  const next = load(paths, {}, ['read']);
+  await next.emit('session_start', { reason: 'startup' });
+  assert.deepEqual(next.active, ['read'], 'a new session, or a subagent, starts with them off');
+  await pi.commands.get('claude-web').handler('on', pi.ctx);
+  assert.deepEqual(pi.active, ['read', 'web_search', 'claude_web_search', 'claude_web_fetch']);
+});
+
+test('with the web tools on, a session that left them out (pi --tools) is not changed', async () => {
+  const pi = load(dataPaths(join(scratch('ppc-ext-'), 'data')), {}, ['read']);
+  pi.active.splice(1);
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.deepEqual(pi.active, ['read']);
 });
