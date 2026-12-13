@@ -5,7 +5,7 @@ A [pi](https://github.com/earendil-works/pi) extension that serves your own Clau
 - It runs one warm Claude Code process per conversation, kept across tool rounds and prompts, so the prompt cache keeps working. A reviewer or compaction call that resends the conversation, or another session with the same opening, never takes or closes it.
 - pi runs every tool: Claude Code's own tools are off, and pi's tools reach Claude through an in-process MCP bridge. pi's approvals, extensions and subagents apply. Parallel tool calls, images both ways, thinking, abort and several conversations at once work.
 - Two web tools, `claude_web_search` and `claude_web_fetch`, search the web and read pages with Claude Code's own `WebSearch` and `WebFetch`, on the same sign-in (see [Web tools](#web-tools)).
-- It uses a pinned Claude Code release (2.1.332) from the npm registry, checked against a pinned hash. It downloads it only when you run `/claude-login` and say yes.
+- It uses a pinned Claude Code release (2.1.346) from the npm registry, checked against a pinned hash. It downloads it only when you run `/claude-login` and say yes.
 - You sign in through Claude Code's own login, in a folder of the extension's own, separate from your `~/.claude`.
 
 Status: early (0.1.0). Linux x64 and arm64, where Claude Code's pinned binary is published.
@@ -23,7 +23,7 @@ pi install git:github.com/NotMxx/pi-provider-claude
 
 Then, in pi:
 
-1. Run `/claude-login`. It asks before downloading Claude Code (about 177 MB, 384 MB on disk, on x64; 175 MB and 368 MB on arm64), then runs Claude Code's sign-in: open the URL it shows, and paste the code from the browser.
+1. Run `/claude-login`. It asks before downloading Claude Code (about 148 MB, 291 MB on disk, on x64; 152 MB and 313 MB on arm64), then runs Claude Code's sign-in: open the URL it shows, and paste the code from the browser.
 2. Pick a model of the `claude-subscription` provider, such as `claude-opus-5-5`.
 
 Until you sign in, a turn on these models ends with an error that tells you to run `/claude-login`. Nothing downloads on its own.

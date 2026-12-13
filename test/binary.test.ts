@@ -28,10 +28,10 @@ function stubFetch(body: Buffer | (() => Response)) {
 
 const pinned = (integrity: string) => ({ 'linux-x64': { integrity } });
 
-test('PINNED holds the npm integrity of both Linux packages of Claude Code 2.1.332', () => {
-  assert.equal(CLAUDE_CODE_VERSION, '2.1.332');
-  assert.equal(PINNED['linux-x64']!.integrity, 'sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw==');
-  assert.equal(PINNED['linux-arm64']!.integrity, 'sha512-BlHNEtK38KBPWU31F4lUSS9sHclCyfWbThT1CErvxxH8+XcljYLZlQwdyXBkTD62rw1TgfE1u1a+quMWS0NSJg==');
+test('PINNED holds the npm integrity of both Linux packages of Claude Code 2.1.346', () => {
+  assert.equal(CLAUDE_CODE_VERSION, '2.1.346');
+  assert.equal(PINNED['linux-x64']!.integrity, 'sha512-Q6rFxBhRL4snF1iEsAVkDXGYQbSEDjgkbDmmtCBhFHYt1N3v0k7AB0R6MZFbqkUBvRclX5RD9lDNfYMqrPrM8w==');
+  assert.equal(PINNED['linux-arm64']!.integrity, 'sha512-iQs5/P0ZcPgI3pkT8wN3m1eQFGrIO9YotOAGJic7Zsx5YNJzMxi2oBroNsj1SJgcY7f2nyQeDj5T/qaYw+lYcA==');
   assert.deepEqual(Object.keys(PINNED).sort(), ['linux-arm64', 'linux-x64']);
   for (const pin of Object.values(PINNED)) assert.match(pin.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/);
 });
@@ -219,10 +219,10 @@ test('ensureBinary asks before a download, with its size, and downloads nothing 
 });
 
 test('PINNED holds the download and unpacked sizes of both Linux packages', () => {
-  assert.deepEqual(PINNED['linux-x64']!.bytes, 186_117_258);
-  assert.deepEqual(PINNED['linux-arm64']!.bytes, 183_973_219);
-  assert.deepEqual(PINNED['linux-x64']!.unpacked, 402_326_322);
-  assert.deepEqual(PINNED['linux-arm64']!.unpacked, 385_476_434);
+  assert.deepEqual(PINNED['linux-x64']!.bytes, 155_155_597);
+  assert.deepEqual(PINNED['linux-arm64']!.bytes, 159_358_979);
+  assert.deepEqual(PINNED['linux-x64']!.unpacked, 305_489_330);
+  assert.deepEqual(PINNED['linux-arm64']!.unpacked, 327_739_730);
 });
 
 test('installedBinary finds the pinned binary without downloading, and nothing for a missing or other-version binary', async () => {

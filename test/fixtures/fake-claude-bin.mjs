@@ -5,7 +5,7 @@
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const VERSION = '2.1.332';
+const VERSION = '2.1.346';
 const args = process.argv.slice(2);
 const config = process.env.CLAUDE_CONFIG_DIR;
 if (config && process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ args, config }) + '\n');
