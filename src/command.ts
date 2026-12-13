@@ -1,5 +1,5 @@
 // The pi commands: `/claude-login`, `/claude-logout`, `/claude-status`, `/claude-context [on|off]` and
-// `/claude-extra-usage [strict|ask|allow|allow-session]`.
+// `/claude-extra-usage [strict|ask|allow|allow-session]` and `/claude-web [on|off]`.
 // Everything the owner sees goes through `owner.print` and every answer comes from `owner.ask` or
 // `owner.confirm` (pi's `ctx.ui`), so the extension never drives the terminal: Claude Code's sign-in runs with piped
 // stdio, its output is cleaned and forwarded, and its code prompt becomes a question.
@@ -26,6 +26,8 @@ export interface CommandDeps {
   allowSession?: (session: string) => void;
   /** The Extra Usage mode was changed: past declines no longer hold. */
   extraUsageChanged?: () => void;
+  /** Shows or hides the web tools in the running session, after `/claude-web on|off` saved the setting. */
+  webToolsChanged?: (on: boolean) => void;
 }
 
 /** The commands with what they take, as pi lists them. */
@@ -35,8 +37,14 @@ export const COMMANDS = {
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
   'claude-context': { args: '[on|off]', text: 'Keep Claude Code\'s own system prompt under pi\'s, or not (default off)' },
   'claude-extra-usage': { args: '[strict|ask|allow|allow-session]', text: 'What a turn billed to Extra Usage does (default ask)' },
+  'claude-web': { args: '[on|off]', text: 'Let the model search and read the web through Claude Code, or not (default on)' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
+
+const WEB_TOOLS = {
+  on: 'on (the model sees claude_web_search and claude_web_fetch; each call is a Haiku turn on your plan)',
+  off: 'off (the model does not see claude_web_search or claude_web_fetch)',
+};
 
 const PRINT_MAX = 8000;
 const PROMPT = /Paste code here if prompted\s*>\s*$/;
@@ -181,7 +189,8 @@ export async function runCommand(name: CommandName, argText: string, owner: Owne
     const downloaded = existsSync(binaryPath(paths));
     const settings = readClaudeSettings(paths.data);
     out.say(`Claude Code ${CLAUDE_CODE_VERSION}: ${downloaded ? 'downloaded' : 'not downloaded yet'}\nSigned in: ${signedIn(paths) ? 'yes' : 'no'}\n` +
-      `Claude Code context: ${settings.claudeCodeContext ? CONTEXT.on : CONTEXT.off}\nExtra usage: ${EXTRA_USAGE[settings.extraUsage]}\nData: ${paths.data}`);
+      `Claude Code context: ${settings.claudeCodeContext ? CONTEXT.on : CONTEXT.off}\nExtra usage: ${EXTRA_USAGE[settings.extraUsage]}\n` +
+      `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}\nData: ${paths.data}`);
     exit = 0;
   } else if (name === 'claude-context' && args.length === 0) {
     out.say(`Claude Code context: ${readClaudeSettings(paths.data).claudeCodeContext ? CONTEXT.on : CONTEXT.off}`);
@@ -205,6 +214,14 @@ export async function runCommand(name: CommandName, argText: string, owner: Owne
     deps.allowSession(session);
     const mode = readClaudeSettings(paths.data).extraUsage;
     out.say(`Extra Usage is accepted for this pi session only, from the next Claude turn.${mode === 'ask' ? '' : ` The mode is ${mode}, so it ${mode === 'strict' ? 'still stops every such turn' : 'already lets them through'}.`}`);
+    exit = 0;
+  } else if (name === 'claude-web' && args.length === 0) {
+    out.say(`Web tools: ${readClaudeSettings(paths.data).webTools ? WEB_TOOLS.on : WEB_TOOLS.off}`);
+    exit = 0;
+  } else if (name === 'claude-web' && args.length === 1 && (args[0] === 'on' || args[0] === 'off')) {
+    await save(paths, { webTools: args[0] === 'on' });
+    deps.webToolsChanged?.(args[0] === 'on');
+    out.say(`Web tools: ${WEB_TOOLS[args[0]]}; it applies now.`);
     exit = 0;
   } else {
     out.say(usage(name));

@@ -47,6 +47,9 @@ export function ownerOf(ctx: ExtensionContext): Owner {
   };
 }
 
+/** The extension's web tools. */
+const WEB_TOOLS = ['claude_web_search', 'claude_web_fetch'];
+
 export function createExtension(options: ExtensionOptions = {}) {
   return function piProviderClaude(pi: ExtensionAPI): void {
     const paths = options.paths ?? dataPaths();
@@ -59,6 +62,17 @@ export function createExtension(options: ExtensionOptions = {}) {
     const remember = (_event: unknown, ctx: ExtensionContext) => { latest = ctx; };
     pi.on('session_start', remember);
     pi.on('agent_start', remember);
+
+    // `/claude-web on|off`: whether the model sees the web tools. Only this extension's own tools are shown or hidden.
+    const showWebTools = (on: boolean) => {
+      const active = pi.getActiveTools();
+      const next = on ? [...active, ...WEB_TOOLS.filter((n) => !active.includes(n))] : active.filter((n) => !WEB_TOOLS.includes(n));
+      // An unchanged set is not set again: a new one rebuilds the system prompt, and so its cache.
+      if (next.length !== active.length) pi.setActiveTools(next);
+    };
+    // A session starts with them hidden when they are off. When on, it is left alone, so a session started without them
+    // (pi --tools) stays so.
+    pi.on('session_start', () => { if (!readClaudeSettings(paths.data).webTools) showWebTools(false); });
 
     // The usage-credit guard's side in pi, one for the provider and the web tools: a session's yes or no holds for both.
     const extraUsage: ExtraUsageHooks = {
@@ -149,6 +163,7 @@ export function createExtension(options: ExtensionOptions = {}) {
     const completions: Partial<Record<CommandName, readonly string[]>> = {
       'claude-context': ['on', 'off'],
       'claude-extra-usage': [...EXTRA_USAGE_MODES, 'allow-session'],
+      'claude-web': ['on', 'off'],
     };
     for (const name of Object.keys(COMMANDS) as CommandName[]) {
       const choices = completions[name];
@@ -157,7 +172,7 @@ export function createExtension(options: ExtensionOptions = {}) {
         ...(choices ? { getArgumentCompletions: (prefix: string) => choices.filter((c) => c.startsWith(prefix.trim())).map((c) => ({ value: c, label: c })) } : {}),
         handler: async (args, ctx) => {
           latest = ctx;
-          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear() }, ctx.sessionManager.getSessionId());
+          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear(), webToolsChanged: showWebTools }, ctx.sessionManager.getSessionId());
         },
       });
     }

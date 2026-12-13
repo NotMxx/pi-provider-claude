@@ -174,7 +174,8 @@ test('status shows the version, the sign-in, the settings (defaults: context off
   placeBinary(paths);
   signIn(paths);
   assert.equal(await runCommand('claude-status', '', owner, paths, fake.deps), 0);
-  const settings = "Claude Code context: off (pi's system prompt replaces Claude Code's)\nExtra usage: ask (you are warned and asked; a yes holds for that pi session only)";
+  const settings = "Claude Code context: off (pi's system prompt replaces Claude Code's)\nExtra usage: ask (you are warned and asked; a yes holds for that pi session only)\n" +
+    "Web tools: on (the model sees claude_web_search and claude_web_fetch; each call is a Haiku turn on your plan)";
   assert.deepEqual(owner.printed, [
     `Claude Code ${CLAUDE_CODE_VERSION}: not downloaded yet\nSigned in: no\n${settings}\nData: ${paths.data}`,
     `Claude Code ${CLAUDE_CODE_VERSION}: downloaded\nSigned in: yes\n${settings}\nData: ${paths.data}`,
@@ -207,7 +208,7 @@ test('extra-usage shows the mode (ask by default) and what each does, and sets s
   assert.equal(await runCommand('claude-extra-usage', '', owner, paths, fake.deps), 0);
   await runCommand('claude-context', 'on', owner, paths, fake.deps);
   assert.equal(await runCommand('claude-extra-usage', 'strict', owner, paths, fake.deps), 0);
-  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: true, extraUsage: 'strict' });
+  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: true, extraUsage: 'strict', webTools: true });
   assert.equal(await runCommand('claude-extra-usage', 'allow', owner, paths, fake.deps), 0);
   assert.equal(readClaudeSettings(paths.data).extraUsage, 'allow');
   writeFileSync(join(paths.data, 'settings.json'), '{"extraUsage":"sometimes"}');
@@ -223,6 +224,25 @@ test('extra-usage shows the mode (ask by default) and what each does, and sets s
   ]);
 });
 
+test('web shows whether the web tools are on (on by default), switches them without touching the other settings, at once', async () => {
+  const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
+  const owner = fakeOwner();
+  const changes: boolean[] = [];
+  const deps = { ...fakeDeps().deps, webToolsChanged: (on: boolean) => { changes.push(on); } };
+  assert.equal(await runCommand('claude-web', '', owner, paths, deps), 0);
+  await runCommand('claude-extra-usage', 'strict', owner, paths, deps);
+  assert.equal(await runCommand('claude-web', 'off', owner, paths, deps), 0);
+  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: false, extraUsage: 'strict', webTools: false });
+  assert.equal(await runCommand('claude-web', ' on ', owner, paths, deps), 0);
+  assert.equal(readClaudeSettings(paths.data).webTools, true);
+  assert.deepEqual(changes, [false, true]);
+  assert.deepEqual(owner.printed.filter((t) => t.startsWith('Web tools')), [
+    "Web tools: on (the model sees claude_web_search and claude_web_fetch; each call is a Haiku turn on your plan)",
+    "Web tools: off (the model does not see claude_web_search or claude_web_fetch); it applies now.",
+    "Web tools: on (the model sees claude_web_search and claude_web_fetch; each call is a Haiku turn on your plan); it applies now.",
+  ]);
+});
+
 test('extra-usage allow-session accepts Extra Usage for the current pi session only, in memory', async () => {
   const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
   const owner = fakeOwner();
@@ -235,7 +255,7 @@ test('extra-usage allow-session accepts Extra Usage for the current pi session o
 });
 
 test('wrong arguments print the command\'s usage and return 2', async () => {
-  for (const [name, args] of [['claude-context', 'maybe'], ['claude-login', 'now'], ['claude-extra-usage', 'sometimes'], ['claude-status', 'x']] as const) {
+  for (const [name, args] of [['claude-context', 'maybe'], ['claude-login', 'now'], ['claude-extra-usage', 'sometimes'], ['claude-status', 'x'], ['claude-web', 'maybe']] as const) {
     const owner = fakeOwner();
     assert.equal(await runCommand(name, args, owner, scratch(), fakeDeps().deps), 2);
     const { args: usage, text } = COMMANDS[name];

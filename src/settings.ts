@@ -12,6 +12,8 @@ export interface ClaudeSettings {
    * through with a warning every time.
    */
   extraUsage: ExtraUsageMode;
+  /** Whether the model sees the web tools, `claude_web_search` and `claude_web_fetch` (default true). */
+  webTools: boolean;
 }
 
 export const EXTRA_USAGE_MODES = ['strict', 'ask', 'allow'] as const;
@@ -25,15 +27,15 @@ const FILE = 'settings.json';
 export function readClaudeSettings(dataDir: string): ClaudeSettings {
   try {
     const saved = JSON.parse(readFileSync(join(dataDir, FILE), 'utf8'));
-    return { claudeCodeContext: saved?.claudeCodeContext === true, extraUsage: mode(saved?.extraUsage) };
+    return { claudeCodeContext: saved?.claudeCodeContext === true, extraUsage: mode(saved?.extraUsage), webTools: saved?.webTools !== false };
   } catch {
-    return { claudeCodeContext: false, extraUsage: 'ask' };
+    return { claudeCodeContext: false, extraUsage: 'ask', webTools: true };
   }
 }
 
 /** Saves the settings in `dataDir` (which must exist), readable by the owner only. */
-export function writeClaudeSettings(dataDir: string, settings: ClaudeSettings): void {
+export function writeClaudeSettings(dataDir: string, settings: Omit<ClaudeSettings, 'webTools'> & Partial<Pick<ClaudeSettings, 'webTools'>>): void {
   const temp = join(dataDir, `.${FILE}.${process.pid}`);
-  writeFileSync(temp, JSON.stringify({ claudeCodeContext: settings.claudeCodeContext, extraUsage: settings.extraUsage }) + '\n', { mode: 0o600 });
+  writeFileSync(temp, JSON.stringify({ claudeCodeContext: settings.claudeCodeContext, extraUsage: settings.extraUsage, webTools: settings.webTools !== false }) + '\n', { mode: 0o600 });
   renameSync(temp, join(dataDir, FILE));
 }
