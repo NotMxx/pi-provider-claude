@@ -211,6 +211,7 @@ test('claude_web_search answers the results as a list, with the results in detai
   const out = await load(paths).callTool('claude_web_search', { query: 'node lts' });
   assert.deepEqual(out.content, [{ type: 'text', text: '1. Node.js 24\n   https://nodejs.org/24\n   LTS' }]);
   assert.deepEqual(out.details, { results: [{ title: 'Node.js 24', url: 'https://nodejs.org/24', snippet: 'LTS' }] });
+  assert.deepEqual(out.usage, { input: 100, output: 20, cacheRead: 5, cacheWrite: 7, totalTokens: 132, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, 'pi counts the Haiku turn in the session totals');
   const seen = fake.record();
   assert.equal(seen.argv[seen.argv.indexOf('--model') + 1], 'claude-haiku-5-5');
   assert.equal(seen.argv[seen.argv.indexOf('--tools') + 1], 'WebSearch');
@@ -222,6 +223,7 @@ test('claude_web_fetch answers the page text from WebFetch', async () => {
   installWeb(paths, 'fetched');
   const out = await load(paths).callTool('claude_web_fetch', { url: 'https://example.com/a' });
   assert.deepEqual(out.content, [{ type: 'text', text: 'the page text' }]);
+  assert.equal(out.usage.totalTokens, 132);
 });
 
 test('extra usage, ask (default): a billed web request asks pi\'s UI; a no stops it, and the session\'s later requests and turns stop before Claude Code', async () => {

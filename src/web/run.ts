@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { billedToExtraUsage, classifiedMessage, EXTRA_USAGE_REJECTION, limitMessage, type RateLimitInfo } from '../billing.ts';
+import type { Usage } from '@earendil-works/pi-ai';
 import { claudeEnv, type DataPaths } from '../env.ts';
 
 export interface ClaudeRun {
@@ -26,6 +27,8 @@ export interface ClaudeRun {
    * for it before answering, even when Claude Code finished first.
    */
   onBilled?: (signal?: AbortSignal) => Promise<void>;
+  /** Given the run's tokens, from Claude Code's result event, when it reports them. */
+  onUsage?: (usage: Usage) => void;
 }
 
 /** `limit`: the plan's usage limit or a rate limit; `billing`: Extra Usage refused; `failed`: anything else. */
@@ -45,7 +48,19 @@ export const LIMIT = /usage limit|rate limit|rate_limit|overloaded|quota|429/i;
 
 const MAX_OUTPUT = 2 * 1024 * 1024;
 
-type Event = { type?: string; rate_limit_info?: RateLimitInfo; message?: { content?: { type?: string; name?: string }[] }; is_error?: boolean; result?: unknown; subtype?: string };
+type ResultUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+type Event = {
+  type?: string; rate_limit_info?: RateLimitInfo; message?: { content?: { type?: string; name?: string }[] };
+  is_error?: boolean; result?: unknown; subtype?: string; usage?: ResultUsage;
+};
+
+const count = (n: unknown) => (typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0);
+
+/** Claude Code's token counts in pi's shape. The plan is not billed per token, so the cost is 0, as for a turn. */
+export function toUsage(u: ResultUsage): Usage {
+  const usage = { input: count(u.input_tokens), output: count(u.output_tokens), cacheRead: count(u.cache_read_input_tokens), cacheWrite: count(u.cache_creation_input_tokens) };
+  return { ...usage, totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+}
 
 /** A runner on the extension's Claude Code; `binary` gives its path, or throws why it cannot (it never downloads). */
 export function claudeRunner(paths: DataPaths, binary: () => Promise<string>): RunClaude {
@@ -123,6 +138,8 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>): R
       // The last event is the result. Tool calls come in the assistant events.
       const result = events.findLast((e) => e?.type === 'result');
       if (!result) throw new ClaudeRunError('failed', 'Claude Code gave no result');
+      // The tokens count even when the answer is refused below: the request was made.
+      if (result.usage && typeof result.usage === 'object') run.onUsage?.(toUsage(result.usage));
       const used = events.flatMap((e) => (e?.type === 'assistant' ? (e.message?.content ?? []) : []))
         .filter((b) => b?.type === 'tool_use' || b?.type === 'server_tool_use').map((b) => b.name);
       if (result.is_error || typeof result.result !== 'string') {

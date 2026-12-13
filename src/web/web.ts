@@ -13,7 +13,7 @@ const TIMEOUT_MS = 90_000;
 const SEARCH_SYSTEM = `You run exactly one web search with the WebSearch tool and report its results. Never search twice. ${RESULTS_FORMAT}`;
 const WEBFETCH_SYSTEM = `Fetch the page with the WebFetch tool once, then answer for another assistant. ${EXTRACT_SYSTEM}`;
 
-export type WebOptions = Pick<ClaudeRun, 'signal' | 'onBilled'>;
+export type WebOptions = Pick<ClaudeRun, 'signal' | 'onBilled' | 'onUsage'>;
 
 export interface WebRequests {
   search(query: string, options?: WebOptions): Promise<SearchResult[]>;

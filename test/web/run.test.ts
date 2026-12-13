@@ -147,3 +147,12 @@ test('a Claude Code that exits while the guard decides still ends with the guard
     kind('billing', /^Claude Code billing: no$/));
   assert.deepEqual(await leftIn(fake.paths.tmpDir), []);
 });
+
+test('the run reports the tokens of its result to onUsage, in pi\'s shape, at no cost (a subscription)', async () => {
+  const seen: unknown[] = [];
+  assert.equal(await (await fakeClaude('fetched')).run({ prompt: 'p', system: 's', model: 'm', tools: 'WebFetch', onUsage: (u) => seen.push(u) }), 'the page text');
+  assert.deepEqual(seen, [{ input: 100, output: 20, cacheRead: 5, cacheWrite: 7, totalTokens: 132, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }]);
+  const none: unknown[] = [];
+  await (await fakeClaude('ok')).run({ prompt: 'p', system: 's', model: 'm', onUsage: (u) => none.push(u) });
+  assert.deepEqual(none, [], 'a result without usage reports nothing');
+});
