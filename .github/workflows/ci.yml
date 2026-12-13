@@ -33,13 +33,13 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
-  # The extension in a real pi, on the oldest pi it supports and the newest it was tested with: it loads, lists its
-  # models and runs a turn with a tool call against the fake Claude Code.
+  # The extension in a real pi, on the oldest pi it supports, the one its types come from, and the newest it was tested
+  # with: it loads, lists its models and runs a turn with a tool call against the fake Claude Code.
   pi:
     strategy:
       fail-fast: false
       matrix:
-        pi: ['0.99.1', '1.5.2']
+        pi: ['0.99.1', '1.5.2', '1.10.0']
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
