@@ -139,6 +139,11 @@ function installPrevious(paths: DataPaths, version: string, script: unknown[]) {
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 100));
+/** Waits until `done` holds: the offer runs unawaited, and checks the binary's version first (slow on a busy runner). */
+async function until(done: () => boolean, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!done() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+}
 
 test('after a new pin, turns keep using the previous Claude Code until the owner downloads the new one', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
@@ -160,7 +165,7 @@ test('a session start offers the new Claude Code to a signed-in owner once; a ye
     return binaryPath(paths);
   });
   await pi.emit('session_start');
-  await settle();
+  await until(() => pi.shown.notify.length > 0);
   assert.deepEqual(pi.shown.confirm, [['Claude Code update', `Claude Code ${CLAUDE_CODE_VERSION} needs a one-time download of about 148 MB (291 MB on disk). Download it now? Until then pi keeps using Claude Code 2.1.300; your sign-in is kept.`]]);
   assert.equal(downloads.length, 1);
   assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} is ready.`, 'info']);
@@ -177,7 +182,7 @@ test('a no at session start downloads nothing and is not asked again in this pi;
     throw new Error('no download expected');
   });
   await pi.emit('session_start');
-  await settle();
+  await until(() => pi.shown.notify.length > 0);
   assert.equal(pi.shown.confirm.length, 1);
   assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} was not downloaded; pi keeps using 2.1.300. /claude-login downloads it.`, 'info']);
   await pi.emit('session_start');

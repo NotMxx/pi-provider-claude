@@ -6,7 +6,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
-import { signedIn } from './account.ts';
+import { signedIn, signInExpired } from './account.ts';
 import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary, previousBinary } from './binary.ts';
 import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
 import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode } from './settings.ts';
@@ -36,7 +36,7 @@ export interface CommandDeps {
 
 /** The commands with what they take, as pi lists them. */
 export const COMMANDS = {
-  'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription, unless already signed in' },
+  'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription (when already signed in, it asks first)' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
   'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools and the context window' },
@@ -151,8 +151,9 @@ async function login(paths: DataPaths, out: ReturnType<typeof speaker>, deps: Co
     out.say(error instanceof DownloadDeclined ? 'Sign-in cancelled; nothing was downloaded.' : (error as Error).message);
     return 1;
   }
-  // After an update only the binary is new: the sign-in in the extension's folder still holds.
-  if (signedIn(paths)) {
+  // After an update only the binary is new: the sign-in in the extension's folder still holds, unless it ran out. One
+  // Anthropic revoked looks the same here, so the owner may sign in again.
+  if (signedIn(paths) && !signInExpired(paths) && !(await out.confirm(SIGN_IN_AGAIN))) {
     out.say('You are signed in to your Claude subscription; the sign-in is kept. To sign in with another account, run /claude-logout first.');
     return 0;
   }
@@ -175,6 +176,9 @@ async function login(paths: DataPaths, out: ReturnType<typeof speaker>, deps: Co
   }
   return code ?? 1;
 }
+
+/** Asked by `/claude-login` when the owner is already signed in. */
+export const SIGN_IN_AGAIN = 'You are already signed in to your Claude subscription. Sign in again? (y/n)';
 
 async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: CommandDeps): Promise<number> {
   const bin = binaryPath(paths);

@@ -44,7 +44,7 @@ Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11
 
 | Command | What it does |
 |---|---|
-| `/claude-login` | Downloads the pinned Claude Code after you say yes, then signs you in to your Claude subscription; when you are already signed in (after an update), it only downloads and keeps the sign-in |
+| `/claude-login` | Downloads the pinned Claude Code after you say yes, then signs you in to your Claude subscription; when you are already signed in (after an update), it downloads and asks whether to sign in again: no keeps the sign-in. A sign-in that has run out is renewed without asking. |
 | `/claude-logout` | Signs out and removes the extension's Claude Code login |
 | `/claude-status` | Shows Claude Code's version (and the previous one turns use until the new one is downloaded), whether you are signed in, the settings and the data folder |
 | `/claude-settings` | A menu of the settings with their values: Claude Code context (default off), Extra usage (default ask), Web tools (default on) and Context window (default 400K) |
