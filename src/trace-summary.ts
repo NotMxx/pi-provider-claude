@@ -27,7 +27,8 @@ export interface TraceSummary {
   truncated: boolean;
 }
 
-interface Turn { skips: string[]; decision?: string; miss?: string }
+/** `resume`: how a new process got its conversation: `native resume`, or `rebuilt: <why no native resume>`. */
+interface Turn { skips: string[]; decision?: string; miss?: string; resume?: string }
 
 const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : 0;
 const str = (v: unknown) => typeof v === 'string' ? v : '?';
@@ -41,7 +42,7 @@ function skipReason(e: Record<string, unknown>): string {
   return reason;
 }
 
-const missNote = (turn: Turn) => turn.miss ? ` (context notes: ${turn.miss})` : '';
+const missNote = (turn: Turn) => `${turn.resume ? ` (${turn.resume})` : ''}${turn.miss ? ` (context notes: ${turn.miss})` : ''}`;
 
 export function summarizeTrace(text: string): TraceSummary {
   const summary: TraceSummary = { turns: 0, cacheRead: 0, cacheWrite: 0, newProcesses: [], breaks: [], tokensLost: 0, ends: {}, malformed: 0, truncated: false };
@@ -65,6 +66,9 @@ export function summarizeTrace(text: string): TraceSummary {
       case 'decision':
         turn.decision = str(e.decision);
         if (typeof e.contextMiss === 'string') turn.miss = e.contextMiss;
+        // Enumerated values only: anything else is not ours to show.
+        if (e.resume === 'native') turn.resume = 'native resume';
+        else if (e.resume === 'rebuilt') turn.resume = typeof e.nativeMiss === 'string' && /^[a-z-]{1,32}$/.test(e.nativeMiss) ? `rebuilt: ${e.nativeMiss}` : 'rebuilt';
         if (e.decision === 'new-process') created.push({ t, process: str(e.process), turn });
         break;
       case 'turn-end': {

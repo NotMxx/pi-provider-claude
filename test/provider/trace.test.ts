@@ -194,6 +194,8 @@ test('S2: tool results followed by user messages are recorded as continued-tool-
 test('a config change names the field that changed, and kept context notes are reused by the new process', async () => {
   let claudeCodeContext = false;
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings({ claudeCodeContext }) });
+  // These cases are about the rebuilt session file (the fallback of a native resume): with nothing kept to resume, a new process rebuilds.
+  writeFileSync(env.paths.transcriptDir, '');
   try {
     const messages: Message[] = [user('one')];
     messages.push((await step(env, messages, { maxTokens: 1000 })).msg, user('two'));
@@ -413,6 +415,8 @@ test('R3-002: a model the plan refuses on the warm process is update-refused, th
 // A new process after the first one, with the context notes the first one kept (changed by `tamper`).
 async function secondProcess(tamper: (file: string) => void, extra: Parameters<typeof step>[2] = { maxTokens: 2000 }) {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  // These cases are about the rebuilt session file (the fallback of a native resume): with nothing kept to resume, a new process rebuilds.
+  writeFileSync(env.paths.transcriptDir, '');
   try {
     const messages: Message[] = [user('one')];
     messages.push((await step(env, messages, { maxTokens: 1000 })).msg, user('two'));

@@ -9,7 +9,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { canonical, userBlocks, type ImagePart, type TextPart } from './history.ts';
 import { hideAccountEmail } from '../privacy.ts';
@@ -30,6 +30,13 @@ export interface ClaudeLaunch {
   effort?: string;
   /** A Claude Code session file to resume from, or undefined for an empty conversation. */
   session?: string;
+  /**
+   * A session Claude Code recorded (in its config folder) to resume natively as a fork, up to and including the transcript
+   * entry `at`: `--resume <id> --fork-session --resume-session-at <at>`. Instead of `session`.
+   */
+  resume?: { id: string; at: string };
+  /** Called when the process has ended, with the session Claude Code recorded for it and its folder, before it is removed. */
+  onRecord?: (text: string, folder: string) => void;
   /** The working folder: empty, and the same for one conversation, because Claude Code's context depends on it. */
   cwd: string;
   /** Where the private folder for the session file goes. */
@@ -100,6 +107,9 @@ export class ClaudeProcess {
   readonly ready: Promise<void>;
   /** The session Claude Code records for this process, in its config folder (`transcript`). */
   readonly sessionId = randomUUID();
+  /** The `uuid` of the transcript entry of the last answer the provider read: `stop` waits for it to be on disk when the record is kept. */
+  entry?: string;
+  private keeps = false;
   private configDir?: string;
   private mark: string;
 
@@ -134,8 +144,10 @@ export class ClaudeProcess {
     }
     // Claude Code records the session under its own id in its config folder; `transcript` reads it, and it is removed
     // when the process ends.
+    if (launch.resume) args.push('--resume', launch.resume.id, '--fork-session', '--resume-session-at', launch.resume.at);
     args.push('--session-id', this.sessionId);
     this.configDir = launch.env.CLAUDE_CONFIG_DIR;
+    this.keeps = launch.onRecord !== undefined;
     // A pi that dies cannot remove the record; the mark in its run folder lets the next pi do it (`removeRecords`).
     mkdirSync(launch.runDir, { recursive: true, mode: 0o700 });
     this.mark = join(launch.runDir, `${this.sessionId}${RECORD}`);
@@ -164,7 +176,12 @@ export class ClaudeProcess {
           this.requests.clear();
           this.wake?.();
           if (this.dir) rmSync(this.dir, { recursive: true, force: true });
-          if (this.configDir) removeRecords(this.configDir, this.sessionId);
+          if (this.configDir) {
+            const record = this.record();
+            if (record) try { launch.onRecord?.(record.text, record.folder); } catch { /* keeping the transcript only helps the next process */ }
+            removeRecords(this.configDir, this.sessionId);
+            if (launch.resume) removeRecords(this.configDir, launch.resume.id);
+          }
           rmSync(this.mark, { force: true });
           resolve(code);
         });
@@ -312,17 +329,29 @@ export class ClaudeProcess {
     }
   }
 
+  /** The session Claude Code has recorded for this process so far (JSON lines) and the folder it is in, if it has. */
+  private record(): { text: string; folder: string } | undefined {
+    for (const file of this.configDir ? recordFiles(this.configDir, this.sessionId) : []) {
+      try { return { text: readFileSync(file, 'utf8'), folder: basename(dirname(file)) }; } catch { /* not this folder */ }
+    }
+    return undefined;
+  }
+
   /** The session Claude Code has recorded for this process so far (JSON lines), or '' when there is none. */
   transcript(): string {
-    for (const file of this.configDir ? recordFiles(this.configDir, this.sessionId) : []) {
-      try { return readFileSync(file, 'utf8'); } catch { /* not this folder */ }
-    }
-    return '';
+    return this.record()?.text ?? '';
   }
 
   /** Asks Claude Code to stop the turn and exit; it gets time to clean up after itself before a kill. */
   async stop() {
     if (this.closed) return;
+    // Claude Code writes an answer's entry to its record a moment after it streams it (about 250 ms in 2.1.346); a record
+    // that is kept for the next process must have it.
+    if (this.keeps && this.entry) {
+      const end = Date.now() + 2000;
+      while (!this.closed && Date.now() < end && !this.transcript().includes(this.entry)) await new Promise((r) => setTimeout(r, 25));
+      if (this.closed) return;
+    }
     void this.request({ subtype: 'interrupt' });
     this.child.stdin!.end();
     const timer = setTimeout(() => this.child.kill('SIGKILL'), this.graceMs);

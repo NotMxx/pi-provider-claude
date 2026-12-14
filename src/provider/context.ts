@@ -7,7 +7,7 @@
 // session (in the extension's own Claude Code folder); the notes it added are read from there and kept here, with the
 // conversation they follow, until the prompt cache they serve has expired.
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionContext } from './history.ts';
 
@@ -102,4 +102,77 @@ export function pruneContext(dir: string, now = Date.now()) {
     const file = join(dir, name);
     try { if (now - statSync(file).mtimeMs > CONTEXT_TTL_MS) rmSync(file, { force: true }); } catch { /* gone */ }
   }
+}
+
+// Claude Code's own transcript of a conversation, kept when its process ends, so the next process resumes it natively
+// (`--resume <session> --fork-session --resume-session-at <entry>`) and sends the same messages the process before it did:
+// the API then reads the prompt cache instead of writing it again. The transcript is Claude Code's session record, copied
+// from the extension's own Claude Code folder into `transcriptDir` (`<key>.jsonl`), with an index beside it (`<key>.json`)
+// that ties pi's messages to the transcript's entries: after each answer, the fingerprints of pi's conversation up to
+// it, as a digest, and the `uuid` of the answer's last entry (an answer of several blocks is several entries, and the cut
+// must be at the last one). It lives as long as the context notes do (`CONTEXT_TTL_MS`); one that expired is not used.
+
+/** Where pi's conversation stood after one of the process's answers, and the answer's last transcript entry. */
+export type Mark = { messages: number; prefix: string; uuid: string; calls: string[] };
+type SavedTranscript = { session: string; folder: string; model: string; thinking: boolean; marks: Mark[] };
+
+/** Why a native resume was not used (the diagnostic trace records it). */
+export type NativeMiss = 'none-saved' | 'history-mismatch' | 'refused' | 'other-model';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const baseOf = (dir: string, key: string) => join(dir, createHash('sha256').update(key).digest('hex').slice(0, 32));
+
+/** The mark of an answer: pi's conversation `fingerprints` up to and including it, its last entry's `uuid` and the tool calls (ids) it made. */
+export const markOf = (fingerprints: string[], uuid: string, calls: string[]): Mark => ({ messages: fingerprints.length, prefix: digest(fingerprints), uuid, calls });
+
+/**
+ * Keeps the transcript `text` of the process `saved.session` for `key`, with the marks whose entry it holds (one Claude
+ * Code had not written yet when the process ended is left out). Nothing is kept for a process with no mark of its own, so
+ * the transcript of an earlier process stays.
+ */
+export function keepTranscript(dir: string, key: string, saved: SavedTranscript, text: string) {
+  const marks = saved.marks.filter((m) => text.includes(m.uuid));
+  if (!marks.length) return;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const base = baseOf(dir, key);
+  writeFileSync(`${base}.jsonl`, text, { mode: 0o600 });
+  writeFileSync(`${base}.json`, JSON.stringify({ ...saved, marks }), { mode: 0o600 });
+}
+
+/**
+ * The newest answer of the transcript kept for `key` that is a leading part of the conversation `fingerprints` (with
+ * something after it), or the reason there is none: nothing kept (or kept more than an hour ago), another model or
+ * thinking switched on or off (the signatures and the cache belong to the model), or a history that has left it.
+ */
+export function inspectTranscript(dir: string, key: string, model: string, thinking: boolean, fingerprints: string[], now = Date.now()):
+  { saved: SavedTranscript; mark: Mark } | { miss: NativeMiss } {
+  const base = baseOf(dir, key);
+  let saved: SavedTranscript;
+  try {
+    if (now - statSync(`${base}.json`).mtimeMs > CONTEXT_TTL_MS) return { miss: 'none-saved' };
+    saved = JSON.parse(readFileSync(`${base}.json`, 'utf8')) as SavedTranscript;
+    statSync(`${base}.jsonl`);
+    if (!UUID.test(saved.session) || !/^[A-Za-z0-9._-]+$/.test(saved.folder) || !Array.isArray(saved.marks)) return { miss: 'none-saved' };
+  } catch {
+    return { miss: 'none-saved' };
+  }
+  if (saved.model !== model || saved.thinking !== thinking) return { miss: 'other-model' };
+  for (const mark of [...saved.marks].sort((a, b) => b.messages - a.messages)) {
+    if (Number.isInteger(mark.messages) && mark.messages >= 1 && mark.messages < fingerprints.length && Array.isArray(mark.calls) && typeof mark.uuid === 'string'
+      && digest(fingerprints.slice(0, mark.messages)) === mark.prefix) return { saved, mark };
+  }
+  return { miss: 'history-mismatch' };
+}
+
+/** Puts the kept transcript back where Claude Code finds a session to resume (its record folder, under the extension's own config). */
+export function restoreTranscript(dir: string, key: string, configDir: string, saved: Pick<SavedTranscript, 'session' | 'folder'>) {
+  const folder = join(configDir, 'projects', saved.folder);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  writeFileSync(join(folder, `${saved.session}.jsonl`), readFileSync(`${baseOf(dir, key)}.jsonl`), { mode: 0o600 });
+}
+
+/** Removes transcripts not used for an hour (both files of each). */
+export function pruneTranscripts(dir: string, now = Date.now()) {
+  pruneContext(dir, now);
 }

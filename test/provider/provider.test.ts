@@ -203,6 +203,8 @@ test('a resumed session writes each answer under its real response id, msg_pi_<i
 
 test('a process after a restart gets Claude Code\'s context where the first process had it; the recorded sessions are removed', async () => {
   const env = setup([{ steps: [{ text: 'Hi.' }, { text: 'Again.' }] }]);
+  // These cases are about the rebuilt session file (the fallback of a native resume): with nothing kept to resume, a new process rebuilds.
+  writeFileSync(env.paths.transcriptDir, '');
   const recorded = () => { try { return readdirSync(join(env.paths.configDir, 'projects', '-fake')); } catch { return []; } };
   const messages = [user('Hello')];
   messages.push((await step(env, messages)).msg as Message);
@@ -421,6 +423,8 @@ test('an image a warm tool call returns reaches Claude Code as MCP image content
 
 test('model, effort and tools change inside the warm process; only a new leading system prompt starts another', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }, { text: 'e' }] }]);
+  // These cases are about the rebuilt session file (the fallback of a native resume): with nothing kept to resume, a new process rebuilds.
+  writeFileSync(env.paths.transcriptDir, '');
   try {
     const messages: Message[] = [user('one')];
     messages.push((await step(env, messages, { reasoning: 'low' })).msg, user('two'));
@@ -1352,8 +1356,8 @@ test('pi\'s request hooks: onPayload sees what goes to Claude Code, onProviderSt
     assert.equal(payloads[0].model, 'claude-haiku-5-5');
     assert.equal(payloads[0].systemPrompt, 'You are pi.');
     assert.deepEqual(payloads[0].input, [{ type: 'text', text: 'Hi' }]);
-    // As Claude Code sends them: the billing state after the message, then the result.
-    assert.deepEqual(raw.filter((t) => t !== 'system'), ['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'rate_limit_event', 'result']);
+    // As Claude Code sends them: each block's own `assistant` event after it, the billing state after the message, then the result.
+    assert.deepEqual(raw.filter((t) => t !== 'system'), ['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'assistant', 'message_delta', 'message_stop', 'rate_limit_event', 'result']);
   } finally { await env.service.close(); }
 });
 

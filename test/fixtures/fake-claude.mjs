@@ -22,8 +22,15 @@
 // while a turn runs is queued (`queued-user`) and goes into the turn's next request (`injected-user`); one that arrives
 // after that request was made is a turn of its own, answered with the next step, after the first (`late-user`).
 // With `--session-id`, the session is recorded in `projects/<folder>/<id>.jsonl` there, as Claude Code does: its context
-// note follows the first user message of the process, unless the resumed session already has one.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+// note follows the first user message of the process, unless the resumed session already has one. The record holds what a
+// resumed session held, then every user message, answer block (one entry each, with a `uuid`, which the `assistant` event
+// of stream-json carries too) and tool result of the process, and `request` in the log is what the process would send the
+// API at each turn: those entries as alternating messages.
+// `--resume` takes a session file (a path) or, with `--fork-session`, a session id found under `projects/` in CLAUDE_CONFIG_DIR,
+// and `--resume-session-at <uuid>` keeps the entries up to and including that one, as Claude Code does (2.1.346); an unknown
+// session or uuid exits with code 1 and the error Claude Code prints.
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -36,9 +43,31 @@ const log = (o) => appendFileSync(LOG, JSON.stringify({ pid: process.pid, ...o }
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const resume = arg('--resume') ? readFileSync(arg('--resume'), 'utf8') : undefined;
+const parse = (text) => text.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+const refuse = (stderr) => { log({ kind: 'spawn', args: argv, resumeId: arg('--resume'), resumeAt: arg('--resume-session-at') }); log({ kind: 'refused', stderr }); process.stderr.write(stderr); process.exit(1); };
+/** The record of session `id` under `projects/`, wherever Claude Code put it. */
+const findRecord = (id) => {
+  const projects = join(process.env.CLAUDE_CONFIG_DIR, 'projects');
+  for (const folder of existsSync(projects) ? readdirSync(projects) : []) if (existsSync(join(projects, folder, `${id}.jsonl`))) return join(projects, folder, `${id}.jsonl`);
+};
+let resume, resumeId, resumed = [];
+if (arg('--resume')) {
+  if (existsSync(arg('--resume'))) { resume = readFileSync(arg('--resume'), 'utf8'); resumed = parse(resume); }
+  else {
+    resumeId = arg('--resume');
+    const file = findRecord(resumeId);
+    if (!file) refuse(`No conversation found with session ID: ${resumeId}\n`);
+    resumed = parse(readFileSync(file, 'utf8'));
+    const at = arg('--resume-session-at');
+    if (at) {
+      const i = resumed.findIndex((e) => e.uuid === at);
+      if (i < 0) refuse(`No message found with message.uuid of: ${at}\n`);
+      resumed = resumed.slice(0, i + 1);
+    }
+  }
+}
 const mcpConfig = JSON.parse(arg('--mcp-config')).mcpServers;
-log({ kind: 'spawn', args: argv, env: process.env, cwd: process.cwd(), resume, mcpConfig });
+log({ kind: 'spawn', args: argv, env: process.env, cwd: process.cwd(), resume, resumeId, resumeAt: arg('--resume-session-at'), mcpConfig });
 
 let system = '', entry = -1, model = arg('--model'), tools = [];
 const nextStep = () => {
@@ -60,7 +89,7 @@ const listTools = async () => { tools = (await mcp('tools/list', {})).result.too
 let started;
 let turnActive = false;
 let queued = 0;
-let msgN = 0;
+let msgN = resumeId ? new Set(resumed.filter((e) => e.type === 'assistant').map((e) => e.message?.id)).size : 0;
 // The billing state last reported by this process.
 let lastInfo;
 
@@ -80,6 +109,7 @@ async function respond() {
     out({ type: 'result', subtype: 'success', is_error: false, result: step.local, stop_reason: null, num_turns: 0, duration_api_ms: 0 });
     return;
   }
+  log({ kind: 'request', messages: requestMessages() });
   if (step.error) { out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: step.error }); return; }
   const id = `msg_fake_${++msgN}`;
   const usage = { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1, ...(step.usage ?? {}) };
@@ -96,6 +126,7 @@ async function respond() {
     out({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: step.thinking.text } } });
     out({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'signature_delta', signature: step.thinking.signature } } });
     out({ type: 'stream_event', event: { type: 'content_block_stop', index } });
+    answer(id, { type: 'thinking', thinking: step.thinking.text, signature: step.thinking.signature });
     index++;
   }
   if (step.text) {
@@ -105,6 +136,7 @@ async function respond() {
       if (step.slowMs) await sleep(step.slowMs);
     }
     out({ type: 'stream_event', event: { type: 'content_block_stop', index } });
+    answer(id, { type: 'text', text: step.text });
     index++;
   }
   const calls = (step.toolCalls ?? []).map((c, i) => ({ ...c, id: `toolu_fake_${msgN}_${i}` }));
@@ -115,6 +147,7 @@ async function respond() {
     out({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: json.slice(0, 5) } } });
     out({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: json.slice(5) } } });
     out({ type: 'stream_event', event: { type: 'content_block_stop', index } });
+    answer(id, { type: 'tool_use', id: c.id, name: `mcp__pi__${c.name}`, input: c.args });
     index++;
   }
   const stop = calls.length ? 'tool_use' : (step.stop ?? 'end_turn');
@@ -136,19 +169,49 @@ async function respond() {
   for (const c of calls) {
     const reply = await mcp('tools/call', { name: c.name, arguments: c.args });
     log({ kind: 'mcp-result', name: c.name, args: c.args, result: reply.result });
+    append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, content: (reply.result?.content ?? []).map((b) => b.type === 'image' ? { type: 'image', source: { type: 'base64', media_type: b.mimeType, data: b.data } } : b) }] } });
   }
   await respond();
 }
 
 const recordFile = arg('--session-id') && join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-fake', `${arg('--session-id')}.jsonl`);
-function record(message) {
-  if (!recordFile) return;
-  const lines = [JSON.stringify({ type: 'user', message, sessionId: arg('--session-id') })];
-  if (!existsSync(recordFile) && !/"type":"attachment"/.test(resume ?? '')) {
-    lines.push(JSON.stringify({ type: 'attachment', attachment: { type: 'date', date: '2026-12-13' }, rendered: [{ content: '<system-reminder>\nFake context.\n</system-reminder>' }], renderedRole: 'system', parentUuid: 'x', uuid: 'y', sessionId: arg('--session-id'), cwd: process.cwd() }));
+// The entries of the conversation so far (what a resumed session held, then this process's), chained by uuid.
+const convo = resumed.filter((e) => e.type === 'user' || e.type === 'assistant');
+let parentUuid = resumed.at(-1)?.uuid ?? null;
+let recorded = false;
+/** Records one entry of the conversation (a user message, an answer block or a tool result) and returns its uuid. */
+function append(entry) {
+  const full = { ...entry, uuid: randomUUID(), parentUuid, sessionId: arg('--session-id') };
+  parentUuid = full.uuid;
+  const first = !recorded;
+  convo.push(full);
+  if (!recordFile) return full.uuid;
+  const lines = [];
+  if (!recorded) { recorded = true; lines.push(...resumed); }
+  lines.push(full);
+  if (entry.type === 'user' && first && !/"type":"attachment"/.test(JSON.stringify(resumed))) {
+    lines.push({ type: 'attachment', attachment: { type: 'date', date: '2026-12-13' }, rendered: [{ content: '<system-reminder>\nFake context.\n</system-reminder>' }], renderedRole: 'system', parentUuid: 'x', uuid: 'y', sessionId: arg('--session-id'), cwd: process.cwd() });
   }
   mkdirSync(join(recordFile, '..'), { recursive: true });
-  appendFileSync(recordFile, lines.join('\n') + '\n');
+  appendFileSync(recordFile, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  return full.uuid;
+}
+const record = (message) => append({ type: 'user', message });
+/** One block of the answer `id`: its own entry and its own `assistant` event, both with the entry's uuid. */
+function answer(id, block) {
+  const message = { id, type: 'message', role: 'assistant', model, content: [block], stop_reason: block.type === 'tool_use' ? 'tool_use' : 'end_turn' };
+  const uuid = append({ type: 'assistant', message });
+  out({ type: 'assistant', uuid, message, parent_tool_use_id: null });
+}
+/** What the process would send the API now: the conversation as alternating messages. */
+function requestMessages() {
+  const messages = [];
+  for (const e of convo) {
+    const role = e.message.role;
+    const blocks = typeof e.message.content === 'string' ? [{ type: 'text', text: e.message.content }] : e.message.content;
+    if (messages.at(-1)?.role === role) messages.at(-1).content.push(...blocks); else messages.push({ role, content: [...blocks] });
+  }
+  return messages;
 }
 
 createInterface({ input: process.stdin }).on('line', async (line) => {

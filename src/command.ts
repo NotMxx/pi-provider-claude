@@ -201,6 +201,8 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   await rm(paths.configDir, { recursive: true, force: true });
   // Claude Code's context notes kept per conversation name the account.
   await rm(paths.contextDir, { recursive: true, force: true });
+  // And so do the transcripts kept per conversation: they hold the conversation itself.
+  await rm(paths.transcriptDir, { recursive: true, force: true });
   // So do the traces: they name sessions and models.
   await rm(paths.traceDir, { recursive: true, force: true });
   out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');

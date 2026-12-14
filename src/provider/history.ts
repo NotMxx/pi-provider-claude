@@ -84,6 +84,21 @@ export function toAnthropicWithIds(messages: Message[], options: HistoryOptions 
   return { messages: out, ids };
 }
 
+/**
+ * What goes in live to a process that resumes the conversation up to an answer that made the tool calls `calls` (ids; none
+ * for an answer without): the answers to every one of those calls, then user messages, as one user message in order, as the
+ * warm path delivers them. `rest` is pi's conversation after the answer; undefined when it holds anything else (another answer
+ * or results for calls the answer did not make, or a call left without its result, which Claude Code would invent one for),
+ * or nothing. A failed or aborted answer is not part of the conversation and is skipped.
+ */
+export function liveInput(rest: Message[], calls: string[]): Block[] | undefined {
+  const lead = rest.findIndex((m) => m?.role !== 'toolResult');
+  const results = (lead < 0 ? rest : rest.slice(0, lead)).map((m) => toolId((m as Extract<Message, { role: 'toolResult' }>).toolCallId));
+  if (new Set(results).size !== results.length || results.length !== calls.length || !calls.every((id) => results.includes(id))) return undefined;
+  if (!(lead < 0 ? [] : rest.slice(lead)).every((m) => m?.role === 'user' || (m?.role === 'assistant' && failed(m)))) return undefined;
+  return toAnthropic(rest)[0]?.content;
+}
+
 /** Converts pi's messages to alternating Anthropic messages; system messages are carried by the system prompt instead. */
 export const toAnthropic = (messages: Message[], options: HistoryOptions = {}): AnthropicMessage[] => toAnthropicWithIds(messages, options).messages;
 

@@ -243,6 +243,18 @@ test('S5: logout also removes the trace folder, and the printed text is the same
   assert.ok(!existsSync(alone.traceDir));
 });
 
+test('(7) logout also removes the transcripts kept per conversation, which hold the conversation itself', async () => {
+  const paths = scratch();
+  signIn(paths);
+  mkdirSync(paths.transcriptDir, { recursive: true });
+  writeFileSync(join(paths.transcriptDir, 'k.jsonl'), '{"type":"user"}\n');
+  writeFileSync(join(paths.transcriptDir, 'k.json'), '{}');
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-logout', '', owner, paths, fakeDeps().deps), 0);
+  assert.ok(!existsSync(paths.transcriptDir));
+  assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
+});
+
 test('status shows the version, the sign-in, the settings (defaults: context off, extra usage ask) and the data folder', async () => {
   const paths = scratch();
   const owner = fakeOwner();

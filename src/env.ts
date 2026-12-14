@@ -27,6 +27,8 @@ export interface DataPaths {
   tmpDir: string;
   /** Claude Code's context notes per conversation, kept while their prompt cache lives (see provider/context.ts). */
   contextDir: string;
+  /** Claude Code's own transcript of each conversation, kept for a later process to resume (see provider/context.ts). */
+  transcriptDir: string;
   /** The diagnostic trace, one file per pi session (see trace.ts). */
   traceDir: string;
 }
@@ -53,6 +55,7 @@ export function dataPaths(data = dataDir()): DataPaths {
     runDir: join(data, 'run'),
     tmpDir: join(data, 'tmp'),
     contextDir: join(data, 'context'),
+    transcriptDir: join(data, 'transcripts'),
     traceDir: join(data, 'trace'),
   };
 }
