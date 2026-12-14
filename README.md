@@ -65,9 +65,10 @@ A subagent only gets the tools its agent file lists, and `gentle-ai-explore` lis
 | `/claude-login` | Downloads the pinned Claude Code after you say yes, then signs you in to your Claude subscription; when you are already signed in (after an update), it downloads and asks whether to sign in again: no keeps the sign-in. A sign-in that has run out is renewed without asking. |
 | `/claude-logout` | Signs out and removes the extension's Claude Code login |
 | `/claude-status` | Shows Claude Code's version (and the previous one turns use until the new one is downloaded), whether you are signed in, the settings and the data folder |
-| `/claude-settings` | A menu of the settings with their values: Claude Code context (default off), Extra usage (default ask), Web tools (default on) and Context window (default 400K) |
+| `/claude-settings` | A menu of the settings with their values: Claude Code context (default off), Extra usage (default ask), Web tools (default on), Context window (default 400K) and Trace (default off) |
+| `/claude-trace` | Summarizes this pi session's [diagnostic trace](#diagnostic-trace): turns, cache usage, new processes and cache breaks with their reasons |
 
-In `/claude-settings`, choose a setting, then its value: it is saved and the menu comes back with the new value, until Done or Escape. Extra usage also offers allow-session, which accepts Extra Usage for the current pi session only and saves nothing. Context and Extra usage apply from the next Claude turn, the web tools and the context window at once. Without a UI (print mode), `/claude-settings` prints the settings.
+In `/claude-settings`, choose a setting, then its value: it is saved and the menu comes back with the new value, until Done or Escape. Extra usage also offers allow-session, which accepts Extra Usage for the current pi session only and saves nothing. Context, Extra usage and Trace apply from the next Claude turn, the web tools and the context window at once. Trace is off by default; `PI_PROVIDER_CLAUDE_TRACE=1` turns it on whatever the setting says (for subagents, CI or print mode, where there is no menu), and the variable is never passed to Claude Code. Without a UI (print mode), `/claude-settings` prints the settings.
 
 ## Web tools
 
@@ -128,6 +129,31 @@ The web tools follow the same mode, and share the session's answer: a no to one 
 
 A request Anthropic refuses as "out of extra usage" without a plan limit having been reached was classified as Extra Usage. The error says so; the wording of the system prompt can cause it, and turning Claude Code context on in `/claude-settings` may help. A reached plan limit ends the turn with its window and when it resets.
 
+## Diagnostic trace
+
+When prompt-cache reads drop and a conversation is written to the cache again, the trace says why. It is off by default; turn it on with Trace in `/claude-settings` (from the next turn, no restart) or with `PI_PROVIDER_CLAUDE_TRACE=1`. With it off nothing is written, and a failure writing it never fails a turn.
+
+- **Metadata only.** It records ids, counts, lengths, short hashes and fixed reasons. It never holds prompt, answer, thinking, tool argument or tool result text, your account email, or Claude Code's context notes, so a trace is safe to share in an issue.
+- **Events**, one JSON object per line with its time `t`:
+  - `turn`: the pi session, model, effort, `maxTokens`, Claude Code context, tool count and hash, system prompt hash and message count.
+  - `skip`: a warm process that was considered and not continued, with the reason (`busy`, `other-session`, `config-change` naming what changed, `history-prefix-mismatch` with the index of the first different message, `system-prompt-changed`, `new-input-not-continuable`, …).
+  - `decision`: `continued-tool-results`, `continued-user-input` or `new-process`; a new process says whether Claude Code's kept context notes were reused and, if not, why (`contextMiss`).
+  - `turn-end`: input, output, `cacheRead` and `cacheWrite` tokens, the stop reason and the turn's time.
+  - `process-end`: why a process ended (`idle-timeout`, `pool-eviction`, `error`, `abort`, `exit` with its code or signal, …).
+  - `truncated`: the file was cut at its size limit (see below).
+- **Where:** `trace/<pi session id>.jsonl` in the data folder (`no-session.jsonl` when there is no session), `0600` in a `0700` folder.
+- **Retention:** files not written for 7 days are deleted when the extension starts and at most once an hour after; a file stops growing past 5 MB, with one final `truncated` event, and later events are dropped. `/claude-logout` removes the whole folder.
+- **Reading it:** `/claude-trace` summarizes the current session's file (in print mode too, as text): the turns, the cache read and written, each new process with its reason, the cache breaks and the process ends by cause. A cache break is a turn that wrote more than 20,000 tokens to the cache and more than it read; the tokens rewritten are the cache written by those turns. With no file it says how to turn the trace on, or that there are no turns yet.
+
+For example, a break found by `/claude-trace`:
+
+```
+Cache breaks (more than 20,000 tokens written, and more than read): 1, 46,210 tokens rewritten
+  2026-12-14T06:31:12.410Z  46,210 tokens  history-prefix-mismatch (first difference at message 4); new-process
+```
+
+That turn wrote 46,210 tokens that the previous turn's process had already cached: it could not continue the warm process because the conversation differed from message 4 on (a message was added or changed before it), so it started a new one. `config-change (maxTokens)` or `system-prompt-changed` in that place would point at the request settings or the system prompt instead; `new-process (context notes: other-day)` alone is a first turn or a restart.
+
 ## Where data lives
 
 Everything goes in `~/.pi/agent/pi-provider-claude/` (under `$PI_CODING_AGENT_DIR` when set; `$PI_PROVIDER_CLAUDE_DATA` overrides it):
@@ -138,7 +164,8 @@ Everything goes in `~/.pi/agent/pi-provider-claude/` (under `$PI_CODING_AGENT_DI
 - `tmp/`: an empty working folder per web tool call, removed when it ends.
 - `run/`: private session files while a process runs.
 - `context/`: per conversation, the notes Claude Code adds to the first message of a process (its working folder, the model, your account's email and the date), so a new process starts the conversation the same way and reads the prompt cache instead of writing it again. Private (`0600`), used only on the same day and with the same model, removed an hour after their last use (when the cache they serve has expired) and by `/claude-logout`.
-- `settings.json`: `claudeCodeContext`, `extraUsage`, `webTools` and `contextWindow` (`400k` or `1m`).
+- `settings.json`: `claudeCodeContext`, `extraUsage`, `webTools`, `contextWindow` (`400k` or `1m`) and `trace`.
+- `trace/`: the [diagnostic trace](#diagnostic-trace), one private (`0600`) file per pi session, only while Trace is on. Files older than 7 days are deleted, each stops at 5 MB, and `/claude-logout` removes the folder.
 - `claude-stderr.log`: the error output of the last Claude Code process that exited mid-turn (private, `0600`). The turn's error points to it. It is kept out of the error message because pi starts a turn again when the message reads like a transient error, which would be another request on your plan.
 
 ## Terms

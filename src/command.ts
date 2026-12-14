@@ -1,14 +1,16 @@
-// The pi commands: `/claude-login`, `/claude-logout`, `/claude-status` and `/claude-settings`.
+// The pi commands: `/claude-login`, `/claude-logout`, `/claude-status`, `/claude-settings` and `/claude-trace`.
 // Everything the owner sees goes through `owner.print` and every answer comes from `owner.ask`, `owner.confirm` or
 // `owner.choose` (pi's `ctx.ui`), so the extension never drives the terminal: Claude Code's sign-in runs with piped
 // stdio, its output is cleaned and forwarded, and its code prompt becomes a question.
 import { spawn as nodeSpawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
-import { basename, dirname } from 'node:path';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { signedIn, signInExpired } from './account.ts';
 import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary, previousBinary } from './binary.ts';
 import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
+import { formatTraceSummary, summarizeTrace } from './trace-summary.ts';
+import { TRACE_ENV, traceFileName } from './trace.ts';
 import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode } from './settings.ts';
 
 export interface Owner {
@@ -35,6 +37,8 @@ export interface CommandDeps {
   webToolsChanged?: (on: boolean) => void;
   /** Declares the models' new context window to pi, after `/claude-settings` saved it. */
   contextWindowChanged?: (window: ContextWindow) => void;
+  /** The environment `/claude-trace` reads `PI_PROVIDER_CLAUDE_TRACE` from (default: the process's). */
+  env?: NodeJS.ProcessEnv;
 }
 
 /** The commands with what they take, as pi lists them. */
@@ -43,6 +47,7 @@ export const COMMANDS = {
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
   'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window and the trace' },
+  'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes and cache breaks with their reasons (needs Trace on in /claude-settings)' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
 
@@ -196,6 +201,8 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   await rm(paths.configDir, { recursive: true, force: true });
   // Claude Code's context notes kept per conversation name the account.
   await rm(paths.contextDir, { recursive: true, force: true });
+  // So do the traces: they name sessions and models.
+  await rm(paths.traceDir, { recursive: true, force: true });
   out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
   return 0;
 }
@@ -281,6 +288,26 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
   }
 }
 
+/** `/claude-trace`: the summary of the current pi session's trace file, or why there is none. */
+async function traceSummary(paths: DataPaths, out: ReturnType<typeof speaker>, deps: CommandDeps, session?: string): Promise<number> {
+  const file = join(paths.traceDir, traceFileName(session));
+  let text: string | undefined;
+  try { text = await readFile(file, 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      out.say(`Could not read the trace file ${file}: ${(error as Error).message}`);
+      return 1;
+    }
+  }
+  if (text !== undefined) {
+    out.say(formatTraceSummary(summarizeTrace(text), file));
+    return 0;
+  }
+  const on = (deps.env ?? process.env)[TRACE_ENV] === '1' || readClaudeSettings(paths.data).trace === true;
+  out.say(on ? `The trace is on, but this session has no turns yet (${file}). Run a turn, then /claude-trace again.`
+    : 'The trace is off, so nothing was recorded for this session. Turn on Trace in /claude-settings, or set PI_PROVIDER_CLAUDE_TRACE=1, and run a turn; then run /claude-trace again.');
+  return 0;
+}
+
 /**
  * Runs one command with its argument text (what follows the command name), answering with its exit code. `session`
  * is the pi session the command runs in (for accepting Extra Usage for that session from `/claude-settings`).
@@ -300,6 +327,8 @@ export async function runCommand(name: CommandName, argText: string, owner: Owne
     exit = 0;
   } else if (name === 'claude-settings' && args.length === 0) {
     exit = await settingsMenu(owner, paths, out, deps, session);
+  } else if (name === 'claude-trace' && args.length === 0) {
+    exit = await traceSummary(paths, out, deps, session);
   } else {
     out.say(usage(name));
     exit = 2;
