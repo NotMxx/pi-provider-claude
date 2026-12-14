@@ -313,12 +313,14 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       // goes into, or closes, a conversation that has tools; the conversation goes on in this process after it.
       if (oneShot && !p.oneShot) continue;
       if (!p.seen.every((f, i) => f === fps[i])) continue;
+      // This conversation goes on now, in this process or in a new one: a billing report that came after its last answer
+      // went to pi is checked before anything more is sent.
+      await guardLateBilling(p, billing);
       const rest = conversation.slice(p.seen.length);
       const fits = p.configKey === configKey && p.system.length <= system.keys.length && p.system.every((k, i) => k === system.keys[i]);
       if (fits && p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) {
         const results = new Map<string, ToolResult>(rest.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
         if (p.awaiting.every((a) => results.has(a.id))) {
-          await guardLateBilling(p, billing);
           p.busy = true;
           await updateOrRetire(p, want);
           await payload(rest.map((m: any) => ({ type: 'tool_result', tool_use_id: toolId(m.toolCallId) })));
@@ -349,10 +351,10 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   }
 
   /**
-   * Tool results are what makes Claude Code send its next request. A billing report that came after the answer was
-   * handed to pi (later than the turn waits for it) is still in the queue here, so an answer billed to Extra Usage is
-   * stopped (strict) or asked about (ask) before its results go on and another billed request is made. The turn that
-   * reads the report warns as usual; a process that is stopped here is retired.
+   * A billing report that came after the answer was handed to pi (later than the turn waits for it) is still in the
+   * process's queue when the conversation goes on. Its tool results or the next message are what makes a request, so an
+   * answer billed to Extra Usage is stopped (strict) or asked about (ask) here, before another billed request is made.
+   * The turn that reads the report warns as usual; a process that is stopped here is retired.
    */
   async function guardLateBilling(p: Pooled, billing: { current: ClaudeSettings; sessionKey: string; signal?: AbortSignal }) {
     const mode = billing.current.extraUsage;

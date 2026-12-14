@@ -884,6 +884,40 @@ test('strict: a billing report that comes after the wait still stops the tool re
   } finally { await env.service.close(); }
 });
 
+test('strict: a late billing report also stops tool results that go to a new process (a changed setting)', async () => {
+  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 400, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { text: 'never' }] }]);
+  try {
+    extraSettings(env, 'strict');
+    const messages: Message[] = [user('Fruit on my note?')];
+    const call = await step(env, messages);
+    await new Promise((r) => setTimeout(r, 600));
+    const id = call.msg.content.find((c) => c.type === 'toolCall')!.id;
+    messages.push(call.msg as Message, result(id, 'read_note', 'a mango'));
+    // Thinking turned on: the warm process cannot take the results, and a new one would resume with them.
+    const r = await step(env, messages, { reasoning: 'high' });
+    assert.equal(r.msg.stopReason, 'error');
+    assert.match(r.msg.errorMessage!, /billed to Extra Usage.*extra usage: strict/);
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1, 'no new process made a request');
+  } finally { await env.service.close(); }
+});
+
+test('strict: a late billing report after a text answer stops the next message before it goes out', async () => {
+  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 300, text: 'Billed.' }, { text: 'never' }] }]);
+  try {
+    extraSettings(env, 'strict');
+    const messages: Message[] = [user('Hi')];
+    const first = await step(env, messages);
+    assert.equal(first.msg.stopReason, 'stop', 'the report had not come: the answer went to pi');
+    await new Promise((r) => setTimeout(r, 500));
+    messages.push(first.msg as Message, user('And then?'));
+    const r = await step(env, messages);
+    assert.equal(r.msg.stopReason, 'error');
+    assert.match(r.msg.errorMessage!, /billed to Extra Usage.*extra usage: strict/);
+    assert.deepEqual(env.log().filter((l) => l.kind === 'stdin' && l.msg.type === 'user').map((l) => l.msg.message.content),
+      [[{ type: 'text', text: 'Hi' }]], 'the next message never reached Claude Code');
+  } finally { await env.service.close(); }
+});
+
 test('ask: a late billing report is asked about before the tool results go on; a no keeps them from Claude Code', async () => {
   const asked: string[] = [];
   const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 400, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { overageInUse: true, text: 'never' }] }],
