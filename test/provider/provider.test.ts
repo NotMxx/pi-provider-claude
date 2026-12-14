@@ -784,6 +784,72 @@ test('strict: a turn Claude Code reports as billed to Extra Usage (overageInUse 
   } finally { await env.service.close(); }
 });
 
+test('strict: a billed answer that calls a tool is stopped before pi runs the tool', async () => {
+  const env = setup([{ steps: [{ overageInUse: true, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { text: 'never' }] }]);
+  try {
+    extraSettings(env, 'strict');
+    const r = await step(env, [user('Fruit on my note?')]);
+    assert.equal(r.msg.stopReason, 'error');
+    assert.match(r.msg.errorMessage!, /billed to Extra Usage.*extra usage: strict/);
+    assert.deepEqual(r.msg.content, [], 'the billed tool call is not handed to pi');
+    assert.equal(r.done.type, 'error');
+    assert.deepEqual(env.log().filter((l) => l.kind === 'mcp-result'), [], 'no tool result reached Claude Code, so no second request went out');
+  } finally { await env.service.close(); }
+});
+
+test('allow: a process still billed to Extra Usage warns on every turn, though Claude Code reports the state once', async () => {
+  const warned: string[] = [];
+  const env = setup([{ steps: [{ overageInUse: true, text: 'one' }, { overageInUse: true, text: 'two' }, { overageInUse: true, text: 'three' }] }], { extraUsage: { warn: (t) => warned.push(t) } });
+  try {
+    extraSettings(env, 'allow');
+    const messages: Message[] = [user('Hi')];
+    for (const expected of ['one', 'two', 'three']) {
+      const r = await step(env, messages);
+      assert.deepEqual(r.msg.content, [{ type: 'text', text: expected }]);
+      messages.push(r.msg, user('next'));
+    }
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1, 'one warm process');
+    assert.deepEqual(warned, [EXTRA_USAGE_WARNING, EXTRA_USAGE_WARNING, EXTRA_USAGE_WARNING]);
+  } finally { await env.service.close(); }
+});
+
+test('allow: a process that reports its turns are back on the plan stops warning', async () => {
+  const warned: string[] = [];
+  const env = setup([{ steps: [{ overageInUse: true, text: 'a' }, { text: 'b' }, { text: 'c' }, { overageInUse: true, text: 'd' }] }], { extraUsage: { warn: (t) => warned.push(t) } });
+  try {
+    extraSettings(env, 'allow');
+    const messages: Message[] = [user('Hi')];
+    for (const expected of ['a', 'b', 'c', 'd']) {
+      const r = await step(env, messages);
+      assert.deepEqual(r.msg.content, [{ type: 'text', text: expected }]);
+      messages.push(r.msg, user('next'));
+    }
+    assert.deepEqual(warned, [EXTRA_USAGE_WARNING, EXTRA_USAGE_WARNING], 'a warning for a and d only');
+  } finally { await env.service.close(); }
+});
+
+test('ask: a yes on a billed tool call holds for the tool result and later turns of the session, each warned', async () => {
+  const asked: string[] = [];
+  const warned: string[] = [];
+  const env = setup([{ steps: [{ overageInUse: true, toolCalls: [{ name: 'read_note', args: {} }] }, { overageInUse: true, text: 'two' }, { overageInUse: true, text: 'three' }] }],
+    { extraUsage: { allowed: new Set<string>(), warn: (t) => warned.push(t), ask: async (s) => { asked.push(s); return true; } } });
+  try {
+    extraSettings(env, 'ask');
+    const messages: Message[] = [user('Hi')];
+    const first = await step(env, messages);
+    assert.equal(first.msg.stopReason, 'toolUse', first.msg.errorMessage);
+    messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'x'));
+    const second = await step(env, messages);
+    assert.equal(second.msg.stopReason, 'stop', second.msg.errorMessage);
+    messages.push(second.msg, user('next'));
+    const third = await step(env, messages);
+    assert.equal(third.msg.stopReason, 'stop', third.msg.errorMessage);
+    assert.deepEqual(asked, ['s1']);
+    assert.equal(warned.length, 3);
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1);
+  } finally { await env.service.close(); }
+});
+
 test('ask (the default when nothing is set): the owner is asked; a yes holds for that session only, and every billed turn warns', async () => {
   const asked: string[] = [];
   const warned: string[] = [];
@@ -882,7 +948,8 @@ test('pi\'s request hooks: onPayload sees what goes to Claude Code, onProviderSt
     assert.equal(payloads[0].model, 'claude-haiku-5-5');
     assert.equal(payloads[0].systemPrompt, 'You are pi.');
     assert.deepEqual(payloads[0].input, [{ type: 'text', text: 'Hi' }]);
-    assert.deepEqual(raw.filter((t) => t !== 'system'), ['rate_limit_event', 'message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
+    // As Claude Code sends them: the billing state after the message, then the result.
+    assert.deepEqual(raw.filter((t) => t !== 'system'), ['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'rate_limit_event', 'result']);
   } finally { await env.service.close(); }
 });
 
