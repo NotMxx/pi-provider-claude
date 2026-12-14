@@ -7,7 +7,7 @@ import { createProvider, type Provider, type SimpleStreamOptions, type Usage } f
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { signInState } from './account.ts';
-import { declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
+import { assertNotBlocked, declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
 import { homedir } from 'node:os';
 import { basename, dirname } from 'node:path';
 import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, PINNED, previousBinary } from './binary.ts';
@@ -31,6 +31,8 @@ export interface ExtensionOptions {
    * gentle-pi looks, from the environment; `null` writes none). Tests pass a scratch folder or `null`.
    */
   gentleConfigHome?: string | null;
+  /** The clock for the end of a strict session block (default `Date.now`); tests replace it. */
+  now?: () => number;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
@@ -72,6 +74,8 @@ export function createExtension(options: ExtensionOptions = {}) {
     const allowed = new Set<string>();
     // Sessions whose owner declined it: not sent again on any model until allow-session.
     const declined = new Set<string>();
+    // Strict sessions already billed to Extra Usage: stopped before Claude Code until the mode changes, allow-session or the plan window resets.
+    const blocked = new Map<string, number | undefined>();
     // The newest context pi handed the extension, so a turn can warn and ask through pi's UI.
     let latest: ExtensionContext | undefined;
     const remember = (_event: unknown, ctx: ExtensionContext) => { latest = ctx; };
@@ -124,6 +128,8 @@ export function createExtension(options: ExtensionOptions = {}) {
     const extraUsage: ExtraUsageHooks = {
       allowed,
       declined,
+      blocked,
+      ...(options.now ? { now: options.now } : {}),
       async ask(_session, message, signal) {
         try {
           // The dialog closes when the turn is aborted.
@@ -180,7 +186,8 @@ export function createExtension(options: ExtensionOptions = {}) {
       const session = ctx.sessionManager.getSessionId();
       const current = readClaudeSettings(paths.data);
       if (current.extraUsage === 'ask' && declined.has(session) && !allowed.has(session)) throw new Error(declinedMessage());
-      return { signal, onBilled: (s) => guardExtraUsage(extraUsage, current, session, s) };
+      assertNotBlocked(extraUsage, current, session);
+      return { signal, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info) };
     };
     pi.registerTool({
       name: 'claude_web_search',
@@ -221,7 +228,7 @@ export function createExtension(options: ExtensionOptions = {}) {
         description: COMMANDS[name].text,
         handler: async (args, ctx) => {
           latest = ctx;
-          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear(), webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
+          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); blocked.delete(session); }, extraUsageChanged: () => { declined.clear(); blocked.clear(); }, webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
         },
       });
     }

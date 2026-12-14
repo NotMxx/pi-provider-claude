@@ -18,7 +18,7 @@ const FAKE_RUN = join(import.meta.dirname, 'fixtures', 'fake-claude-run.mjs');
 const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'];
 
 /** A fake pi API recording registrations, and a UI context recording what the extension shows and asks. */
-function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary'], gentleConfigHome: string | null = null) {
+function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary'], gentleConfigHome: string | null = null, now?: () => number) {
   const providers: Provider[] = [];
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
@@ -54,7 +54,7 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
     setActiveTools: (names: string[]) => { active.splice(0, active.length, ...names); activeSets.push([...names]); },
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
-  createExtension({ paths, ensureBinary, gentleConfigHome })(pi);
+  createExtension({ paths, ensureBinary, gentleConfigHome, ...(now ? { now } : {}) })(pi);
   const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   /** Runs a registered tool as pi's agent loop would. */
   const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
@@ -345,6 +345,93 @@ test('extra usage, ask: a yes holds for the session and warns; strict stops a bi
   const strict = load(strictPaths, { confirm: [true] });
   await assert.rejects(strict.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
   assert.equal(strict.shown.confirm.length, 0);
+});
+
+const BLOCKED = /Claude Code billing: .*Nothing was sent: this session stays stopped after its first request billed to Extra Usage \(extra usage: strict\)/;
+const strictSettings = (paths: DataPaths) => writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ extraUsage: 'strict' }));
+
+test('extra usage, strict: after the first billed web call the session\'s later web calls and turns fail before Claude Code starts; another session is not affected', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  strictSettings(paths);
+  const pi = load(paths);
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  assert.equal(fake.ran(), true, 'the first call is the one that is billed');
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), BLOCKED);
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/b' }), BLOCKED);
+  const r = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.match(r.msg.errorMessage!, BLOCKED, 'a turn of the session stops too');
+  assert.equal(fake.ran(), false, 'Claude Code was not started again');
+  pi.setSession('session-2');
+  await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), /extra usage: strict/);
+  assert.equal(fake.ran(), true, 'another session starts Claude Code on its own');
+  assert.equal(pi.shown.confirm.length, 0, 'strict never asks');
+});
+
+test('extra usage, strict: the first billed turn blocks the session\'s web calls before Claude Code starts', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ overageInUse: true, text: 'billed' }, { text: 'plan' }] }]);
+  strictSettings(paths);
+  const pi = load(paths);
+  const first = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.match(first.msg.errorMessage!, /extra usage: strict/);
+  assert.doesNotMatch(first.msg.errorMessage!, /Nothing was sent/, 'the first one is the plain strict stop');
+  const spawns = () => (existsSync(join(paths.configDir, 'log.jsonl')) ? readFileSync(join(paths.configDir, 'log.jsonl'), 'utf8').trim().split('\n').length : 0);
+  const before = spawns();
+  await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), BLOCKED);
+  assert.equal(spawns(), before, 'nothing reached Claude Code');
+  await pi.emit('session_shutdown');
+});
+
+test('extra usage, strict: changing the mode in /claude-settings releases the block', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  strictSettings(paths);
+  const pi = load(paths, { selects: ['Extra usage', 'strict', 'Done'] });
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), BLOCKED);
+  assert.equal(fake.ran(), false);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  assert.equal(fake.ran(), true, 'released: Claude Code started again');
+});
+
+test('extra usage, strict: allow-session releases the block for that session only', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  strictSettings(paths);
+  const pi = load(paths, { selects: ['Extra usage', 'allow-session', 'Done'] });
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  pi.setSession('session-2');
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  pi.setSession('session-1');
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), BLOCKED);
+  assert.equal(fake.ran(), false);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  assert.equal(fake.ran(), true, 'released for session-1');
+  pi.setSession('session-2');
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), BLOCKED);
+  assert.equal(fake.ran(), false, 'session-2 stays blocked');
+});
+
+test('extra usage, strict: the block ends at the plan window reset Claude Code reported', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed-resets'); // resets 2100-01-01T00:00:00Z
+  strictSettings(paths);
+  let clock = Date.UTC(2099, 11, 31);
+  const pi = load(paths, {}, [], undefined, null, () => clock);
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), (e: Error) => BLOCKED.test(e.message) && /released when the plan window resets at 2(099-12-31|100-01-01) /.test(e.message));
+  assert.equal(fake.ran(), false);
+  clock = Date.UTC(2100, 0, 1, 0, 0, 1);
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  assert.equal(fake.ran(), true, 'past the reset, Claude Code starts again');
 });
 
 test('the sign-in code is asked as a login (blockedKind auth), so a host shows it as one; without a UI nothing is asked', async () => {

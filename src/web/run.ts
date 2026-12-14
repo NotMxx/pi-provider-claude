@@ -28,7 +28,7 @@ export interface ClaudeRun {
    * Called once when Claude Code reports the request is billed to Extra Usage; it throws to stop the run. The run waits
    * for it before answering, even when Claude Code finished first.
    */
-  onBilled?: (signal?: AbortSignal) => Promise<void>;
+  onBilled?: (signal?: AbortSignal, info?: RateLimitInfo) => Promise<void>;
   /** Given the run's tokens, from Claude Code's result event, when it reports them. */
   onUsage?: (usage: Usage) => void;
 }
@@ -117,7 +117,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
           if (e?.type === 'rate_limit_event' && !billed && run.onBilled && billedToExtraUsage(e.rate_limit_info ?? {})) {
             billed = true;
             // Claude Code keeps going while the guard (and the owner) decides; a refusal stops it.
-            guarded = run.onBilled(run.signal).catch((error: Error) => stop(new ClaudeRunError('billing', error.message)));
+            guarded = run.onBilled(run.signal, e.rate_limit_info).catch((error: Error) => stop(new ClaudeRunError('billing', error.message)));
           }
         };
         child.stdout.setEncoding('utf8').on('data', (d: string) => {
