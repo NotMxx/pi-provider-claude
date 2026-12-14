@@ -76,6 +76,8 @@ Off (the default), pi's system prompt replaces Claude Code's. On (in `/claude-se
 
 The models accept 1M tokens. pi compacts the conversation when it nears the window the models declare (by `compaction.reserveTokens`, 16,384 tokens by default), and Claude Code's own compaction is off, so pi owns it.
 
+pi's thinking level is sent as Claude Code's effort, with the same levels pi offers for these models through Anthropic's API. Opus 5.5, Sonnet 5.5, Fable and Haiku 5.5 always think with Claude Code (the API or Claude Code does not turn it off), so pi does not offer "off" for them and uses `low` instead; Opus 5 and Sonnet 5 offer it. Changing the level mid-conversation works, but Claude Code sends it as a new request setting, so the cached conversation is written again once.
+
 - `400K` (the default) declares 400,000 tokens, so pi compacts near 400K, as Claude Code does on 1M models since 2.1.334.
 - `1M` declares the models' full window, so pi compacts near 1M.
 
@@ -135,7 +137,7 @@ Then the pin lands on main, and `gentle-shell update` (or `pi update`) brings it
 
 `npm test` runs the tests against fake Claude Code binaries and a fake npm registry. Nothing signs in or downloads the real binary. `npm run typecheck` checks the types.
 
-`npm run conformance` checks what the extension depends on in Claude Code against the real binary of the pin: it downloads the binary once with the extension's own checked download (into `~/.cache/pi-provider-claude-conformance`, or `PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE`), signs it in with a made-up subscription, and drives it with the extension's own service against a scripted Anthropic API on 127.0.0.1. Nothing leaves the machine: every other request goes to a proxy that does not exist. It checks the system prompt, that the model sees only pi's tools, the tool loop, usage, thinking and its effort, the cache prefix of a warm process, resuming in a new process with the same cache prefix, the plan limit and the web search. Known gaps in Claude Code are kept as `todo` cases, which report without failing until they are fixed. CI runs it on x64 and arm64 on every change; `CONFORMANCE_DUMP=<folder>` keeps every request it made.
+`npm run conformance` checks what the extension depends on in Claude Code against the real binary of the pin: it downloads the binary once with the extension's own checked download (into `~/.cache/pi-provider-claude-conformance`, or `PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE`), signs it in with a made-up subscription, and drives it with the extension's own service against a scripted Anthropic API on 127.0.0.1. Nothing leaves the machine: every other request goes to a proxy that does not exist. It checks the system prompt, that the model sees only pi's tools, the tool loop, usage, thinking and its effort, the cache prefix of a warm process, resuming in a new process with the same cache prefix, the plan limit and the web search. Known gaps in Claude Code are checked as they are, so a release that fixes one fails its case, which says what to change. CI runs it on x64 and arm64 on every change; `CONFORMANCE_DUMP=<folder>` keeps every request it made.
 
 ## License
 

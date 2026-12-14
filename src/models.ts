@@ -1,5 +1,6 @@
 // The models this provider serves: Claude Code's current models in pi-ai's
-// Model shape. The thinking-level maps are pi-ai 1.5.2's for the same Anthropic models, so pi offers the same levels.
+// Model shape. The thinking-level maps are pi-ai's for the same Anthropic models (1.5.2 to
+// 1.10), so pi offers the same levels: `off: null` where thinking cannot be turned off, and pi moves "off" up to `low`.
 import type { Model } from '@earendil-works/pi-ai';
 import { API_ID, PROVIDER_ID } from './env.ts';
 
@@ -11,7 +12,8 @@ const ENTRIES: Entry[] = [
   { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', thinkingLevelMap: { off: null, xhigh: 'xhigh', max: 'max' } },
   { id: 'claude-fable-5-1', name: 'Claude Fable 5.1', thinkingLevelMap: { off: null, xhigh: 'xhigh', max: 'max' } },
   { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } },
-  { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', thinkingLevelMap: { minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } },
+  // pi-ai offers "off" here (the API takes it), but Claude Code 2.1.346 keeps thinking on, so it would run at medium.
+  { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } },
   { id: 'claude-fable-5', name: 'Claude Fable 5', thinkingLevelMap: { off: null, xhigh: 'xhigh', max: 'max' } },
   { id: 'claude-opus-5', name: 'Claude Opus 5', thinkingLevelMap: { xhigh: 'xhigh', max: 'max' } },
   { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', thinkingLevelMap: { xhigh: 'xhigh', max: 'max' } },

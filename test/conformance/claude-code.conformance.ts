@@ -7,8 +7,8 @@ import assert from 'node:assert/strict';
 import { readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { normalizeContext, type AssistantMessage, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
-import { claudeModel } from '../../src/models.ts';
+import { getSupportedThinkingLevels, normalizeContext, type AssistantMessage, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
+import { claudeModel, claudeModels } from '../../src/models.ts';
 import { openClaudeService, type ClaudeService } from '../../src/provider/provider.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { claudeRunner } from '../../src/web/run.ts';
@@ -63,8 +63,8 @@ function service(settings: Partial<ClaudeSettings> = {}, made = install()): Clau
 const user = (text: string): Message => ({ role: 'user', content: text, timestamp: Date.now() });
 
 /** One turn as pi's agent loop runs it: the transcript in, pi's final message out and added to the transcript. */
-async function turn(s: ClaudeService, messages: Message[], options: SimpleStreamOptions = {}): Promise<AssistantMessage> {
-  const stream = s.streamSimple(MODEL, normalizeContext({ systemPrompt: SYSTEM, messages, tools: [TOOL] as any }), { sessionId: 'conformance', ...options });
+async function turn(s: ClaudeService, messages: Message[], options: SimpleStreamOptions = {}, model = MODEL): Promise<AssistantMessage> {
+  const stream = s.streamSimple(model, normalizeContext({ systemPrompt: SYSTEM, messages, tools: [TOOL] as any }), { sessionId: 'conformance', ...options });
   for await (const _ of stream) { /* drained */ }
   const message = await stream.result();
   messages.push(message);
@@ -92,16 +92,30 @@ test('a turn: pi\'s system prompt and model reach the API, and only pi\'s tools,
   assert.match(String(req.headers.authorization), /^Bearer sk-ant-oat01-conformance/, 'the subscription sign-in is not what authenticates the request');
 });
 
-// Known: Claude Code 2.1.346 sends adaptive thinking at medium effort to Opus 5.5, Sonnet 5.5 and Fable 5.2 whatever it is
-// told (it honours --thinking=disabled for Sonnet 5 only), so pi's "off" does not turn thinking off on the models that
-// offer it. A todo until the extension declares what Claude Code does; it passes, and says so, once Claude Code obeys.
-test('thinking off is off on a model that offers off', { todo: 'Claude Code keeps adaptive thinking on for the 5.5 models' }, async () => {
+// pi offers "off" only where Claude Code turns thinking off: the extension marks it unsupported on the models where it
+// does not, and pi moves it to the lowest level instead.
+test('thinking off is off on the models that offer it', async () => {
+  const offering = claudeModels(1_000_000).filter((m) => getSupportedThinkingLevels(m).includes('off'));
+  assert.ok(offering.length > 0);
+  for (const model of offering) {
+    const off = service();
+    const from = api.requests.length;
+    api.reply = () => ({ blocks: [{ type: 'text', text: 'ok' }] });
+    await turn(off, [user('No thinking, please')], {}, model);
+    const plain = since(from)[0]!.body;
+    assert.equal(plain.model, model.id);
+    assert.deepEqual(plain.thinking, { type: 'disabled' }, `${model.id}: thinking was not disabled`);
+  }
+});
+
+// The API can turn Haiku 5.5's thinking off, but Claude Code 2.1.346 keeps it on, so the extension does not offer "off"
+// there. Once a new Claude Code turns it off, this fails: offer "off" on Haiku 5.5 again (src/models.ts).
+test('Claude Code still keeps thinking on for Haiku 5.5 when told to turn it off', async () => {
   const off = service();
   const from = api.requests.length;
   api.reply = () => ({ blocks: [{ type: 'text', text: 'ok' }] });
-  await turn(off, [user('No thinking, please')]);
-  const plain = since(from)[0]!.body;
-  assert.ok(!plain.thinking || plain.thinking.type === 'disabled', `thinking was not disabled: ${JSON.stringify(plain.thinking)}`);
+  await turn(off, [user('No thinking, please')], {}, claudeModel('claude-haiku-5-5')!);
+  assert.equal(since(from)[0]!.body.thinking?.type, 'adaptive');
 });
 
 test('a thinking level is sent as an effort', async () => {
