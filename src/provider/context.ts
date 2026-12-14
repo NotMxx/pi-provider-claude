@@ -61,23 +61,32 @@ export function keptContext(dir: string, key: string, model: string, fingerprint
 }
 
 /** Why `keptContext` found nothing (the diagnostic trace records it). */
-export type ContextMiss = 'none-kept' | 'older-than-1h' | 'other-model' | 'other-day' | 'prefix-differs';
+export type ContextMiss = 'none-kept' | 'unreadable' | 'older-than-1h' | 'other-model' | 'other-day' | 'invalid-count' | 'ahead-of-conversation' | 'prefix-differs';
 
 /** What `keptContext` returns, or the first condition that failed. */
 export function inspectContext(dir: string, key: string, model: string, fingerprints: string[], now = Date.now()):
   { messages: number; entries: SessionContext['entries'] } | { miss: ContextMiss } {
   const file = fileOf(dir, key);
+  let mtime: number;
   try {
-    if (now - statSync(file).mtimeMs > CONTEXT_TTL_MS) return { miss: 'older-than-1h' };
-    const kept = JSON.parse(readFileSync(file, 'utf8')) as Kept;
-    if (kept.model !== model) return { miss: 'other-model' };
-    if (kept.day !== dayOf(now)) return { miss: 'other-day' };
-    if (!Number.isInteger(kept.messages) || kept.messages < 1 || kept.messages >= fingerprints.length) return { miss: 'prefix-differs' };
-    if (digest(fingerprints.slice(0, kept.messages)) !== kept.prefix || !Array.isArray(kept.entries)) return { miss: 'prefix-differs' };
-    return { messages: kept.messages, entries: kept.entries };
-  } catch {
-    return { miss: 'none-kept' };
+    mtime = statSync(file).mtimeMs;
+  } catch (error) {
+    return { miss: (error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR' ? 'none-kept' : 'unreadable' };
   }
+  if (now - mtime > CONTEXT_TTL_MS) return { miss: 'older-than-1h' };
+  let kept: Kept;
+  try {
+    kept = JSON.parse(readFileSync(file, 'utf8')) as Kept;
+    if (typeof kept !== 'object' || kept === null || !Array.isArray(kept.entries)) return { miss: 'unreadable' };
+  } catch {
+    return { miss: 'unreadable' };
+  }
+  if (kept.model !== model) return { miss: 'other-model' };
+  if (kept.day !== dayOf(now)) return { miss: 'other-day' };
+  if (!Number.isInteger(kept.messages) || kept.messages < 1) return { miss: 'invalid-count' };
+  if (kept.messages >= fingerprints.length) return { miss: 'ahead-of-conversation' };
+  if (digest(fingerprints.slice(0, kept.messages)) !== kept.prefix) return { miss: 'prefix-differs' };
+  return { messages: kept.messages, entries: kept.entries };
 }
 
 /** Marks the notes kept for `key` as in use: a turn just read the prompt cache they serve, which keeps it alive. */

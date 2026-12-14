@@ -1,7 +1,7 @@
 // The diagnostic trace through the service against the fake `claude`: what it records about each turn, and that it
 // is opt-in, holds no conversation text and never fails a turn. Everything is read from the trace file.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
@@ -9,7 +9,8 @@ import { normalizeContext, type AssistantMessageEvent, type Message, type Simple
 import { dataPaths } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
-import { openClaudeService } from '../../src/provider/provider.ts';
+import { inspectContext, keepContext } from '../../src/provider/context.ts';
+import { openClaudeService, usageFields } from '../../src/provider/provider.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 15_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -21,7 +22,7 @@ after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true })
 const settings = (change: Partial<ClaudeSettings> = {}): ClaudeSettings =>
   ({ claudeCodeContext: false, extraUsage: 'strict', webTools: true, contextWindow: '400k', trace: true, ...change });
 
-function setup(script: unknown[], options: { settings?: () => ClaudeSettings; maxProcesses?: number; idleMs?: number } = {}) {
+function setup(script: unknown[], options: { settings?: () => ClaudeSettings; maxProcesses?: number; idleMs?: number; maxReminderChars?: number } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ppc-trace-'));
   roots.push(root);
   const paths = dataPaths(join(root, 'data'));
@@ -249,5 +250,192 @@ test('a trace that cannot be written never fails a turn', async () => {
     assert.deepEqual(first.msg.content, [{ type: 'text', text: 'Hi.' }]);
     assert.equal(first.msg.stopReason, 'stop');
     assert.deepEqual((await step(env, [user('Hi'), first.msg, user('Again')])).msg.content, [{ type: 'text', text: 'Again.' }]);
+  } finally { await env.service.close(); }
+});
+
+// ---- T1b: accurate skip and context-miss reasons, file names, and the error path.
+const sys = (content: string) => ({ role: 'system', content, timestamp: Date.now() }) as never;
+const reasons = (env: Env, session?: string) => named(env.trace(session), 'skip').map((s) => s.reason);
+
+test('R3-001: another session\'s process is recorded as other-session whatever its state or history, and is neither continued nor closed', async () => {
+  const idle = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  try {
+    await step(idle, [user('one')]);
+    // The same opening, not longer than what the other process saw: it was recorded as history-not-longer.
+    await step(idle, [user('one')], { sessionId: 's2' });
+    assert.deepEqual(reasons(idle, 's2'), ['other-session']);
+    assert.deepEqual(named(idle.trace('s2'), 'decision').map((d) => d.decision), ['new-process']);
+    const [first] = idle.log().filter((l) => l.kind === 'spawn');
+    assert.doesNotThrow(() => process.kill(first.pid, 0), 'the other session\'s process stays');
+    assert.equal(named(idle.trace('s1'), 'process-end').length, 0);
+  } finally { await idle.service.close(); }
+
+  const busy = setup([{ steps: [{ text: 'x'.repeat(40), slowMs: 100 }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings() });
+  try {
+    const first = busy.service.streamSimple(claudeModel('claude-haiku-5-5')!, normalizeContext({ systemPrompt: 'You are pi.', messages: [user('one')], tools }), { sessionId: 's1' });
+    for await (const e of first) if (e.type === 'text_delta') break; // its process is busy now
+    await step(busy, [user('hi')], { sessionId: 's2' });
+    assert.deepEqual(reasons(busy, 's2'), ['other-session'], 'busy, but not this session\'s');
+    // Its own session's busy process is busy; the other session's idle one is another session's.
+    await step(busy, [user('one'), user('two')], { sessionId: 's1' });
+    assert.deepEqual(reasons(busy, 's1'), ['busy', 'other-session']);
+    for await (const _ of first) { /* drain */ }
+  } finally { await busy.service.close(); }
+});
+
+test('R3-002: a one-shot call is no continuation of a conversation with tools, and its context miss is one-shot', async () => {
+  const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages)).msg, user('two'));
+    await step(env, messages, { tools: [] });
+    assert.deepEqual(named(env.trace(), 'skip').map((s) => [s.reason]), [['one-shot-mismatch']]);
+    const last = named(env.trace(), 'decision').at(-1);
+    assert.deepEqual([last.decision, last.contextReused, last.contextMiss], ['new-process', false, 'one-shot']);
+    assert.equal(named(env.trace(), 'process-end').length, 0, 'the conversation\'s process is not closed by it');
+  } finally { await env.service.close(); }
+});
+
+test('R3-002: a changed leading system prompt, and a changed later system message, are told apart; a config change comes first', async () => {
+  const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }, { text: 'e' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages)).msg, sys('Be brief.'), user('two'));
+    messages.push((await step(env, messages)).msg); // continued with the reminder
+    assert.deepEqual(reasons(env), []);
+    // A later system message that went away.
+    const without = messages.filter((m) => m.role !== 'system');
+    messages.length = 0;
+    messages.push(...without, user('three'));
+    messages.push((await step(env, messages)).msg, user('four'));
+    assert.deepEqual(reasons(env), ['system-messages-changed']);
+    // The leading prompt.
+    messages.push((await step(env, messages, { systemPrompt: 'You are pi, terser.' })).msg, user('five'));
+    assert.deepEqual(reasons(env), ['system-messages-changed', 'system-prompt-changed']);
+    // Both a setting and the prompt: the setting is named.
+    await step(env, messages, { systemPrompt: 'You are pi, terser still.', maxTokens: 999 });
+    assert.deepEqual(named(env.trace(), 'skip').at(-1).changed, ['maxTokens']);
+    assert.equal(reasons(env).at(-1), 'config-change');
+  } finally { await env.service.close(); }
+});
+
+test('R3-002: reminders past maxReminderChars are reminder-cap-reached', async () => {
+  const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings(), maxReminderChars: 60 });
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages)).msg, sys('Answer in Spanish.'), user('two'));
+    messages.push((await step(env, messages)).msg, sys('Be brief.'), user('three'));
+    assert.deepEqual(reasons(env), []);
+    await step(env, messages);
+    assert.deepEqual(named(env.trace(), 'skip').map((s) => s.reason), ['reminder-cap-reached']);
+    await until(() => named(env.trace(), 'process-end').length === 1);
+    assert.equal(named(env.trace(), 'process-end')[0].cause, 'not-continuable');
+  } finally { await env.service.close(); }
+});
+
+test('R3-002: input a process cannot take is told apart: missing tool results, user messages instead of results, results nobody asked for', async () => {
+  const calls = { toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'get_weather', args: { city: 'x' } }] };
+  const missing = setup([{ steps: [calls, { text: 'ok' }] }], { settings: () => settings() });
+  try {
+    const first = await step(missing, [user('go')]);
+    await step(missing, [user('go'), first.msg, result('toolu_fake_1_0', 'read_note', 'eggs')]);
+    assert.deepEqual(named(missing.trace(), 'skip').map((s) => s.reason), ['tool-results-missing'], 'one of two results');
+  } finally { await missing.service.close(); }
+
+  const users = setup([{ steps: [calls, { text: 'ok' }] }], { settings: () => settings() });
+  try {
+    const first = await step(users, [user('go')]);
+    await step(users, [user('go'), first.msg, user('never mind')]);
+    const [skip] = named(users.trace(), 'skip');
+    assert.deepEqual([skip.reason, skip.roles], ['new-input-not-continuable', ['user']], 'user input while tool results are awaited is no cap');
+  } finally { await users.service.close(); }
+
+  const unasked = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  try {
+    const first = await step(unasked, [user('go')]);
+    await step(unasked, [user('go'), first.msg, result('toolu_x', 'read_note', 'eggs')]);
+    const [skip] = named(unasked.trace(), 'skip');
+    assert.deepEqual([skip.reason, skip.roles], ['new-input-not-continuable', ['toolResult']]);
+  } finally { await unasked.service.close(); }
+});
+
+test('R3-002: a model the plan refuses on the warm process is update-refused, the turn ends with an error and the process ends with that cause', async () => {
+  const env = setup([{ refuseModels: ['claude-sonnet-5-5'], steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages)).msg, user('two'));
+    const second = await step(env, messages, { model: 'claude-sonnet-5-5' });
+    assert.equal(second.msg.stopReason, 'error');
+    assert.equal(second.events.at(-1)?.type, 'error');
+    assert.deepEqual(reasons(env), ['update-refused']);
+    await until(() => named(env.trace(), 'process-end').length === 1);
+    assert.equal(named(env.trace(), 'process-end')[0].cause, 'update-refused');
+    assert.equal(named(env.trace(), 'turn-end').at(-1).stopReason, 'error');
+  } finally { await env.service.close(); }
+});
+
+// A new process after the first one, with the context notes the first one kept (changed by `tamper`).
+async function secondProcess(tamper: (file: string) => void, extra: Parameters<typeof step>[2] = { maxTokens: 2000 }) {
+  const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages, { maxTokens: 1000 })).msg, user('two'));
+    const [name] = readdirSync(env.paths.contextDir);
+    assert.ok(name, 'the first process kept its notes');
+    tamper(join(env.paths.contextDir, name!));
+    await step(env, messages, extra);
+    return named(env.trace(), 'decision').at(-1);
+  } finally { await env.service.close(); }
+}
+const edit = (change: (kept: any) => void) => (file: string) => { const kept = JSON.parse(readFileSync(file, 'utf8')); change(kept); writeFileSync(file, JSON.stringify(kept)); };
+
+test('R3-002/R3-004: each reason kept context notes are not used is recorded as its own', async () => {
+  const reused = await secondProcess(() => {});
+  assert.deepEqual([reused.contextReused, reused.contextMiss], [true, undefined], 'untouched notes are reused');
+  const long = 2 * 3600_000;
+  const old = await secondProcess((file) => utimesSync(file, (Date.now() - long) / 1000, (Date.now() - long) / 1000));
+  assert.deepEqual([old.contextReused, old.contextMiss], [false, 'older-than-1h']);
+  assert.equal((await secondProcess(edit((k) => { k.day = '1999-1-1'; }))).contextMiss, 'other-day');
+  assert.equal((await secondProcess(() => {}, { maxTokens: 2000, model: 'claude-sonnet-5-5' })).contextMiss, 'other-model');
+  assert.equal((await secondProcess(edit((k) => { k.prefix = 'x'; }))).contextMiss, 'prefix-differs');
+  // R3-004: a notes file that is damaged or does not fit is not "none kept".
+  assert.equal((await secondProcess((file) => writeFileSync(file, 'not json {'))).contextMiss, 'unreadable');
+  assert.equal((await secondProcess((file) => writeFileSync(file, 'null'))).contextMiss, 'unreadable');
+  assert.equal((await secondProcess(edit((k) => { k.entries = 'x'; }))).contextMiss, 'unreadable');
+  assert.equal((await secondProcess(edit((k) => { k.messages = 0; }))).contextMiss, 'invalid-count');
+  assert.equal((await secondProcess(edit((k) => { k.messages = 1.5; }))).contextMiss, 'invalid-count');
+  assert.equal((await secondProcess(edit((k) => { k.messages = 'x'; }))).contextMiss, 'invalid-count');
+  assert.equal((await secondProcess(edit((k) => { k.messages = 3; }))).contextMiss, 'ahead-of-conversation', 'not shorter than the conversation');
+  assert.equal((await secondProcess(edit((k) => { k.messages = 99; }))).contextMiss, 'ahead-of-conversation');
+});
+
+test('R3-004: inspectContext tells a missing notes file from a damaged or unreadable one, and reuse is unchanged', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ppc-ctx-'));
+  roots.push(root);
+  const dir = join(root, 'context');
+  const now = Date.now();
+  const fps = ['a', 'b', 'c'];
+  assert.deepEqual(inspectContext(dir, 'k', 'm', fps, now), { miss: 'none-kept' }, 'no folder');
+  keepContext(dir, 'k', 'm', ['a'], [{ type: 'attachment' }], now);
+  assert.deepEqual(inspectContext(dir, 'other', 'm', fps, now), { miss: 'none-kept' }, 'no file for this key');
+  assert.deepEqual(inspectContext(dir, 'k', 'm', fps, now), { messages: 1, entries: [{ type: 'attachment' }] });
+  assert.deepEqual(inspectContext(dir, 'k', 'm', ['a'], now), { miss: 'ahead-of-conversation' });
+  const [name] = readdirSync(dir);
+  rmSync(join(dir, name!));
+  mkdirSync(join(dir, name!));
+  assert.deepEqual(inspectContext(dir, 'k', 'm', fps, now), { miss: 'unreadable' }, 'a folder where the file should be');
+});
+
+test('R3-006: the end of a turn reports only counters that are numbers, whatever the usage is, and an error turn still ends with an error event', async () => {
+  const { ms, ...none } = usageFields({} as never, undefined, Date.now());
+  assert.equal(typeof ms, 'number');
+  assert.deepEqual(none, { process: undefined, input: null, output: null, cacheRead: null, cacheWrite: null, stopReason: undefined }, 'no usage at all');
+  const env = setup([{ steps: [{ text: 'hi', stop: 'refusal', usage: { input_tokens: 'many', output_tokens: { x: 1 }, cache_read_input_tokens: 5, cache_creation_input_tokens: null } }] }], { settings: () => settings() });
+  try {
+    const { msg, events } = await step(env, [user('one')]);
+    assert.equal(msg.stopReason, 'error');
+    assert.equal(events.at(-1)?.type, 'error');
+    const [end] = named(env.trace(), 'turn-end');
+    assert.deepEqual([end.input, end.output, end.cacheRead, end.stopReason], [null, null, 5, 'error']);
   } finally { await env.service.close(); }
 });

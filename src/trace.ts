@@ -23,8 +23,17 @@ export interface Trace {
   hash(text: string): string;
 }
 
-/** The file name of a session's trace: its id with anything outside letters, digits and `._-` replaced. */
-const fileName = (session: string | undefined) => `${session?.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'no-session'}.jsonl`;
+/**
+ * The file name of a session's trace: its id when that is already safe (letters, digits and `._-`, at most 120 characters),
+ * otherwise the id with anything else replaced, cut, and a short hash of the raw id so that ids which sanitize to the
+ * same name keep files of their own. No session is `no-session`.
+ */
+export function traceFileName(session: string | undefined): string {
+  if (!session) return 'no-session.jsonl';
+  const safe = session.replace(/[^A-Za-z0-9._-]/g, '_');
+  if (safe === session && session.length <= 120 && session !== 'no-session') return `${session}.jsonl`;
+  return `${safe.slice(0, 80)}-${createHash('sha256').update(session).digest('hex').slice(0, 12)}.jsonl`;
+}
 
 export function openTrace(paths: DataPaths, settings: () => ClaudeSettings, env: NodeJS.ProcessEnv = process.env): Trace {
   const enabled = (on?: boolean) => {
@@ -40,7 +49,7 @@ export function openTrace(paths: DataPaths, settings: () => ClaudeSettings, env:
           if (!enabled(on)) return;
           mkdirSync(paths.traceDir, { recursive: true, mode: 0o700 });
           chmodSync(paths.traceDir, 0o700);
-          appendFileSync(join(paths.traceDir, fileName(session)), JSON.stringify({ t: new Date().toISOString(), event, ...fields }) + '\n', { mode: 0o600 });
+          appendFileSync(join(paths.traceDir, traceFileName(session)), JSON.stringify({ t: new Date().toISOString(), event, ...fields }) + '\n', { mode: 0o600 });
         } catch { /* the trace is best effort: it never changes what a turn does */ }
       };
     },

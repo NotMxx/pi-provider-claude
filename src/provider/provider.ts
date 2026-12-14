@@ -208,6 +208,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     let proc: Pooled | undefined;
     let tr = noTrace;
     const startedAt = Date.now();
+    // The end of the turn is recorded after anything else it does, and never fails it: with the trace off nothing is computed.
+    const traceEnd = () => { if (tr === noTrace) return; try { tr('turn-end', usageFields(output, proc, startedAt)); } catch { /* the trace only observes */ } };
     try {
       if (closed) throw new Error(`${PROVIDER_ID} provider is closed`);
       if (model.provider !== PROVIDER_ID) throw new Error(`this extension serves ${PROVIDER_ID}, not ${model.provider}`);
@@ -319,7 +321,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         ? output.content.flatMap((c) => c.type === 'toolCall' ? [{ id: toolId(c.id), name: c.name, args: c.arguments }] : []) : [];
       proc.busy = false;
       proc.lastUsed = Date.now();
-      tr('turn-end', usageFields(output, proc, startedAt));
+      traceEnd();
       stream.push({ type: 'done', reason: output.stopReason as 'stop' | 'length' | 'toolUse', message: output });
       stream.end();
     } catch (e) {
@@ -331,7 +333,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         if (signal?.aborted) void proc.stop(); else proc.kill();
       }
       output.stopReason = signal?.aborted ? 'aborted' : 'error';
-      tr('turn-end', usageFields(output, proc, startedAt));
+      traceEnd();
       output.errorMessage = signal?.aborted ? 'Request was aborted' : e instanceof Error ? e.message : String(e);
       stream.push({ type: 'error', reason: output.stopReason, error: output });
       stream.end();
@@ -352,14 +354,15 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const firstDiff = (p: Pooled) => p.seen.findIndex((f, i) => i < fps.length && f !== fps[i]);
     for (const p of pool) {
       if (!p.alive) { skip(p, 'not-alive'); pool.delete(p); continue; }
+      // Another session's process, even with the same opening, is never continued or closed from here. It is checked
+      // first so the trace says so, whatever else is true of that process (busy, a history that does not fit).
+      if (session !== undefined && p.session !== undefined && p.session !== session) { skip(p, 'other-session'); continue; }
       if (p.busy) { skip(p, 'busy'); continue; }
       if (p.seen.length >= fps.length) {
         const index = firstDiff(p);
         if (index >= 0) skip(p, 'history-prefix-mismatch', { index }); else skip(p, 'history-not-longer');
         continue;
       }
-      // Another session's process, even with the same opening, is never continued or closed from here.
-      if (session !== undefined && p.session !== undefined && p.session !== session) { skip(p, 'other-session'); continue; }
       // A one-shot call (no tools: a reviewer, a compaction) resends the history under a prompt of its own: it never
       // goes into, or closes, a conversation that has tools; the conversation goes on in this process after it.
       if (oneShot && !p.oneShot) { skip(p, 'one-shot-mismatch'); continue; }
@@ -398,7 +401,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       // The conversation went on past what this process can take (a message pi added after the tool results, a new
       // leading prompt or setting, too many reminders): a new process resumes it, and this one would never be continued.
       if (p.configKey !== configKey) skip(p, 'config-change', { changed: (['effort', 'maxTokens', 'claudeCodeContext'] as const).filter((k) => p.config[k] !== config[k]) });
-      else if (!fits) skip(p, 'system-prompt-changed');
+      else if (!fits) skip(p, p.system[0] !== system.keys[0] ? 'system-prompt-changed' : 'system-messages-changed');
       else if (p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) skip(p, 'tool-results-missing');
       else if (!p.awaiting.length && rest.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached');
       else skip(p, 'new-input-not-continuable', { roles: rest.map((m) => m?.role) });
@@ -608,10 +611,17 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   };
 }
 
-/** What a turn ended with, for the trace: the cache usage and the stop reason. */
-function usageFields(output: AssistantMessage, proc: Pooled | undefined, startedAt: number) {
-  const { input, output: out, cacheRead, cacheWrite } = output.usage;
-  return { process: proc && proc.sessionId.slice(0, 8), input, output: out, cacheRead, cacheWrite, stopReason: output.stopReason, ms: Date.now() - startedAt };
+/**
+ * What a turn ended with, for the trace: the cache usage and the stop reason. It never throws, whatever the usage holds:
+ * a counter that is not a number is `null`.
+ */
+export function usageFields(output: AssistantMessage, proc: Pooled | undefined, startedAt: number) {
+  const count = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : null;
+  const usage: Partial<AssistantMessage['usage']> = output?.usage ?? {};
+  return {
+    process: proc && String(proc.sessionId).slice(0, 8), input: count(usage.input), output: count(usage.output),
+    cacheRead: count(usage.cacheRead), cacheWrite: count(usage.cacheWrite), stopReason: output?.stopReason, ms: Date.now() - startedAt,
+  };
 }
 
 /** Anthropic's usage counters, as pi-ai counts them; Claude Code reports cumulative values on each event. */
