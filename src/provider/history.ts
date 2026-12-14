@@ -22,7 +22,7 @@ export type AssistantPart = TextPart | ThinkingPart | ToolCallPart;
 export type Message =
   | { role: 'system'; content?: unknown; sections?: Record<string, string | null> }
   | { role: 'user'; content: string | Array<TextPart | ImagePart> }
-  | { role: 'assistant'; content: AssistantPart[]; stopReason?: string; provider?: string; model?: string }
+  | { role: 'assistant'; content: AssistantPart[]; stopReason?: string; provider?: string; model?: string; responseId?: string }
   | { role: 'toolResult'; toolCallId: string; content: string | Array<TextPart | ImagePart>; isError?: boolean };
 
 type Block = Record<string, unknown>;
@@ -59,14 +59,19 @@ function assistantBlocks(m: Extract<Message, { role: 'assistant' }>, options: Hi
   });
 }
 
-/** Converts pi's messages to alternating Anthropic messages; system messages are carried by the system prompt instead. */
-export function toAnthropic(messages: Message[], options: HistoryOptions = {}): AnthropicMessage[] {
+/**
+ * Converts pi's messages to alternating Anthropic messages; system messages are carried by the system prompt instead.
+ * `ids` has, for each message, the Anthropic `responseId` of the pi answer it came from (the first one of a merged run),
+ * or undefined: what `sessionFile` writes as the message's id.
+ */
+export function toAnthropicWithIds(messages: Message[], options: HistoryOptions = {}): { messages: AnthropicMessage[]; ids: Array<string | undefined> } {
   const out: AnthropicMessage[] = [];
-  const push = (role: 'user' | 'assistant', blocks: Block[]) => {
+  const ids: Array<string | undefined> = [];
+  const push = (role: 'user' | 'assistant', blocks: Block[], id?: string) => {
     if (!blocks.length) return;
     const last = out.at(-1);
     if (last?.role === role) last.content.push(...blocks);
-    else out.push({ role, content: blocks });
+    else { out.push({ role, content: blocks }); ids.push(id); }
   };
   for (const m of messages) {
     if (m?.role === 'user') push('user', userBlocks(m.content));
@@ -74,10 +79,13 @@ export function toAnthropic(messages: Message[], options: HistoryOptions = {}): 
       // As Claude Code sends a result (its key order, `is_error` only when it is one), so a resumed request reads the same
       // as a warm one.
       push('user', [{ tool_use_id: toolId(m.toolCallId), type: 'tool_result', content: userBlocks(m.content), ...(m.isError === true ? { is_error: true } : {}) }]);
-    } else if (m?.role === 'assistant' && !failed(m)) push('assistant', assistantBlocks(m, options));
+    } else if (m?.role === 'assistant' && !failed(m)) push('assistant', assistantBlocks(m, options), typeof m.responseId === 'string' && m.responseId ? m.responseId : undefined);
   }
-  return out;
+  return { messages: out, ids };
 }
+
+/** Converts pi's messages to alternating Anthropic messages; system messages are carried by the system prompt instead. */
+export const toAnthropic = (messages: Message[], options: HistoryOptions = {}): AnthropicMessage[] => toAnthropicWithIds(messages, options).messages;
 
 /**
  * Claude Code's own context for a conversation (its environment, model, account and date notes), as entries of its
@@ -89,9 +97,18 @@ export type SessionContext = { after: number; entries: Array<Record<string, unkn
  * A Claude Code session file holding `messages`, for `claude --resume <path>`. Claude Code adds its context to the first
  * message of a process, and a resumed session that has none gets it after its newest message; `context` puts back the
  * context an earlier process added, where it added it, so the conversation starts the same and the prompt cache is read.
+ * An answer is written with its real Anthropic response id when `ids` has one (`toAnthropicWithIds`), so the API's own
+ * diagnostics can name it, and `msg_pi_<index>` otherwise or when an id was already used.
  */
-export function sessionFile(messages: AnthropicMessage[], cwd: string, model: string, context?: SessionContext): string {
+export function sessionFile(messages: AnthropicMessage[], cwd: string, model: string, context?: SessionContext, ids: Array<string | undefined> = []): string {
   const sessionId = randomUUID();
+  const used = new Set<string>();
+  const idOf = (i: number) => {
+    const id = ids[i];
+    if (id === undefined || used.has(id)) return `msg_pi_${i}`;
+    used.add(id);
+    return id;
+  };
   let parentUuid: string | null = null;
   const chain = (entry: Record<string, unknown>) => {
     const uuid = randomUUID();
@@ -103,7 +120,7 @@ export function sessionFile(messages: AnthropicMessage[], cwd: string, model: st
   return [...notes(0), ...messages.flatMap((message, i) => [chain({
     type: message.role, timestamp: new Date(0).toISOString(),
     message: message.role === 'user' ? message : {
-      id: `msg_pi_${i}`, type: 'message', role: 'assistant', model, content: message.content,
+      id: idOf(i), type: 'message', role: 'assistant', model, content: message.content,
       stop_reason: message.content.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn',
       usage: { input_tokens: 0, output_tokens: 0 },
     },

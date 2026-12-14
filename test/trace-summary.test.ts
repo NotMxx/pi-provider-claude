@@ -93,3 +93,26 @@ test('a trace without breaks, new processes or ends says so, and long lists are 
   assert.match(text, /\.\.\. and 10 more/);
   assert.ok(text.length < 8000, 'fits one print');
 });
+
+test('each cache break shows the API\'s cache miss reason when it reported one, and a turn that is not a break does not', () => {
+  const trace = [
+    turn('2026-12-14T06:00:00.000Z'),
+    line('2026-12-14T06:00:00.100Z', 'decision', { decision: 'new-process', process: 'aaaaaaaa', contextReused: true }),
+    line('2026-12-14T06:00:05.000Z', 'turn-end', { cacheRead: 46_000, cacheWrite: 60_000, stopReason: 'stop', cacheMissReason: 'previous_message_not_found' }),
+    turn('2026-12-14T06:01:00.000Z'),
+    line('2026-12-14T06:01:03.000Z', 'turn-end', { cacheRead: 106_000, cacheWrite: 500, stopReason: 'stop', cacheMissReason: 'ignored_here' }),
+    turn('2026-12-14T06:02:00.000Z'),
+    line('2026-12-14T06:02:03.000Z', 'turn-end', { cacheRead: 1_000, cacheWrite: 50_000, stopReason: 'stop' }),
+    turn('2026-12-14T06:03:00.000Z'),
+    line('2026-12-14T06:03:03.000Z', 'turn-end', { cacheRead: 1_000, cacheWrite: 50_000, stopReason: 'stop', cacheMissReason: 42 }),
+    turn('2026-12-14T06:04:00.000Z'),
+    line('2026-12-14T06:04:03.000Z', 'turn-end', { cacheRead: 1_000, cacheWrite: 50_000, stopReason: 'stop', cacheMissReason: 'Not enumerated: free text' }),
+  ].join('\n') + '\n';
+  const s = summarizeTrace(trace);
+  assert.deepEqual(s.breaks.map((b) => b.cacheMissReason), ['previous_message_not_found', undefined, undefined, undefined]);
+  const text = formatTraceSummary(s, '/data/trace/s.jsonl');
+  assert.match(text, /^  2026-12-14T06:00:05\.000Z  60,000 tokens  new-process  \(API cache miss reason: previous_message_not_found\)$/m);
+  assert.match(text, /^  2026-12-14T06:02:03\.000Z  50,000 tokens  no reason recorded$/m, 'no reported reason adds nothing');
+  assert.equal((text.match(/API cache miss reason/g) ?? []).length, 1);
+  assert.ok(!text.includes('ignored_here') && !text.includes('free text'));
+});

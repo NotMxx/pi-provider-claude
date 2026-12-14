@@ -230,6 +230,88 @@ test('a resumed request extends the warm one, so the cache is read', (t) => {
   assert.equal(shared, lastWarm.body.messages.length);
 });
 
+const READ_NOTE_CALL = { name: 'mcp__pi__read_note', input: { name: 'groceries' } };
+/** pi's own messages for one tool round: the question, the answer that calls the tool, and the tool's result. */
+function toolRound(id: string): Message[] {
+  return [
+    user('Which fruit is on my groceries note?'),
+    { role: 'assistant', api: MODEL.api, provider: MODEL.provider, model: MODEL.id, stopReason: 'toolUse', timestamp: Date.now(),
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: 'toolCall', id, name: 'read_note', arguments: READ_NOTE_CALL.input }] } as Message,
+    { role: 'toolResult', toolCallId: id, toolName: 'read_note', content: [{ type: 'text', text: 'mango' }], isError: false, timestamp: Date.now() } as Message,
+  ];
+}
+const SYNTHETIC = 'No response requested.';
+/** The index of the assistant message that reads exactly like Claude Code's own placeholder, or -1. */
+const syntheticAt = (body: any): number => body.messages.findIndex((m: any) => m.role === 'assistant' && JSON.stringify(m.content).includes(SYNTHETIC));
+
+// KNOWN GAP (Claude Code 2.1.346). Resuming a history that ends in a user message, Claude Code puts an assistant
+// message of its own, "No response requested.", after it, whatever follows: a live user message, an empty trigger, or
+// the live text already merged into that last message. The next process rebuilds the conversation from pi's
+// messages, which have no such reply, so its request shares the cache prefix with the one before only up to that
+// point, and everything after it is written to the cache again. Once Claude Code stops doing this, this case fails: then
+// remove what works around it (see the note on the new-process branch of provider.ts).
+test('a resume that ends in a user message gets Claude Code\'s own assistant reply, so the next process shares the cache prefix only up to it (known gap)', async (t) => {
+  const made = install();
+  const from = api.requests.length;
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'Noted.' }] });
+  const messages: Message[] = [...toolRound('toolu_conformance_junction'), user('A note from pi')];
+  await turn(service({}, made), messages);
+  messages.push(user('And then?'));
+  await turn(service({}, made), messages);
+  const [first, second] = since(from);
+  assert.ok(first && second, 'a process sent no request');
+  const junction = syntheticAt(first.body);
+  assert.ok(junction > 0, `Claude Code no longer puts "${SYNTHETIC}" after a resumed history that ends in a user message: ${JSON.stringify(first.body.messages.map((m: any) => m.role))}`);
+  const shared = sharedPrefix(first, second);
+  t.diagnostic(`the junction is message ${junction} of ${first.body.messages.length}; the next process shares ${shared} messages with the request before it`);
+  assert.ok(shared <= junction, `the next process shares ${shared} messages, past the junction at ${junction}: the cache is read across it now`);
+});
+
+// Tool results that arrive with a user message (a note pi adds, a steering message) continue the same Claude Code
+// process: the message is sent while Claude Code waits for its tool, and Claude Code puts it into the request that
+// carries the results. It wraps the text in a sentence of its own (2.1.346), so a process that rebuilds the conversation
+// from pi's plain message shares the request only up to that message: the cache written before it is read.
+test('tool results followed by a user message continue the warm process in one request; the next process\'s request shares everything before that message', async (t) => {
+  const made = install();
+  const s = service({}, made);
+  const from = api.requests.length;
+  api.reply = (req) => lastUserText(req.body).includes('tool_result')
+    ? { blocks: [{ type: 'text', text: 'Noted, and brief.' }] }
+    : { blocks: [{ type: 'tool_use', id: 'toolu_conformance_steer', ...READ_NOTE_CALL }] };
+  const messages: Message[] = [user('Which fruit is on my groceries note?')];
+  const call = await turn(s, messages);
+  assert.equal(call.stopReason, 'toolUse', call.errorMessage);
+  const id = (call.content.find((c) => c.type === 'toolCall') as { id: string }).id;
+  messages.push({ role: 'toolResult', toolCallId: id, toolName: 'read_note', content: [{ type: 'text', text: 'mango' }], isError: false, timestamp: Date.now() } as Message, user('Also: be brief.'));
+  const answer = await turn(s, messages);
+  assert.equal(answer.stopReason, 'stop', answer.errorMessage);
+  const warm = since(from);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(since(from).length, 2, 'the message was answered as a turn of its own');
+  assert.equal(syntheticAt(warm[1]!.body), -1, 'the continued process has a synthetic reply');
+  const last = warm[1]!.body.messages.at(-1);
+  assert.equal(last.role, 'user');
+  assert.ok(last.content.some((c: any) => c.type === 'tool_result' && c.tool_use_id === id), 'the tool result is not in the last message');
+  assert.match(JSON.stringify(last.content), /Also: be brief\./, 'the user message is not in the request that carries the result');
+  assert.ok(JSON.stringify(last.content).indexOf('tool_result') < JSON.stringify(last.content).indexOf('Also: be brief.'), 'the user message does not follow the result');
+  const shared = sharedPrefix(warm[0]!, warm[1]!);
+  t.diagnostic(`the continued request shares ${shared} of ${warm[0]!.body.messages.length} messages with the first`);
+  assert.ok(shared >= SECOND_REQUEST_PREFIX);
+
+  // pi started again: the next process rebuilds the conversation, which ends in an answer, so no junction of its own.
+  await s.close();
+  messages.push(user('Thanks.'));
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'You are welcome.' }] });
+  const before = api.requests.length;
+  await turn(service({}, made), messages);
+  const rebuilt = since(before)[0]!;
+  assert.equal(syntheticAt(rebuilt.body), -1);
+  const extends_ = sharedPrefix(warm[1]!, rebuilt);
+  t.diagnostic(`the next process shares ${extends_} of ${warm[1]!.body.messages.length} messages with the continued request`);
+  assert.ok(extends_ >= warm[1]!.body.messages.length - 1, `the next process shares ${extends_} of ${warm[1]!.body.messages.length} messages with the continued request: more than the message with the user text differs, and the cache would be written again`);
+});
+
 test('a turn billed to Extra Usage is stopped in strict mode', async () => {
   const s = service({ extraUsage: 'strict' });
   api.reply = () => ({

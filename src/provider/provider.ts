@@ -33,7 +33,7 @@ import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { openTrace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
 import { inspectContext, keepContext, notesOf, pruneContext, touchContext } from './context.ts';
-import { TOOL_PREFIX, fingerprint, sessionFile, systemKey, systemReminder, toAnthropic, toolId, type Message } from './history.ts';
+import { TOOL_PREFIX, fingerprint, sessionFile, systemKey, systemReminder, toAnthropic, toAnthropicWithIds, toolId, type Message } from './history.ts';
 
 export { ASK_QUESTION, EXTRA_USAGE_WARNING, type ExtraUsageHooks } from '../billing.ts';
 
@@ -45,7 +45,10 @@ export interface ServiceOptions {
   settings?: () => ClaudeSettings;
   /** At most this many warm processes; the least recently used one is closed first (default 8). */
   maxProcesses?: number;
-  /** A warm process with nothing to do is closed after this long (default 10 minutes). */
+  /**
+   * A warm process with nothing to do is closed after this long (default 55 minutes, inside the 1-hour lifetime of the
+   * prompt cache: a conversation picked up within it still reads the cache from the same process).
+   */
   idleMs?: number;
   /**
    * The same for a process started with no tools, a one-shot call such as a reviewer or a compaction (default 30
@@ -136,6 +139,8 @@ type Config = { effort: boolean; maxTokens?: number; claudeCodeContext: boolean 
  * coming (Claude Code asked for the tools before the message ended and waits for pi), so it waits this long.
  */
 const BILLING_WAIT_MS = 100;
+/** The model Claude Code names on the messages it writes itself, with no request to the API. */
+const SYNTHETIC_MODEL = '<synthetic>';
 type SystemState = { messages: Message[]; keys: string[] };
 type Want = { model: string; effort?: string; tools: McpTool[] };
 
@@ -147,7 +152,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   const madeWork = new Set<string>();
   let closed = false;
   let started = false;
-  const idleMs = options.idleMs ?? 10 * 60_000;
+  const idleMs = options.idleMs ?? 55 * 60_000;
   const oneShotIdleMs = options.oneShotIdleMs ?? 30_000;
   const maxProcesses = options.maxProcesses ?? 8;
   const maxReminderChars = options.maxReminderChars ?? 32_000;
@@ -208,8 +213,10 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     let proc: Pooled | undefined;
     let tr = noTrace;
     const startedAt = Date.now();
+    // What the API reported about the response that the trace records (see `cacheMissReason`).
+    const reported: { cacheMissReason?: string } = {};
     // The end of the turn is recorded after anything else it does, and never fails it: with the trace off nothing is computed.
-    const traceEnd = () => { if (tr === noTrace) return; try { tr('turn-end', usageFields(output, proc, startedAt)); } catch { /* the trace only observes */ } };
+    const traceEnd = () => { if (tr === noTrace) return; try { tr('turn-end', usageFields(output, proc, startedAt, reported.cacheMissReason)); } catch { /* the trace only observes */ } };
     try {
       if (closed) throw new Error(`${PROVIDER_ID} provider is closed`);
       if (model.provider !== PROVIDER_ID) throw new Error(`this extension serves ${PROVIDER_ID}, not ${model.provider}`);
@@ -260,7 +267,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         // The newest user message goes in live, as in a warm process; a history that ends in tool results is
         // continued with an empty trigger, the only way Claude Code takes them.
         const last = conversation.at(-1);
-        const history = toAnthropic(last?.role === 'user' ? conversation.slice(0, -1) : conversation, { thinkingModel: effort ? model.id : undefined });
+        const converted = toAnthropicWithIds(last?.role === 'user' ? conversation.slice(0, -1) : conversation, { thinkingModel: effort ? model.id : undefined });
+        const history = converted.messages;
         const live = last?.role === 'user' ? toAnthropic([last])[0]?.content ?? [] : [];
         await payload(live, history);
         // Claude Code's context notes go back where the process that added them had them; a process that has none to
@@ -274,7 +282,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         proc = Object.assign(new ClaudeProcess({
           claudePath, env: claudeEnv(paths, maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens) } : {}, { ...process.env, ...opts.env }),
           model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, tools, effort, cwd, runDir,
-          session: history.length ? sessionFile(history, cwd, model.id, context) : undefined,
+          session: history.length ? sessionFile(history, cwd, model.id, context, converted.ids) : undefined,
         }), {
           configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: system.keys, reminded: 0,
           contextKey: tools.length ? conversationKey : undefined,
@@ -310,7 +318,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       proc.seen = fps;
       // The request is set up: Claude Code has the input.
       stream.push({ type: 'start', partial: output });
-      await consume(proc, model, output, stream, opts, current, sessionKey);
+      await consume(proc, model, output, stream, opts, current, sessionKey, reported);
       proc.seen.push(fingerprint(output as unknown as Message));
       if (proc.contextKey !== undefined) {
         if (proc.capture) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.capture, notesOf(proc.transcript()));
@@ -372,16 +380,32 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       await guardLateBilling(p, billing);
       const rest = conversation.slice(p.seen.length);
       const fits = p.configKey === configKey && p.system.length <= system.keys.length && p.system.every((k, i) => k === system.keys[i]);
-      if (fits && p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) {
-        const results = new Map<string, ToolResult>(rest.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
-        if (p.awaiting.every((a) => results.has(a.id))) {
-          p.busy = true;
-          await updateOrRetire(p, want, skip);
-          await payload(rest.map((m: any) => ({ type: 'tool_result', tool_use_id: toolId(m.toolCallId) })));
-          tr('decision', { decision: 'continued-tool-results', process: idOf(p), results: results.size });
-          p.deliver(results);
-          return p;
+      // The tool results the process awaits, which may be followed by user messages (a note pi or an extension adds, a
+      // steering message): the results answer Claude's calls and the messages, as one input in order, go to the same
+      // request. Without all the results, or past the reminder cap, it is a new process.
+      const lead = rest.findIndex((m) => m?.role !== 'toolResult');
+      const answers = lead < 0 ? rest : rest.slice(0, lead);
+      const following = lead < 0 ? [] : rest.slice(lead);
+      const results = new Map<string, ToolResult>(answers.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
+      const answered = p.awaiting.length > 0 && p.awaiting.every((a) => results.has(a.id));
+      const toolReminder = fits && following.length ? systemReminder(system.messages.slice(p.system.length)) : '';
+      const capped = following.length > 0 && p.reminded + toolReminder.length > maxReminderChars;
+      if (fits && answered && following.every((m) => m?.role === 'user') && !capped) {
+        p.busy = true;
+        await updateOrRetire(p, want, skip);
+        const input = following.length ? [...(toolReminder ? [{ type: 'text', text: toolReminder }] : []), ...(toAnthropic(following)[0]?.content ?? [])] : [];
+        await payload([...answers.map((m: any) => ({ type: 'tool_result', tool_use_id: toolId(m.toolCallId) })), ...input]);
+        tr('decision', { decision: 'continued-tool-results', process: idOf(p), results: results.size, ...(following.length ? { userMessages: following.length } : {}) });
+        // The messages go in first, while Claude Code waits for its tool: it takes a message that arrives during a turn
+        // into the next request, beside the tool results (2.1.346), where one sent after the results would be a turn of
+        // its own, with an answer pi never reads.
+        if (input.length) {
+          p.send(input);
+          p.system = system.keys;
+          p.reminded += toolReminder.length;
         }
+        p.deliver(results);
+        return p;
       }
       // New user messages, one or several at once (pi can add a note or a background agent's wake beside the prompt):
       // they go in as one input, in order, as the history conversion merges consecutive user messages.
@@ -404,6 +428,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       else if (!fits) skip(p, p.system[0] !== system.keys[0] ? 'system-prompt-changed' : 'system-messages-changed');
       else if (p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) skip(p, 'tool-results-missing');
       else if (!p.awaiting.length && rest.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached');
+      else if (answered && following.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached');
       else skip(p, 'new-input-not-continuable', { roles: rest.map((m) => m?.role) });
       retire(p, 'not-continuable');
     }
@@ -442,12 +467,14 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
 
   /** Reads one API response from the process and streams it into `output` as pi-ai's events. */
   async function consume(proc: Pooled, model: Model<string>, output: AssistantMessage, stream: AssistantMessageEventStream,
-    opts: SimpleStreamOptions, current: ClaudeSettings, session: string): Promise<void> {
+    opts: SimpleStreamOptions, current: ClaudeSettings, session: string, reported: { cacheMissReason?: string }): Promise<void> {
     const signal = opts.signal;
     // Anthropic block index → the block in `output.content`; a tool call keeps its arguments' JSON text.
     const open = new Map<number, { index: number; json?: string }>();
     // A rejected rate-limit notice comes just before the error result that ends a turn over the plan limit.
     let limit: RateLimitInfo | undefined;
+    // Claude Code's own message (model `<synthetic>`) seen in this turn: it never is, or becomes, a response of the API.
+    let synthetic = false;
     const usage = output.usage;
     const total = () => {
       usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
@@ -511,11 +538,23 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           await billing(e.rate_limit_info ?? {});
           continue;
         }
+        // A message of Claude Code's own ("No response requested.", an answer to a command such as /help, a notice) is not
+        // an answer of the API: nothing of it goes into the turn.
+        if (e.type === 'assistant' && e.message?.model === SYNTHETIC_MODEL) synthetic = true;
+        // A successful result here is not the end of a response (those end at message_stop, and their result is read
+        // after it): Claude Code answered with a message of its own and made no request, so nothing else is coming. A
+        // result that is late for the turn before has no synthetic message and a turn behind it.
+        if (e.type === 'result' && (synthetic || e.num_turns === 0)) {
+          const text = typeof e.result === 'string' ? e.result.slice(0, 200) : '';
+          throw new Error(`claude answered ${text ? `"${text}" ` : ''}itself, without calling the model, so there is no response to show (a message that starts with "/" can be read as a Claude Code command)`);
+        }
         if (e.type !== 'stream_event') continue;
         const ev = e.event ?? {};
         if (ev.type === 'message_start') {
+          if (ev.message?.model === SYNTHETIC_MODEL) throw new Error('claude sent a message of its own (model <synthetic>), not a response from the API');
           if (ev.message?.id) output.responseId = String(ev.message.id);
           if (ev.message?.model && ev.message.model !== model.id) output.responseModel = String(ev.message.model);
+          reported.cacheMissReason = cacheMissReason(ev.message?.diagnostics) ?? reported.cacheMissReason;
           applyUsage(usage, ev.message?.usage);
           total();
         } else if (ev.type === 'content_block_start') {
@@ -571,6 +610,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           }
         } else if (ev.type === 'message_delta') {
           if (ev.delta?.stop_reason) output.rawStopReason = String(ev.delta.stop_reason);
+          reported.cacheMissReason = cacheMissReason(ev.diagnostics) ?? reported.cacheMissReason;
           applyUsage(usage, ev.usage);
           total();
         } else if (ev.type === 'message_stop') {
@@ -615,13 +655,25 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
  * What a turn ended with, for the trace: the cache usage and the stop reason. It never throws, whatever the usage holds:
  * a counter that is not a number is `null`.
  */
-export function usageFields(output: AssistantMessage, proc: Pooled | undefined, startedAt: number) {
+export function usageFields(output: AssistantMessage, proc: Pooled | undefined, startedAt: number, cacheMissReason?: string) {
   const count = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : null;
   const usage: Partial<AssistantMessage['usage']> = output?.usage ?? {};
   return {
     process: proc && String(proc.sessionId).slice(0, 8), input: count(usage.input), output: count(usage.output),
     cacheRead: count(usage.cacheRead), cacheWrite: count(usage.cacheWrite), stopReason: output?.stopReason, ms: Date.now() - startedAt,
+    ...(cacheMissReason !== undefined ? { cacheMissReason } : {}),
   };
+}
+
+/**
+ * Why the API says the prompt cache missed, from the `diagnostics` of a response (`{ cache_miss_reason: { type } }`, as
+ * Claude Code passes it on). The trace keeps only an enumerated value: lowercase letters and underscores, 64 characters
+ * at most; anything else (it is not ours to say what it holds) is dropped.
+ */
+export function cacheMissReason(diagnostics: unknown): string | undefined {
+  const reason = (diagnostics as { cache_miss_reason?: unknown } | null | undefined)?.cache_miss_reason;
+  const type = typeof reason === 'string' ? reason : (reason as { type?: unknown } | null | undefined)?.type;
+  return typeof type === 'string' && /^[a-z_]{1,64}$/.test(type) ? type : undefined;
 }
 
 /** Anthropic's usage counters, as pi-ai counts them; Claude Code reports cumulative values on each event. */
