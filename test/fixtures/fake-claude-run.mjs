@@ -3,7 +3,7 @@
 // `record.json` next to itself, then behaves as the `mode` file next to itself says. Tests copy it into a scratch
 // folder, so each copy has its own record and mode.
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const here = import.meta.dirname;
@@ -11,6 +11,7 @@ let input = '';
 process.stdin.on('data', (d) => { input += d; });
 process.stdin.on('end', () => {
   writeFileSync(join(here, 'record.json'), JSON.stringify({ argv: process.argv.slice(2), env: process.env, cwd: process.cwd(), input }));
+  appendFileSync(join(here, 'starts.log'), '.'); // one mark per start, whatever the other runs record
   const mode = readFileSync(join(here, 'mode'), 'utf8');
   const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
   if (mode === 'hang') return setTimeout(() => {}, 60_000);
@@ -52,6 +53,13 @@ process.stdin.on('end', () => {
   }
   if (mode === 'classified') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Third-party apps now draw from your extra usage.' });
   if (mode === 'limit') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
+  // A run that was billed its tokens and then failed: Claude Code reports the usage on the result event of an error too.
+  if (mode === 'error-usage') return out({ type: 'result', is_error: true, subtype: 'error_during_execution', result: 'something broke', usage });
+  if (mode === 'rejected-usage') {
+    rateLimit({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: 4102444800 });
+    return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached', usage });
+  }
+  if (mode === 'no-tool-usage') return out({ type: 'result', is_error: false, result: 'from memory', usage }); // answers without using the tool
   if (mode === 'error') return out({ type: 'result', is_error: true, subtype: 'error_during_execution', result: 'something broke' });
   if (mode === 'searched') {
     out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'WebSearch', input: {} }] } });

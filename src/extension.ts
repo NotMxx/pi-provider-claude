@@ -20,6 +20,7 @@ import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from '.
 import { formatResults } from './web/prompts.ts';
 import { forModel } from './web/errors.ts';
 import { ClaudeRunError, claudeRunner } from './web/run.ts';
+import type { Limiter } from './web/limit.ts';
 import { webRequests, type WebOptions } from './web/web.ts';
 
 export interface ExtensionOptions {
@@ -34,6 +35,8 @@ export interface ExtensionOptions {
   gentleConfigHome?: string | null;
   /** The clock for the end of a strict session block (default `Date.now`); tests replace it. */
   now?: () => number;
+  /** The limiter of parallel web runs (default: the process's shared one); tests pass a fresh one. */
+  limiter?: Limiter;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
@@ -183,10 +186,9 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
-    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext));
-    const webOptions = (ctx: ExtensionContext, signal: AbortSignal | undefined): WebOptions => {
-      latest = ctx;
-      const session = ctx.sessionManager.getSessionId();
+    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext), options.limiter);
+    // Whether the session may start a web run now: it throws the stop (declined, or blocked after its first Extra Usage charge).
+    const checkWeb = (session: string) => {
       const current = readClaudeSettings(paths.data);
       // A stop before Claude Code starts is the same kind of error as one during the run.
       try {
@@ -195,11 +197,35 @@ export function createExtension(options: ExtensionOptions = {}) {
       } catch (error) {
         throw new ClaudeRunError('billing', (error as Error).message);
       }
-      return { signal, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
+      return current;
     };
-    // A failed call ends with what the model needs to know: permanent, waiting for a time, or worth one more try.
-    const callWeb = async <T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> => {
-      try { return await call(); } catch (error) { throw forModel(error, signal); }
+    const webOptions = (ctx: ExtensionContext, signal: AbortSignal | undefined): WebOptions => {
+      latest = ctx;
+      const session = ctx.sessionManager.getSessionId();
+      let current = checkWeb(session);
+      // Calls past the cap of parallel web runs wait in a queue (web/limit.ts); one that waited is checked again as it
+      // leaves it, as the session may have been billed to Extra Usage or declined meanwhile, and the guard of its run uses
+      // the settings read then (the mode may have changed while it waited), not those of when it queued.
+      return { signal, beforeStart: () => { current = checkWeb(session); }, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
+    };
+    // One web call, as the tool's result. `usage` is the Haiku turn the call made: pi counts it in the footer and session totals.
+    // A failed call ends with what the model needs to know: permanent, waiting for a time, or worth one more try. A run that
+    // already reported its tokens before it failed (an error result, an answer refused for not using the tool) returns the
+    // error as a result with `isError: true` and its `usage`: a thrown error carries no usage to pi, and the tokens were
+    // billed all the same. pi shows the model the error, and a codemode script gets a rejected call, as for a thrown one. A
+    // call that never started, or whose run reported none, throws.
+    const callWeb = async <T, D>(signal: AbortSignal | undefined, call: (onUsage: (usage: Usage) => void) => Promise<T>,
+      answer: (value: T) => { content: { type: 'text'; text: string }[]; details: D }) => {
+      let usage: Usage | undefined;
+      let value: T;
+      try {
+        value = await call((u) => { usage = u; });
+      } catch (error) {
+        const failure = forModel(error, signal);
+        if (!usage || !(failure instanceof Error)) throw failure;
+        return { content: [{ type: 'text' as const, text: failure.message }], details: {} as Record<string, never>, usage, isError: true as const };
+      }
+      return { ...answer(value), ...(usage ? { usage } : {}) };
     };
     pi.registerTool({
       name: 'claude_web_search',
@@ -211,10 +237,8 @@ export function createExtension(options: ExtensionOptions = {}) {
       annotations: { readOnlyHint: true, openWorldHint: true },
       parameters: Type.Object({ query: Type.String({ description: 'What to search for' }) }),
       async execute(_id, params, signal, _onUpdate, ctx) {
-        let usage: Usage | undefined;
-        const results = await callWeb(signal, () => web.search(params.query, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } }));
-        // `usage` is the Haiku turn the call made: pi counts it in the footer and session totals.
-        return { content: [{ type: 'text', text: formatResults(results) }], details: { results }, ...(usage ? { usage } : {}) };
+        return callWeb(signal, (onUsage) => web.search(params.query, { ...webOptions(ctx, signal), onUsage }),
+          (results) => ({ content: [{ type: 'text', text: formatResults(results) }], details: { results } }));
       },
     });
     pi.registerTool({
@@ -229,9 +253,8 @@ export function createExtension(options: ExtensionOptions = {}) {
         question: Type.Optional(Type.String({ description: 'What to find out from the page; omit for the page\'s text' })),
       }),
       async execute(_id, params, signal, _onUpdate, ctx) {
-        let usage: Usage | undefined;
-        const text = await callWeb(signal, () => web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } }));
-        return { content: [{ type: 'text', text }], details: {}, ...(usage ? { usage } : {}) };
+        return callWeb(signal, (onUsage) => web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage }),
+          (text) => ({ content: [{ type: 'text', text }], details: {} }));
       },
     });
 
@@ -240,7 +263,7 @@ export function createExtension(options: ExtensionOptions = {}) {
         description: COMMANDS[name].text,
         handler: async (args, ctx) => {
           latest = ctx;
-          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); blocked.delete(session); }, extraUsageChanged: () => { declined.clear(); blocked.clear(); }, webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
+          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); blocked.delete(session); }, extraUsageChanged: (changed) => { declined.clear(); if (changed) blocked.clear(); }, webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
         },
       });
     }
