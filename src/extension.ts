@@ -204,9 +204,24 @@ export function createExtension(options: ExtensionOptions = {}) {
       // leaves it, as the session may have been billed to Extra Usage or declined meanwhile.
       return { signal, beforeStart: () => { checkWeb(session); }, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
     };
-    // A failed call ends with what the model needs to know: permanent, waiting for a time, or worth one more try.
-    const callWeb = async <T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> => {
-      try { return await call(); } catch (error) { throw forModel(error, signal); }
+    // One web call, as the tool's result. `usage` is the Haiku turn the call made: pi counts it in the footer and session totals.
+    // A failed call ends with what the model needs to know: permanent, waiting for a time, or worth one more try. A run that
+    // already reported its tokens before it failed (an error result, an answer refused for not using the tool) returns the
+    // error as a result with `isError: true` and its `usage`: a thrown error carries no usage to pi, and the tokens were
+    // billed all the same. pi shows the model the error, and a codemode script gets a rejected call, as for a thrown one. A
+    // call that never started, or whose run reported none, throws.
+    const callWeb = async <T, D>(signal: AbortSignal | undefined, call: (onUsage: (usage: Usage) => void) => Promise<T>,
+      answer: (value: T) => { content: { type: 'text'; text: string }[]; details: D }) => {
+      let usage: Usage | undefined;
+      let value: T;
+      try {
+        value = await call((u) => { usage = u; });
+      } catch (error) {
+        const failure = forModel(error, signal);
+        if (!usage || !(failure instanceof Error)) throw failure;
+        return { content: [{ type: 'text' as const, text: failure.message }], details: {} as Record<string, never>, usage, isError: true as const };
+      }
+      return { ...answer(value), ...(usage ? { usage } : {}) };
     };
     pi.registerTool({
       name: 'claude_web_search',
@@ -218,10 +233,8 @@ export function createExtension(options: ExtensionOptions = {}) {
       annotations: { readOnlyHint: true, openWorldHint: true },
       parameters: Type.Object({ query: Type.String({ description: 'What to search for' }) }),
       async execute(_id, params, signal, _onUpdate, ctx) {
-        let usage: Usage | undefined;
-        const results = await callWeb(signal, () => web.search(params.query, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } }));
-        // `usage` is the Haiku turn the call made: pi counts it in the footer and session totals.
-        return { content: [{ type: 'text', text: formatResults(results) }], details: { results }, ...(usage ? { usage } : {}) };
+        return callWeb(signal, (onUsage) => web.search(params.query, { ...webOptions(ctx, signal), onUsage }),
+          (results) => ({ content: [{ type: 'text', text: formatResults(results) }], details: { results } }));
       },
     });
     pi.registerTool({
@@ -236,9 +249,8 @@ export function createExtension(options: ExtensionOptions = {}) {
         question: Type.Optional(Type.String({ description: 'What to find out from the page; omit for the page\'s text' })),
       }),
       async execute(_id, params, signal, _onUpdate, ctx) {
-        let usage: Usage | undefined;
-        const text = await callWeb(signal, () => web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } }));
-        return { content: [{ type: 'text', text }], details: {}, ...(usage ? { usage } : {}) };
+        return callWeb(signal, (onUsage) => web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage }),
+          (text) => ({ content: [{ type: 'text', text }], details: {} }));
       },
     });
 
