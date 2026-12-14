@@ -1,7 +1,7 @@
 // The one-shot Claude Code runner behind the web tools, on a stand-in binary (test/fixtures/fake-claude-run.mjs).
 // Ported from sottile-plugin-claude, plus the usage-credit guard this extension owes every request.
 import assert from 'node:assert/strict';
-import { chmod, copyFile, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { dataPaths, SWITCHES } from '../../src/env.ts';
@@ -155,4 +155,21 @@ test('the run reports the tokens of its result to onUsage, in pi\'s shape, at no
   const none: unknown[] = [];
   await (await fakeClaude('ok')).run({ prompt: 'p', system: 's', model: 'm', onUsage: (u) => none.push(u) });
   assert.deepEqual(none, [], 'a result without usage reports nothing');
+});
+
+test('a run removes the account email from Claude Code\'s config with its context off, and leaves it with it on', async () => {
+  for (const claudeCodeContext of [false, true]) {
+    const dir = scratch('ppc-run-');
+    const binary = join(dir, 'claude.mjs');
+    await copyFile(FIXTURE, binary);
+    await chmod(binary, 0o755);
+    await writeFile(join(dir, 'mode'), 'ok');
+    const paths = dataPaths(join(dir, 'data'));
+    await mkdir(paths.configDir, { recursive: true });
+    const config = join(paths.configDir, '.claude.json');
+    await writeFile(config, JSON.stringify({ oauthAccount: { accountUuid: 'a', emailAddress: 'owner@example.invalid' } }));
+    await claudeRunner(paths, async () => binary, () => claudeCodeContext)({ prompt: 'p', system: 's', model: 'claude-haiku-5-5', tools: 'WebFetch' });
+    const account = JSON.parse(await readFile(config, 'utf8')).oauthAccount;
+    assert.equal('emailAddress' in account, claudeCodeContext, `context ${claudeCodeContext ? 'on' : 'off'}`);
+  }
 });

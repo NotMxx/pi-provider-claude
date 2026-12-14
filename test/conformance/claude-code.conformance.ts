@@ -307,7 +307,7 @@ test('a web search runs Claude Code\'s WebSearch and its results come back', asy
   const first = since(from)[0]!.body;
   assert.equal(first.model, 'claude-haiku-5-5');
   assert.deepEqual((first.tools ?? []).map((t: any) => t.name), ['WebSearch'], 'the search run sees tools besides WebSearch');
-  assert.ok(!since(from).some((r) => JSON.stringify(r.body).includes(EMAIL)), 'the search run sent the account email');
+  assert.ok(!since(from).some((r) => JSON.stringify(r.body).includes(EMAIL)), 'the search run sent the account email with Claude Code context off');
 });
 
 test('nothing but the Messages API was asked for', () => {
