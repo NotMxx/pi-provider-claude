@@ -11,6 +11,13 @@
 // the prompt cache is read. Without a usable transcript (none kept, a history that left it, another model, a resume Claude
 // Code refuses) the conversation goes in as a rebuilt session file, as it did before.
 //
+// One turn can hold several requests that pi did not make: Claude Code asks again by itself after an empty reply from the API
+// (a nudge it adds to the conversation), and goes on to a new response after calls it answered itself (to a tool pi does not
+// have). pi gets the last response of the turn as the turn's one answer: nothing of an empty response, and none of the calls Claude
+// Code answered itself, with the usage of every request. Claude Code's own state keeps those requests, and a process that goes on
+// (warm, or resumed natively) sends them again as they were, so the prompt cache holds; a session file rebuilt from pi's history
+// cannot have them, so its first request differs once from the one before it.
+//
 // The system prompt is the start of every request, so a warm process keeps the one it started with. A change pi makes
 // later in the conversation (a system message adding instructions, or replacing or removing a named section) goes in
 // with the next user input as one `<system-reminder>` block, as Claude Code itself brings in changing context, so the
@@ -564,6 +571,18 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     // Claude Code's own message (model `<synthetic>`) seen in this turn: it never is, or becomes, a response of the API.
     let synthetic = false;
     const usage = output.usage;
+    // A turn can be several responses (see `settle`): Claude Code reports usage per response, `carried` is what the earlier
+    // ones counted, and `own` is the response that is streaming.
+    const carried: Partial<Record<UsageField, number>> = {};
+    let own = freshUsage();
+    const count = (u: unknown) => {
+      applyUsage(own, u);
+      for (const field of USAGE_FIELDS) {
+        if (own[field] !== undefined || carried[field] !== undefined) usage[field] = (carried[field] ?? 0) + (own[field] ?? 0);
+      }
+    };
+    // The calls of the response that is streaming, which pi does not run if Claude Code answered them itself.
+    let calls: ToolCall[] = [];
     const total = () => {
       usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
       // The models cost 0 (a subscription), so this stays 0 unless the owner gives them a price in models.json.
@@ -586,9 +605,15 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
      * After the message: Claude Code reports a change of billing state just after a message ends (2.1.346), then sends
      * the result, or waits for pi's tools. A billed answer is stopped here, before pi runs its tools, and the guard also
      * holds for a response billed like the one before it, which Claude Code does not report again.
+     *
+     * It returns whether Claude Code goes on in this turn without pi: it asks the API again by itself after a response that
+     * was empty (its own "no visible output" user message) or whose calls it answered itself (to a tool pi does not have).
+     * Both show as a new request (`system` status `requesting`) or response before any `result`; the turn then goes on
+     * with that response, whenever it comes, and only the last response of the turn is pi's.
      */
-    const settle = async () => {
+    const settle = async (): Promise<boolean> => {
       const wait = AbortSignal.timeout(BILLING_WAIT_MS);
+      let continues = false;
       for (;;) {
         let e: any;
         try {
@@ -599,12 +624,16 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           break;
         }
         if (e === undefined || e.type === 'exit') break;
+        // The next response itself: it is read, with its hook, by the loop that streams it.
+        if (e.type === 'stream_event' && e.event?.type === 'message_start' && !e.parent_tool_use_id) { proc.unread(e); continues = true; break; }
         await opts.onProviderStreamEvent?.(e, model);
         noteEntry(e);
         if (e.type === 'result') break;
         if (e.type === 'rate_limit_event') await billing(e.rate_limit_info ?? {});
+        else if ((e.type === 'user' && e.isSynthetic === true) || (e.type === 'system' && e.subtype === 'status' && e.status === 'requesting')) { continues = true; break; }
       }
       if (proc.overage) await guard();
+      return continues;
     };
     /** The transcript entry an answer of the API wrote (its `uuid`; each block of an answer has an entry, the last one is the cut). */
     const noteEntry = (e: any) => {
@@ -649,7 +678,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           if (ev.message?.id) output.responseId = String(ev.message.id);
           if (ev.message?.model && ev.message.model !== model.id) output.responseModel = String(ev.message.model);
           reported.cacheMissReason = cacheMissReason(ev.message?.diagnostics) ?? reported.cacheMissReason;
-          applyUsage(usage, ev.message?.usage);
+          count(ev.message?.usage);
           total();
         } else if (ev.type === 'content_block_start') {
           const b = ev.content_block ?? {};
@@ -665,7 +694,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
             stream.push({ type: 'thinking_start', contentIndex: index, partial: output });
           } else if (b.type === 'tool_use') {
             const name = String(b.name).startsWith(TOOL_PREFIX) ? String(b.name).slice(TOOL_PREFIX.length) : String(b.name);
-            output.content.push({ type: 'toolCall', id: String(b.id), name, arguments: {} });
+            const call: ToolCall = { type: 'toolCall', id: String(b.id), name, arguments: {} };
+            output.content.push(call);
+            calls.push(call);
             open.set(ev.index, { index, json: '' });
             stream.push({ type: 'toolcall_start', contentIndex: index, partial: output });
           }
@@ -705,7 +736,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         } else if (ev.type === 'message_delta') {
           if (ev.delta?.stop_reason) output.rawStopReason = String(ev.delta.stop_reason);
           reported.cacheMissReason = cacheMissReason(ev.diagnostics) ?? reported.cacheMissReason;
-          applyUsage(usage, ev.usage);
+          count(ev.usage);
           total();
         } else if (ev.type === 'message_stop') {
           // As pi-ai's Anthropic provider maps them; a refusal or an unknown reason is an error, and the process goes.
@@ -713,12 +744,25 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           if (raw === 'refusal') throw new Error('The model refused to complete the request');
           if (raw === 'sensitive') throw new Error('Provider stopped with: sensitive');
           if (!['end_turn', 'pause_turn', 'stop_sequence', 'tool_use', 'max_tokens'].includes(String(raw))) throw new Error(`Unhandled stop reason: ${raw}`);
+          let continues: boolean;
           try {
-            await settle();
+            continues = await settle();
           } catch (error) {
             // Nothing of a stopped answer is passed on: its tool calls must not run.
             output.content = [];
             throw error;
+          }
+          if (continues) {
+            // Claude Code makes another request in this turn: this response was empty, or its calls were answered by Claude
+            // Code itself, so they are not pi's to run (pi would answer a tool it does not have with an error Claude Code
+            // never sees). What this response showed stays; the turn's answer is the last response, and the usage is the sum.
+            for (const call of calls) output.content.splice(output.content.indexOf(call), 1);
+            calls = [];
+            for (const field of USAGE_FIELDS) if (usage[field] !== undefined) carried[field] = usage[field];
+            own = freshUsage();
+            open.clear();
+            delete output.rawStopReason;
+            continue;
           }
           output.stopReason = raw === 'tool_use' ? 'toolUse' : raw === 'max_tokens' ? 'length' : 'stop';
           return;
@@ -769,6 +813,10 @@ export function cacheMissReason(diagnostics: unknown): string | undefined {
   const type = typeof reason === 'string' ? reason : (reason as { type?: unknown } | null | undefined)?.type;
   return typeof type === 'string' && /^[a-z_]{1,64}$/.test(type) ? type : undefined;
 }
+
+const USAGE_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite1h', 'reasoning'] as const;
+type UsageField = typeof USAGE_FIELDS[number];
+const freshUsage = (): AssistantMessage['usage'] => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
 /** Anthropic's usage counters, as pi-ai counts them; Claude Code reports cumulative values on each event. */
 function applyUsage(usage: AssistantMessage['usage'], u: any) {

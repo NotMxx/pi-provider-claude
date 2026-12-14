@@ -5,11 +5,22 @@
 // The extension passes only a few variables through, so the fake finds its files in CLAUDE_CONFIG_DIR, which it always gets.
 // `script.json` there: an array of { match?: string, steps: Step[] }. The first entry whose `match` appears in the
 // system prompt is used; its position is kept in `script.json.<entry>.pos`, so it continues across processes.
-// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs?, diagnostics?, local?, syntheticNote?, responseModel?, resultDelayMs? }
+// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args, callAs?}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs?, diagnostics?, local?, syntheticNote?, responseModel?, resultDelayMs? }
+// A tool call to a name the host's tool list does not have is answered by the fake itself, as Claude Code does ("No such tool
+// available"): it never reaches the host (log `mcp-skipped`). `callAs: { name?, args? }` makes the call to the host with another
+// name or arguments than the answer's tool_use block has (a call that matches nothing the host waits for).
 // `local` is a turn Claude Code answers itself, with no request to the API (a message it reads as one of its own commands, such
 // as `/help`): as in 2.1.346, a synthetic assistant message (model `<synthetic>`) and a successful `result` with `num_turns: 0`,
 // and no stream event at all. `syntheticNote` puts such a synthetic assistant message before a real answer; `responseModel` is the
 // model the API's message names; `resultDelayMs` sends the turn's `result` that long after the message (a loaded machine).
+// `empty` is a response the API answers with an empty message, as Claude Code 2.1.346 sees it (recorded on the real binary): message_start,
+// message_delta `end_turn` with `output_tokens` 0, message_stop, no content block and no `assistant` event; then the billing report,
+// a `user` event with `isSynthetic` and the text of Claude Code's nudge, and `system` status `requesting`; the next step answers the
+// request that follows, in the same turn (one `result` for the turn, with `num_turns` and cumulative `usage`). The nudge goes into
+// the next request as a `<system-reminder>` block of the user message before it, and the empty answer is not recorded.
+// Every request starts with a `system` status `requesting`. A call to a tool the host does not have is also answered by the fake
+// with a `user` event carrying the error `tool_result`, right after the call's `assistant` event, and the turn goes on to the next step.
+// `startDelayMs` is how long the API takes to start answering: after the request (and its `system` status) and before `message_start`.
 // `diagnostics` goes out on the message as the API reports it (`{ cache_miss_reason: { type } }`), for Claude Code to pass on.
 // `overage` marks the response as drawn from usage credits (Extra Usage) with `isUsingOverage` (a plan window used up);
 // `overageInUse` marks it the way Anthropic reports third-party Extra Usage billing (`overageInUse`, `rateLimitType: overage`).
@@ -95,6 +106,10 @@ let queued = 0;
 let msgN = resumeId ? new Set(resumed.filter((e) => e.type === 'assistant').map((e) => e.message?.id)).size : 0;
 // The billing state last reported by this process.
 let lastInfo;
+// What Claude Code says when the API's message is empty, and the requests and usage of the turn so far (one `result` for them all).
+const NUDGE = '[Your previous response had no visible output. Please continue and produce a user-visible response.]';
+let turnRequests = 0, turnUsage = {};
+const resetTurn = () => { turnRequests = 0; turnUsage = {}; };
 
 async function respond() {
   if (queued) { log({ kind: 'injected-user', count: queued }); queued = 0; }
@@ -112,17 +127,21 @@ async function respond() {
     out({ type: 'result', subtype: 'success', is_error: false, result: step.local, stop_reason: null, num_turns: 0, duration_api_ms: 0 });
     return;
   }
+  out({ type: 'system', subtype: 'status', status: 'requesting', uuid: randomUUID(), session_id: arg('--session-id') });
   log({ kind: 'request', messages: requestMessages() });
   if (step.error) { out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: step.error }); return; }
+  if (step.startDelayMs) await sleep(step.startDelayMs);
   const id = `msg_fake_${++msgN}`;
-  const usage = { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1, ...(step.usage ?? {}) };
+  const usage = { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: step.empty ? 0 : 1, ...(step.usage ?? {}) };
+  turnRequests++;
+  for (const [k, v] of Object.entries(usage)) turnUsage[k] = (turnUsage[k] ?? 0) + v;
   const info = step.overageTypeOnly ? { status: 'allowed', rateLimitType: 'overage' } : step.overageInUse
     // As Claude Code reports Anthropic's third-party Extra Usage billing: the header's overageInUse, isUsingOverage false.
     ? { status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false }
     : { status: 'allowed', isUsingOverage: step.overage === true };
   if (step.resetsAt !== undefined) info.resetsAt = step.resetsAt; // when the plan window resets (seconds since the epoch)
   if (step.syntheticNote) out({ type: 'assistant', message: { id: `synthetic_${msgN}`, type: 'message', role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: step.syntheticNote }] }, parent_tool_use_id: null });
-  out({ type: 'stream_event', event: { type: 'message_start', message: { id, model: step.responseModel ?? model, usage: { ...usage, output_tokens: 1 }, ...(step.diagnostics !== undefined ? { diagnostics: step.diagnostics } : {}) } } });
+  out({ type: 'stream_event', event: { type: 'message_start', message: { id, model: step.responseModel ?? model, usage: { ...usage, output_tokens: step.empty ? 0 : 1 }, ...(step.diagnostics !== undefined ? { diagnostics: step.diagnostics } : {}) } } });
   let index = 0;
   if (step.thinking) {
     out({ type: 'stream_event', event: { type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '' } } });
@@ -144,13 +163,16 @@ async function respond() {
   }
   const calls = (step.toolCalls ?? []).map((c, i) => ({ ...c, id: `toolu_fake_${msgN}_${i}` }));
   for (const c of calls) {
-    if (!tools.some((t) => t.name === c.name)) { log({ kind: 'unknown-tool', name: c.name }); }
     out({ type: 'stream_event', event: { type: 'content_block_start', index, content_block: { type: 'tool_use', id: c.id, name: `mcp__pi__${c.name}`, input: {} } } });
     const json = JSON.stringify(c.args);
     out({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: json.slice(0, 5) } } });
     out({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: json.slice(5) } } });
     out({ type: 'stream_event', event: { type: 'content_block_stop', index } });
     answer(id, { type: 'tool_use', id: c.id, name: `mcp__pi__${c.name}`, input: c.args });
+    // Claude Code answers a call to a tool it does not have by itself, at once: the error is in its output before the message ends.
+    if (!tools.some((t) => t.name === c.name)) {
+      out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: `<tool_use_error>Error: No such tool available: mcp__pi__${c.name}</tool_use_error>`, is_error: true, tool_use_id: c.id }] }, parent_tool_use_id: null, session_id: arg('--session-id'), uuid: randomUUID() });
+    }
     index++;
   }
   const stop = calls.length ? 'tool_use' : (step.stop ?? 'end_turn');
@@ -163,15 +185,28 @@ async function respond() {
     if (step.billingDelayMs) setTimeout(() => { out({ type: 'rate_limit_event', rate_limit_info: info }); log({ kind: 'late-billing' }); }, step.billingDelayMs);
     else out({ type: 'rate_limit_event', rate_limit_info: info });
   }
+  if (step.empty) {
+    // Claude Code asks again by itself: its nudge is a synthetic user message, merged into the user message of the next request.
+    out({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: NUDGE }] }, isSynthetic: true, parent_tool_use_id: null, session_id: arg('--session-id'), uuid: randomUUID() });
+    append({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `<system-reminder>\n${NUDGE}\n</system-reminder>` }] } });
+    await respond();
+    return;
+  }
   if (!calls.length) {
-    const result = () => out({ type: 'result', subtype: 'success', is_error: false, result: step.text ?? '', stop_reason: stop, num_turns: 1 });
+    const result = () => out({ type: 'result', subtype: 'success', is_error: false, result: step.text ?? '', stop_reason: stop, num_turns: turnRequests, usage: { ...turnUsage } });
     if (step.resultDelayMs) setTimeout(result, step.resultDelayMs); else result();
     return;
   }
   // Like Claude Code: one MCP call at a time, in order, then the model continues on its own.
   for (const c of calls) {
-    const reply = await mcp('tools/call', { name: c.name, arguments: c.args });
-    log({ kind: 'mcp-result', name: c.name, args: c.args, result: reply.result });
+    if (!tools.some((t) => t.name === c.name)) {
+      // Claude Code answers a call to a tool it does not have by itself, without asking the host.
+      log({ kind: 'mcp-skipped', name: c.name, args: c.args });
+      append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, is_error: true, content: `<tool_use_error>Error: No such tool available: mcp__pi__${c.name}</tool_use_error>` }] } });
+      continue;
+    }
+    const reply = await mcp('tools/call', { name: c.callAs?.name ?? c.name, arguments: c.callAs?.args ?? c.args });
+    log({ kind: 'mcp-result', name: c.callAs?.name ?? c.name, args: c.callAs?.args ?? c.args, result: reply.result });
     append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, content: (reply.result?.content ?? []).map((b) => b.type === 'image' ? { type: 'image', source: { type: 'base64', media_type: b.mimeType, data: b.data } } : b) }] } });
   }
   await respond();
@@ -255,10 +290,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   if (msg.type === 'user') {
     if (turnActive) { queued++; log({ kind: 'queued-user' }); return; }
     turnActive = true;
+    resetTurn();
     try {
       await started;
       await respond();
-      while (queued) { log({ kind: 'late-user', count: queued }); queued = 0; await respond(); }
+      while (queued) { log({ kind: 'late-user', count: queued }); queued = 0; resetTurn(); await respond(); }
     } finally { turnActive = false; }
   }
 });

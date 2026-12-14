@@ -527,6 +527,82 @@ test('a web search runs Claude Code\'s WebSearch and its results come back', asy
   assert.ok(!since(from).some((r) => JSON.stringify(r.body).includes(EMAIL)), 'the search run sent the account email with Claude Code context off');
 });
 
+// Claude Code makes another request in the same turn without pi (T7), recorded on the pinned binary. Either the API answers with an
+// empty message and Claude Code asks again by itself (a synthetic user message, "[Your previous response had no visible output...]",
+// merged into the next request's user message as a <system-reminder> block, the empty assistant message dropped), or every call of
+// an answer is to a tool pi does not have and Claude Code answers them itself and goes on to a new response. Either way there is one
+// `result` for the turn, after the last response, and pi must get that response as the turn's one answer. The conversation then goes
+// on in the warm process, and in a process resumed natively after pi restarts: each request extends the one before it whole.
+const NUDGE = 'no visible output';
+
+/** Two more turns, 'Thanks' (warm process) and 'More' (a new process of a restarted pi, resumed natively), each answered by `api.reply`. */
+async function goOn(t: { diagnostic(message: string): void }, made: ReturnType<typeof install>, s: ClaudeService, messages: Message[], last: Captured, warmShared = last.body.messages.length) {
+  messages.push(user('Thanks'));
+  const afterWarm = api.requests.length;
+  const warm = await turn(s, messages);
+  assert.deepEqual(warm.content, [{ type: 'text', text: 'Again.' }], warm.errorMessage);
+  const [next] = since(afterWarm);
+  const shared = sharedPrefix(last, next!);
+  t.diagnostic(`the warm process's next request shares ${shared} of ${last.body.messages.length} messages with the one before it`);
+  assert.ok(shared >= warmShared, `the warm process's next request shares ${shared} of ${last.body.messages.length} messages with the one before: the cache would be written again`);
+  await s.close();
+  messages.push(user('More'));
+  const afterResume = api.requests.length;
+  const resumed = await turn(service({}, made), messages);
+  assert.deepEqual(resumed.content, [{ type: 'text', text: 'Last.' }], resumed.errorMessage);
+  const [again] = since(afterResume);
+  const sharedResumed = sharedPrefix(next!, again!);
+  t.diagnostic(`the resumed process's first request shares ${sharedResumed} of ${next!.body.messages.length} messages with the one before it`);
+  assert.ok(sharedResumed >= next!.body.messages.length, `the resumed process's first request shares ${sharedResumed} of ${next!.body.messages.length} messages with the one before: the cache would be written again`);
+}
+
+test('an empty reply from the API that Claude Code asks again by itself: pi gets the second response as one message with both requests\' usage, and the conversation goes on with the cache', async (t) => {
+  const made = install();
+  const s = service({}, made);
+  const from = api.requests.length;
+  api.reply = (req) => {
+    const body = JSON.stringify(req.body.messages);
+    if (body.includes('More')) return { blocks: [{ type: 'text', text: 'Last.' }] };
+    if (body.includes('Thanks')) return { blocks: [{ type: 'text', text: 'Again.' }] };
+    if (body.includes(NUDGE)) return { blocks: [{ type: 'text', text: 'The real answer.' }], usage: { input_tokens: 4, output_tokens: 6 } };
+    return { blocks: [], usage: { input_tokens: 3, output_tokens: 0 } };
+  };
+  const messages: Message[] = [user('Hello')];
+  const answer = await turn(s, messages);
+  assert.equal(answer.stopReason, 'stop', answer.errorMessage);
+  assert.deepEqual(answer.content, [{ type: 'text', text: 'The real answer.' }], 'pi got the empty message, or lost the real answer');
+  assert.deepEqual([answer.usage.input, answer.usage.output], [7, 6], 'the usage must count both requests');
+  const requests = since(from);
+  assert.equal(requests.length, 2, 'Claude Code asked the API twice');
+  assert.ok(!requests[1]!.body.messages.some((m: any) => m.role === 'assistant'), 'the empty assistant message is not in the next request');
+  assert.match(JSON.stringify(requests[1]!.body.messages[0].content), /<system-reminder>[^]*no visible output/, 'the nudge is merged into the user message');
+  // The environment message is blocks in a process's first request and a string after, and the retry made this process's second request
+  // still the first form: the request after it is where the tail is written again, once per process (SECOND_REQUEST_PREFIX).
+  await goOn(t, made, s, messages, requests[1]!, SECOND_REQUEST_PREFIX);
+});
+
+test('an answer whose only call is to a tool pi lacks: Claude Code answers it itself and goes on, and pi gets the response after it, not the call', async (t) => {
+  const made = install();
+  const s = service({}, made);
+  const from = api.requests.length;
+  api.reply = (req) => {
+    const body = JSON.stringify(req.body.messages);
+    if (body.includes('More')) return { blocks: [{ type: 'text', text: 'Last.' }] };
+    if (body.includes('Thanks')) return { blocks: [{ type: 'text', text: 'Again.' }] };
+    if (body.includes('No such tool available')) return { blocks: [{ type: 'text', text: 'After the missing tool.' }], usage: { input_tokens: 4, output_tokens: 6 } };
+    return { blocks: [{ type: 'tool_use', id: 'toolu_conformance_missing', name: 'mcp__pi__NoSuchTool', input: { name: 'x' } }], usage: { input_tokens: 3, output_tokens: 2 } };
+  };
+  const messages: Message[] = [user('Hello')];
+  const answer = await turn(s, messages);
+  assert.equal(answer.stopReason, 'stop', answer.errorMessage);
+  assert.deepEqual(answer.content, [{ type: 'text', text: 'After the missing tool.' }], 'pi got the call to the missing tool, or lost the response after it');
+  assert.deepEqual([answer.usage.input, answer.usage.output], [7, 8], 'the usage must count both requests');
+  const requests = since(from);
+  assert.equal(requests.length, 2, 'Claude Code asked the API twice');
+  assert.deepEqual(requests[1]!.body.messages.slice(-2).map((m: any) => [m.role, m.content.map((c: any) => c.type)]), [['assistant', ['tool_use']], ['user', ['tool_result']]]);
+  await goOn(t, made, s, messages, requests[1]!);
+});
+
 test('nothing but the Messages API was asked for', () => {
   // count_tokens or another endpoint would be a request on the owner's plan that the extension does not account for.
   assert.deepEqual(api.others, []);
