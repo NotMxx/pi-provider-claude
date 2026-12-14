@@ -124,6 +124,8 @@ This is an unofficial extension, not made or endorsed by Anthropic or by pi's au
 
 `npm test` runs the tests against fake Claude Code binaries and a fake npm registry. Nothing signs in or downloads the real binary. `npm run typecheck` checks the types.
 
+`npm run conformance` checks what the extension depends on in Claude Code against the real binary of the pin: it downloads the binary once with the extension's own checked download (into `~/.cache/pi-provider-claude-conformance`, or `PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE`), signs it in with a made-up subscription, and drives it with the extension's own service against a scripted Anthropic API on 127.0.0.1. Nothing leaves the machine: every other request goes to a proxy that does not exist. It checks the system prompt, that the model sees only pi's tools, the tool loop, usage, thinking and its effort, the cache prefix of a warm process, resuming in a new process, the plan limit and the web search. Known gaps in Claude Code are kept as `todo` cases, which report without failing until they are fixed. CI runs it on x64 and arm64 on every change; `CONFORMANCE_DUMP=<folder>` keeps every request it made.
+
 ## License
 
 MIT. See `LICENSE`.

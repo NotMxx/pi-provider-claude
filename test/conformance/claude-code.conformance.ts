@@ -1,0 +1,250 @@
+// What the extension depends on in Claude Code, checked on the real binary of the pin (S3 of the update plan): the
+// extension's own service drives it, as pi would, against a scripted Anthropic API (mock-api.ts) with a made-up
+// subscription sign-in, and nothing leaves the machine. Each case checks something the extension relies on and breaks if
+// Claude Code stops doing it: none compares Claude Code's own prompt text, which changes with every release.
+// `npm run conformance` downloads the pinned binary once (the extension's own checked download) and runs these.
+import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { after, before, test } from 'node:test';
+import { normalizeContext, type AssistantMessage, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
+import { claudeModel } from '../../src/models.ts';
+import { openClaudeService, type ClaudeService } from '../../src/provider/provider.ts';
+import type { ClaudeSettings } from '../../src/settings.ts';
+import { claudeRunner } from '../../src/web/run.ts';
+import { webRequests } from '../../src/web/web.ts';
+import { fakeInstall, pinnedBinary, sealNetwork } from './claude.ts';
+import { sharedPrefix, startMockApi, type Captured, type MockApi } from './mock-api.ts';
+
+/**
+ * The same for the second request of a warm process: Claude Code sends its environment message as a list of blocks
+ * first and as a string after, so the first turn's tail is written to the cache again once per process. Every later
+ * request must extend the one before it whole.
+ */
+const SECOND_REQUEST_PREFIX = 1;
+
+const SETTINGS: ClaudeSettings = { claudeCodeContext: false, extraUsage: 'allow', webTools: true, contextWindow: '400k' };
+const MODEL = claudeModel('claude-sonnet-5-5')!;
+const SYSTEM = 'You are pi, a coding agent. CONFORMANCE-SYSTEM-MARKER';
+const TOOL = { name: 'read_note', description: 'Read a note by name.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } };
+
+let api: MockApi;
+let binary: string;
+const roots: string[] = [];
+const services: ClaudeService[] = [];
+
+before(async () => {
+  binary = await pinnedBinary();
+  sealNetwork();
+  api = await startMockApi();
+});
+after(async () => {
+  await Promise.all(services.map((s) => s.close()));
+  await api?.close();
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+
+function install() {
+  const made = fakeInstall(binary, api.url);
+  roots.push(made.root);
+  return made;
+}
+
+function service(settings: Partial<ClaudeSettings> = {}): ClaudeService {
+  const { paths, binary: bin } = install();
+  const s = openClaudeService({ paths, binary: async () => bin, settings: () => ({ ...SETTINGS, ...settings }) });
+  services.push(s);
+  return s;
+}
+
+const user = (text: string): Message => ({ role: 'user', content: text, timestamp: Date.now() });
+
+/** One turn as pi's agent loop runs it: the transcript in, pi's final message out and added to the transcript. */
+async function turn(s: ClaudeService, messages: Message[], options: SimpleStreamOptions = {}): Promise<AssistantMessage> {
+  const stream = s.streamSimple(MODEL, normalizeContext({ systemPrompt: SYSTEM, messages, tools: [TOOL] as any }), { sessionId: 'conformance', ...options });
+  for await (const _ of stream) { /* drained */ }
+  const message = await stream.result();
+  messages.push(message);
+  return message;
+}
+
+/** The requests sent since `from`. */
+const since = (from: number): Captured[] => api.requests.slice(from);
+const texts = (body: any): string => JSON.stringify(body.messages);
+const lastUserText = (body: any): string => JSON.stringify(body.messages.findLast((m: any) => m.role === 'user')?.content ?? '');
+
+test('a turn: pi\'s system prompt and model reach the API, and only pi\'s tools, under the plugin\'s names', async () => {
+  const s = service();
+  const from = api.requests.length;
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'Hello from the mock.' }] });
+  const m = await turn(s, [user('Hello')]);
+  assert.equal(m.stopReason, 'stop', m.errorMessage);
+  assert.deepEqual(m.content, [{ type: 'text', text: 'Hello from the mock.' }]);
+  const [req] = since(from);
+  assert.ok(req, 'Claude Code sent no request');
+  assert.equal(req.body.model, MODEL.id);
+  assert.match(JSON.stringify(req.body.system), /CONFORMANCE-SYSTEM-MARKER/);
+  // Claude Code's own tools would reach the model beside pi's: the extension promises pi's tools only.
+  assert.deepEqual((req.body.tools ?? []).map((t: any) => t.name), ['mcp__pi__read_note']);
+  assert.match(String(req.headers.authorization), /^Bearer sk-ant-oat01-conformance/, 'the subscription sign-in is not what authenticates the request');
+});
+
+// Known: Claude Code 2.1.346 sends adaptive thinking at medium effort to Opus 5.5, Sonnet 5.5 and Fable 5.2 whatever it is
+// told (it honours --thinking=disabled for Sonnet 5 only), so pi's "off" does not turn thinking off on the models that
+// offer it. A todo until the extension declares what Claude Code does; it passes, and says so, once Claude Code obeys.
+test('thinking off is off on a model that offers off', { todo: 'Claude Code keeps adaptive thinking on for the 5.5 models' }, async () => {
+  const off = service();
+  const from = api.requests.length;
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'ok' }] });
+  await turn(off, [user('No thinking, please')]);
+  const plain = since(from)[0]!.body;
+  assert.ok(!plain.thinking || plain.thinking.type === 'disabled', `thinking was not disabled: ${JSON.stringify(plain.thinking)}`);
+});
+
+test('a thinking level is sent as an effort', async () => {
+  const on = service();
+  const from = api.requests.length;
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'ok' }] });
+  await turn(on, [user('Think hard')], { reasoning: 'high' });
+  const thinking = since(from)[0]!.body;
+  assert.ok(thinking.thinking && thinking.thinking.type !== 'disabled', `thinking was not enabled: ${JSON.stringify(thinking.thinking)}`);
+  assert.equal(thinking.output_config?.effort, 'high');
+});
+
+test('a conversation with a tool call, thinking and usage on a warm process', async (t) => {
+  const s = service();
+  const messages: Message[] = [user('Hello')];
+  const from = api.requests.length;
+  api.reply = (req) => {
+    const last = lastUserText(req.body);
+    if (last.includes('tool_result')) return { blocks: [{ type: 'text', text: 'The note has one fruit.' }] };
+    if (last.includes('Which fruit')) {
+      return { blocks: [{ type: 'thinking', thinking: 'I should read the note.', signature: 'SIG-CONFORMANCE' }, { type: 'tool_use', id: 'toolu_conformance_1', name: 'mcp__pi__read_note', input: { name: 'groceries' } }] };
+    }
+    return { blocks: [{ type: 'text', text: 'Hi.' }], usage: { input_tokens: 11, output_tokens: 7, cache_read_input_tokens: 13, cache_creation_input_tokens: 17 } };
+  };
+
+  const first = await turn(s, messages, { reasoning: 'high' });
+  assert.equal(first.stopReason, 'stop', first.errorMessage);
+  assert.deepEqual({ input: first.usage.input, output: first.usage.output, cacheRead: first.usage.cacheRead, cacheWrite: first.usage.cacheWrite },
+    { input: 11, output: 7, cacheRead: 13, cacheWrite: 17 }, 'usage was not mapped from the API');
+
+  messages.push(user('Which fruit is on my groceries note?'));
+  const call = await turn(s, messages, { reasoning: 'high' });
+  assert.equal(call.stopReason, 'toolUse', call.errorMessage);
+  const thinking = call.content.find((c) => c.type === 'thinking');
+  assert.deepEqual(thinking && { thinking: thinking.thinking, signature: thinking.thinkingSignature }, { thinking: 'I should read the note.', signature: 'SIG-CONFORMANCE' });
+  const toolCall = call.content.find((c) => c.type === 'toolCall');
+  assert.deepEqual(toolCall && { name: toolCall.name, arguments: toolCall.arguments }, { name: 'read_note', arguments: { name: 'groceries' } });
+
+  messages.push({ role: 'toolResult', toolCallId: toolCall!.id, toolName: 'read_note', content: [{ type: 'text', text: 'mango' }], isError: false, timestamp: Date.now() } as Message);
+  const answer = await turn(s, messages, { reasoning: 'high' });
+  assert.equal(answer.stopReason, 'stop', answer.errorMessage);
+  assert.deepEqual(answer.content, [{ type: 'text', text: 'The note has one fruit.' }]);
+
+  const warm = since(from);
+  assert.equal(warm.length, 3, `expected one request per turn, got ${warm.length}`);
+  const result = warm[2]!.body.messages.at(-1).content.find((c: any) => c.type === 'tool_result');
+  assert.equal(result?.tool_use_id, 'toolu_conformance_1');
+  assert.match(JSON.stringify(result?.content), /mango/);
+  // The thinking block goes back with its signature, or the API refuses the next request with a tool result.
+  assert.match(texts(warm[2]!.body), /SIG-CONFORMANCE/);
+  // Each warm request starts with the whole previous one: what the prompt cache reads instead of writing again.
+  const second = sharedPrefix(warm[0]!, warm[1]!);
+  t.diagnostic(`the second request shares ${second} of ${warm[0]!.body.messages.length} messages with the first`);
+  assert.ok(second >= SECOND_REQUEST_PREFIX, `the second request shares ${second} leading messages with the first, fewer than ${SECOND_REQUEST_PREFIX}`);
+  for (let i = 2; i < warm.length; i++) {
+    const shared = sharedPrefix(warm[i - 1]!, warm[i]!);
+    assert.equal(shared, warm[i - 1]!.body.messages.length, `request ${i + 1} does not extend request ${i} (shared ${shared} messages): the cache would be written again`);
+  }
+
+  resumedConversation = { messages, lastWarm: warm[2]! };
+});
+
+/** The conversation above and its last warm request, for the resume cases. */
+let resumedConversation: { messages: Message[]; lastWarm: Captured } | undefined;
+let resumedRequest: Captured | undefined;
+
+test('a new process (pi restarted, or the warm one went idle) carries the whole conversation on', async () => {
+  assert.ok(resumedConversation, 'the conversation case did not finish');
+  const { messages } = resumedConversation;
+  const resumed = service();
+  messages.push(user('And the second fruit?'));
+  const before = api.requests.length;
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'There is no second fruit.' }] });
+  const again = await turn(resumed, messages, { reasoning: 'high' });
+  assert.equal(again.stopReason, 'stop', again.errorMessage);
+  resumedRequest = since(before)[0];
+  for (const part of ['Hello', 'Which fruit', 'The note has one fruit.', 'SIG-CONFORMANCE', 'And the second fruit?']) {
+    assert.ok(texts(resumedRequest!.body).includes(part), `the resumed request lost "${part}"`);
+  }
+  const result = resumedRequest!.body.messages.flatMap((m: any) => (Array.isArray(m.content) ? m.content : [])).find((c: any) => c.type === 'tool_result');
+  assert.equal(result?.tool_use_id, 'toolu_conformance_1', 'the resumed request lost the tool result');
+  assert.match(JSON.stringify(result.content), /mango/, 'the resumed request lost the tool result\'s content');
+});
+
+// Known: on resume Claude Code puts its account and environment context after the newest message instead of where the
+// warm process had them, so a resumed request shares no leading message with the warm one and the whole conversation is
+// written to the cache again. A todo until the extension's session file keeps them in place.
+test('a resumed request extends the warm one, so the cache is read', { todo: 'Claude Code moves its context on resume' }, (t) => {
+  assert.ok(resumedConversation && resumedRequest, 'the resume case did not finish');
+  const { lastWarm } = resumedConversation;
+  const shared = sharedPrefix(lastWarm, resumedRequest);
+  t.diagnostic(`the resumed request shares ${shared} of ${lastWarm.body.messages.length} messages with the warm one`);
+  assert.equal(shared, lastWarm.body.messages.length);
+});
+
+test('a turn billed to Extra Usage is stopped in strict mode', { todo: 'Claude Code reports the billing after the message ends' }, async () => {
+  const s = service({ extraUsage: 'strict' });
+  api.reply = () => ({
+    blocks: [{ type: 'text', text: 'billed' }],
+    headers: { 'anthropic-ratelimit-unified-overage-in-use': 'true', 'anthropic-ratelimit-unified-overage-status': 'allowed', 'anthropic-ratelimit-unified-representative-claim': 'overage' },
+  });
+  const m = await turn(s, [user('Hello')]);
+  assert.equal(m.stopReason, 'error');
+  assert.match(String(m.errorMessage), /billed to Extra Usage.*extra usage: strict/);
+});
+
+test('the plan limit ends the turn with the window and when it resets', async () => {
+  const s = service();
+  const reset = Math.floor(Date.now() / 1000) + 7200;
+  api.reply = () => ({
+    status: 429,
+    error: { type: 'rate_limit_error', message: 'rate limited' },
+    headers: { 'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-representative-claim': 'five_hour', 'anthropic-ratelimit-unified-5h-utilization': '1.0', 'anthropic-ratelimit-unified-5h-reset': String(reset), 'anthropic-ratelimit-unified-reset': String(reset) },
+  });
+  const m = await turn(s, [user('Hello')]);
+  assert.equal(m.stopReason, 'error');
+  assert.match(String(m.errorMessage), /^Claude subscription usage limit reached \(5-hour window\); it resets at /);
+});
+
+test('a web search runs Claude Code\'s WebSearch and its results come back', async () => {
+  const { paths, binary: bin } = install();
+  const from = api.requests.length;
+  api.reply = (req) => {
+    const tools = (req.body.tools ?? []) as any[];
+    // WebSearch's own request: Anthropic's server-side search tool.
+    if (tools.some((t) => String(t.type ?? '').startsWith('web_search'))) {
+      return {
+        blocks: [
+          { type: 'server_tool_use', id: 'srvtoolu_conformance', name: 'web_search', input: { query: 'conformance' } },
+          { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_conformance', content: [{ type: 'web_search_result', title: 'Example', url: 'https://example.com/a', encrypted_content: 'x', page_age: null }] },
+          { type: 'text', text: 'Example: https://example.com/a' },
+        ],
+      };
+    }
+    if (lastUserText(req.body).includes('tool_result')) {
+      return { blocks: [{ type: 'text', text: '[{"title":"Example","url":"https://example.com/a","snippet":"An example."}]' }] };
+    }
+    return { blocks: [{ type: 'tool_use', id: 'toolu_conformance_web', name: 'WebSearch', input: { query: 'conformance' } }] };
+  };
+  const results = await webRequests(claudeRunner(paths, async () => bin)).search('conformance');
+  assert.deepEqual(results, [{ title: 'Example', url: 'https://example.com/a', snippet: 'An example.' }]);
+  const first = since(from)[0]!.body;
+  assert.equal(first.model, 'claude-haiku-5-5');
+  assert.deepEqual((first.tools ?? []).map((t: any) => t.name), ['WebSearch'], 'the search run sees tools besides WebSearch');
+});
+
+test('nothing but the Messages API was asked for', () => {
+  // count_tokens or another endpoint would be a request on the owner's plan that the extension does not account for.
+  assert.deepEqual(api.others, []);
+});

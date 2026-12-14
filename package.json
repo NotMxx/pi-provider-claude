@@ -14,7 +14,8 @@
   },
   "scripts": {
     "test": "node --test 'test/**/*.test.ts'",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "conformance": "node --test --test-concurrency=1 test/conformance/*.conformance.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
