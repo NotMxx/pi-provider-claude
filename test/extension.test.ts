@@ -459,6 +459,20 @@ test('extra usage, strict: the first billed turn blocks the session\'s web calls
   await pi.emit('session_shutdown');
 });
 
+test('extra usage, ask: choosing ask again in /claude-settings after a no asks again', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  const pi = load(paths, { confirm: [false, true], selects: ['Extra usage', 'ask', 'Done'] });
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /not accepted for this session/);
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /not accepted for this session/);
+  assert.equal(fake.ran(), false, 'declined: Claude Code does not start');
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.deepEqual((await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' })).content, [{ type: 'text', text: 'the answer' }]);
+  assert.equal(pi.shown.confirm.length, 2, 'asked again, and the yes let it through');
+  await pi.emit('session_shutdown');
+});
+
 test('extra usage, strict: changing the mode in /claude-settings releases the block', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const fake = installWeb(paths, 'billed');
