@@ -259,6 +259,11 @@ export class ClaudeProcess {
   }
 
   /** The next stream-json event, or undefined once the process is gone. */
+  /** Events read from Claude Code that `next` has not returned yet. */
+  queued(): readonly any[] {
+    return this.events;
+  }
+
   async next(signal?: AbortSignal): Promise<any> {
     for (;;) {
       if (this.events.length) return this.events.shift();
@@ -275,7 +280,6 @@ export class ClaudeProcess {
     }
   }
 
-  /** Asks Claude Code to stop the turn and exit; it gets time to clean up after itself before a kill. */
   /** The session Claude Code has recorded for this process so far (JSON lines), or '' when there is none. */
   transcript(): string {
     for (const file of this.configDir ? recordFiles(this.configDir, this.sessionId) : []) {
@@ -284,6 +288,7 @@ export class ClaudeProcess {
     return '';
   }
 
+  /** Asks Claude Code to stop the turn and exit; it gets time to clean up after itself before a kill. */
   async stop() {
     if (this.closed) return;
     void this.request({ subtype: 'interrupt' });
