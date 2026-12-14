@@ -5,6 +5,12 @@
 // after turn. Model, effort and tools change inside the warm process; only a new leading system prompt, thinking
 // switched on or off, a new output limit or the Claude Code context switch needs a new one.
 //
+// A new process for a conversation that has tools resumes Claude Code's own transcript of it when one is kept (see
+// context.ts): `--resume <session> --fork-session --resume-session-at <last answer pi's history shares with it>`, and only
+// what comes after that answer goes in live, so its first request starts with the last request of the process before it and
+// the prompt cache is read. Without a usable transcript (none kept, a history that left it, another model, a resume Claude
+// Code refuses) the conversation goes in as a rebuilt session file, as it did before.
+//
 // The system prompt is the start of every request, so a warm process keeps the one it started with. A change pi makes
 // later in the conversation (a system message adding instructions, or replacing or removing a named section) goes in
 // with the next user input as one `<system-reminder>` block, as Claude Code itself brings in changing context, so the
@@ -32,8 +38,11 @@ import {
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { openTrace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
-import { inspectContext, keepContext, notesOf, pruneContext, touchContext } from './context.ts';
-import { TOOL_PREFIX, fingerprint, sessionFile, systemKey, systemReminder, toAnthropic, toAnthropicWithIds, toolId, type Message } from './history.ts';
+import {
+  inspectContext, inspectTranscript, keepContext, keepTranscript, loggedOutSince, markOf, notesOf, pruneContext, pruneTranscripts, restoreTranscript, touchContext,
+  type Mark, type NativeMiss,
+} from './context.ts';
+import { TOOL_PREFIX, fingerprint, liveInput, sessionFile, systemKey, systemReminder, toAnthropic, toAnthropicWithIds, toolId, type Message } from './history.ts';
 
 export { ASK_QUESTION, EXTRA_USAGE_WARNING, type ExtraUsageHooks } from '../billing.ts';
 
@@ -127,8 +136,12 @@ type Pooled = ClaudeProcess & {
   configKey: string; config: Config; session?: string; oneShot: boolean; system: string[]; reminded: number; overage?: boolean;
   /** The conversation key its context notes are kept under; `capture`: the conversation they follow, until they are read. */
   contextKey?: string; capture?: string[];
+  /** Where pi's conversation stood after each of its answers and the answer's last transcript entry, for the next process to resume from. */
+  marks: Mark[];
   /** Why the provider ended it, for the trace; none: it exited on its own. */
   endCause?: string;
+  /** When it was started: a `/claude-logout` after that keeps what it holds of the conversation out of the saved files. */
+  born: number;
 };
 /** What a process was started with that cannot change inside it, by name (`configKey` is their digest). */
 type Config = { effort: boolean; maxTokens?: number; claudeCodeContext: boolean };
@@ -157,6 +170,10 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   const maxProcesses = options.maxProcesses ?? 8;
   const maxReminderChars = options.maxReminderChars ?? 32_000;
   const pool = new Set<Pooled>();
+  // Processes that were stopped and have not exited yet: their transcripts are kept when they do (a new process waits for that).
+  const retiring = new Set<Pooled>();
+  // The newest process of each conversation: the only one whose transcript is kept, so an older branch's does not replace it.
+  const latest = new Map<string, string>();
   let reap: NodeJS.Timeout | undefined;
   const trace = openTrace(paths, settings);
   const noTrace: TraceFn = () => {};
@@ -166,7 +183,12 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   function retire(p: Pooled, cause: string) {
     p.endCause ??= cause;
     pool.delete(p);
+    leave(p);
     void p.stop();
+  }
+  function leave(p: Pooled) {
+    retiring.add(p);
+    void p.exited.then(() => retiring.delete(p));
   }
 
   /** Background work starts with the first turn, never when the extension loads. */
@@ -187,12 +209,16 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       }
     } catch { /* no run folder yet */ }
     pruneContext(paths.contextDir);
+    pruneTranscripts(paths.transcriptDir);
     removeStaleRecords(paths.configDir);
     // A process waiting for one of pi's tools is kept as long as the tool may take; an idle one for idleMs, or
     // oneShotIdleMs when it started with no tools.
     const expired = (p: Pooled) => Date.now() - p.lastUsed > (p.awaiting.length ? 24 * 3600_000 : p.oneShot ? oneShotIdleMs : idleMs);
     reap = setInterval(() => {
       for (const p of pool) if (!p.busy && expired(p)) retire(p, 'idle-timeout');
+      // What was kept for a conversation that is not used again goes an hour after its last use, with no turn to sweep it.
+      pruneContext(paths.contextDir);
+      pruneTranscripts(paths.transcriptDir);
     }, Math.min(idleMs, oneShotIdleMs, 60_000));
     reap.unref();
   }
@@ -214,7 +240,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     let tr = noTrace;
     const startedAt = Date.now();
     // What the API reported about the response that the trace records (see `cacheMissReason`).
-    const reported: { cacheMissReason?: string } = {};
+    const reported: { cacheMissReason?: string; entry?: string } = {};
     // The end of the turn is recorded after anything else it does, and never fails it: with the trace off nothing is computed.
     const traceEnd = () => { if (tr === noTrace) return; try { tr('turn-end', usageFields(output, proc, startedAt, reported.cacheMissReason)); } catch { /* the trace only observes */ } };
     try {
@@ -264,36 +290,92 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         const cwd = join(paths.workDir, createHash('sha256').update(conversationKey).digest('hex').slice(0, 16));
         mkdirSync(cwd, { recursive: true, mode: 0o700 });
         madeWork.add(cwd);
-        // The newest user message goes in live, as in a warm process; a history that ends in tool results is
-        // continued with an empty trigger, the only way Claude Code takes them.
         const last = conversation.at(-1);
-        const converted = toAnthropicWithIds(last?.role === 'user' ? conversation.slice(0, -1) : conversation, { thinkingModel: effort ? model.id : undefined });
-        const history = converted.messages;
-        const live = last?.role === 'user' ? toAnthropic([last])[0]?.content ?? [] : [];
-        await payload(live, history);
-        // Claude Code's context notes go back where the process that added them had them; a process that has none to
-        // put back records the ones Claude Code adds after its live message, for the processes after it. Not for
-        // one-shot calls, whose conversation is their own.
-        const found = tools.length ? inspectContext(paths.contextDir, conversationKey, model.id, fps) : undefined;
-        const kept = found && !('miss' in found) ? found : undefined;
-        const after = kept ? toAnthropic(conversation.slice(0, kept.messages)).length : 0;
-        const context = kept && after <= history.length ? { after, entries: kept.entries } : undefined;
-        const contextMiss = !found ? 'one-shot' : 'miss' in found ? found.miss : context ? undefined : 'too-long';
-        proc = Object.assign(new ClaudeProcess({
+        const base = {
           claudePath, env: claudeEnv(paths, maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens) } : {}, { ...process.env, ...opts.env }),
           model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, tools, effort, cwd, runDir,
-          session: history.length ? sessionFile(history, cwd, model.id, context, converted.ids) : undefined,
-        }), {
-          configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: system.keys, reminded: 0,
-          contextKey: tools.length ? conversationKey : undefined,
-          capture: tools.length && !context && last?.role === 'user' ? [...fps] : undefined,
-        });
+        };
+        const launch = (extra: { session?: string; resume?: { id: string; at: string } }, capture?: string[]): Pooled => {
+          const born = Date.now();
+          const made: Pooled = Object.assign(new ClaudeProcess({
+            ...base, ...extra,
+            // The transcript is kept for the next process of a conversation; a one-shot call's conversation is its own.
+            onRecord: tools.length ? (text, folder) => {
+              // Not after a /claude-logout: it removed what is kept, and this process (still running, or still exiting) would write it again.
+              if (latest.get(conversationKey) === made.sessionId && !loggedOutSince(paths.data, born)) {
+                keepTranscript(paths.transcriptDir, conversationKey,
+                  { session: made.sessionId, folder, model: made.model, thinking: Boolean(made.effort), context: config.claudeCodeContext, marks: made.marks }, text);
+              }
+            } : undefined,
+          }), {
+            configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: system.keys, reminded: 0, marks: [] as Mark[],
+            contextKey: tools.length ? conversationKey : undefined, capture, born,
+          });
+          return made;
+        };
+        // A transcript kept for this conversation is resumed natively at the last answer pi's history shares with it;
+        // what comes after goes in live: the user messages, or the answers to its tool calls and then the messages.
+        let nativeMiss: NativeMiss | undefined;
+        let native: { proc: Pooled; input: unknown[]; messages: number } | undefined;
+        if (tools.length) {
+          // A process of this conversation stopped a moment ago keeps its transcript when it exits; another conversation's does not matter.
+          await Promise.allSettled([...retiring].filter((p) => p.contextKey === conversationKey).map((p) => p.exited));
+          const found = inspectTranscript(paths.transcriptDir, conversationKey, model.id, Boolean(effort), current.claudeCodeContext, fps);
+          const input = 'miss' in found ? undefined : liveInput(conversation.slice(found.mark.messages), found.mark.calls);
+          // Put back where Claude Code finds it; one that cannot be (gone, or not writable) is the same as one Claude Code refuses.
+          const restoreFailed = 'miss' in found || !input ? undefined : restoreTranscript(paths.transcriptDir, conversationKey, paths.configDir, found.saved);
+          if ('miss' in found) nativeMiss = found.miss;
+          else if (!input) nativeMiss = 'history-mismatch';
+          else if (restoreFailed) nativeMiss = restoreFailed;
+          else {
+            const attempt = launch({ resume: { id: found.saved.session, at: found.mark.uuid } });
+            try {
+              await attempt.ready;
+              native = { proc: attempt, input, messages: found.mark.messages };
+            } catch {
+              // Claude Code would not take the resume (the transcript lost the entry): the turn goes on with a rebuilt session file.
+              attempt.endCause = 'native-refused';
+              attempt.kill();
+              nativeMiss = 'refused';
+            }
+          }
+        }
+        let live: unknown[];
+        let resumedMessages: number;
+        let rebuilt: Record<string, unknown> = {};
+        if (native) {
+          proc = native.proc;
+          live = native.input;
+          resumedMessages = native.messages;
+          await payload(live);
+        } else {
+          // The newest user message goes in live, as in a warm process; a history that ends in tool results is
+          // continued with an empty trigger, the only way Claude Code takes them.
+          const converted = toAnthropicWithIds(last?.role === 'user' ? conversation.slice(0, -1) : conversation, { thinkingModel: effort ? model.id : undefined });
+          const history = converted.messages;
+          live = last?.role === 'user' ? toAnthropic([last])[0]?.content ?? [] : [];
+          resumedMessages = history.length;
+          await payload(live, history);
+          // Claude Code's context notes go back where the process that added them had them; a process that has none to
+          // put back records the ones Claude Code adds after its live message, for the processes after it. Not for
+          // one-shot calls, whose conversation is their own.
+          const found = tools.length ? inspectContext(paths.contextDir, conversationKey, model.id, current.claudeCodeContext, fps) : undefined;
+          const kept = found && !('miss' in found) ? found : undefined;
+          const after = kept ? toAnthropic(conversation.slice(0, kept.messages)).length : 0;
+          const context = kept && after <= history.length ? { after, entries: kept.entries } : undefined;
+          rebuilt = { contextReused: Boolean(context), contextMiss: !found ? 'one-shot' : 'miss' in found ? found.miss : context ? undefined : 'too-long' };
+          proc = launch({ session: history.length ? sessionFile(history, cwd, model.id, context, converted.ids) : undefined },
+            tools.length && !context && last?.role === 'user' ? [...fps] : undefined);
+        }
+        if (tools.length) latest.set(conversationKey, proc.sessionId);
         const spawned = proc;
         void spawned.exited.then(() => {
           pool.delete(spawned);
           trace.at(spawned.session)('process-end', { process: idOf(spawned), cause: spawned.endCause ?? 'exit', code: spawned.exit?.code ?? null, signal: spawned.exit?.signal ?? null });
         });
-        tr('decision', { decision: 'new-process', process: idOf(spawned), resumedMessages: history.length, contextReused: Boolean(context), contextMiss });
+        tr('decision', {
+          decision: 'new-process', process: idOf(spawned), resume: native ? 'native' : 'rebuilt', resumedMessages, ...rebuilt, ...(nativeMiss ? { nativeMiss } : {}),
+        });
         // This session's conversation went somewhere its idle processes cannot follow (a compaction, a branch): they
         // would never be continued. Only those with the same settings and leading prompt: a reviewer or compaction call
         // of the same session (no tools) has its own system prompt, or reuses it, and must not end a warm process with tools.
@@ -320,8 +402,13 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       stream.push({ type: 'start', partial: output });
       await consume(proc, model, output, stream, opts, current, sessionKey, reported);
       proc.seen.push(fingerprint(output as unknown as Message));
+      // Where this answer is in Claude Code's transcript (its last entry), for the next process to resume from.
+      if (proc.contextKey !== undefined && reported.entry) {
+        proc.entry = reported.entry;
+        proc.marks.push(markOf(proc.seen, reported.entry, output.content.flatMap((c) => c.type === 'toolCall' ? [toolId(c.id)] : [])));
+      }
       if (proc.contextKey !== undefined) {
-        if (proc.capture) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.capture, notesOf(proc.transcript()));
+        if (proc.capture) { if (!loggedOutSince(paths.data, proc.born)) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.config.claudeCodeContext, proc.capture, notesOf(proc.transcript())); }
         else touchContext(paths.contextDir, proc.contextKey);
         proc.capture = undefined;
       }
@@ -338,6 +425,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         // A process that has already exited ended itself: the exit is its cause.
         if (proc.alive) proc.endCause ??= signal?.aborted ? 'abort' : 'error';
         pool.delete(proc);
+        leave(proc);
         if (signal?.aborted) void proc.stop(); else proc.kill();
       }
       output.stopReason = signal?.aborted ? 'aborted' : 'error';
@@ -467,7 +555,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
 
   /** Reads one API response from the process and streams it into `output` as pi-ai's events. */
   async function consume(proc: Pooled, model: Model<string>, output: AssistantMessage, stream: AssistantMessageEventStream,
-    opts: SimpleStreamOptions, current: ClaudeSettings, session: string, reported: { cacheMissReason?: string }): Promise<void> {
+    opts: SimpleStreamOptions, current: ClaudeSettings, session: string, reported: { cacheMissReason?: string; entry?: string }): Promise<void> {
     const signal = opts.signal;
     // Anthropic block index → the block in `output.content`; a tool call keeps its arguments' JSON text.
     const open = new Map<number, { index: number; json?: string }>();
@@ -512,10 +600,15 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         }
         if (e === undefined || e.type === 'exit') break;
         await opts.onProviderStreamEvent?.(e, model);
+        noteEntry(e);
         if (e.type === 'result') break;
         if (e.type === 'rate_limit_event') await billing(e.rate_limit_info ?? {});
       }
       if (proc.overage) await guard();
+    };
+    /** The transcript entry an answer of the API wrote (its `uuid`; each block of an answer has an entry, the last one is the cut). */
+    const noteEntry = (e: any) => {
+      if (e.type === 'assistant' && e.message?.model !== SYNTHETIC_MODEL && typeof e.uuid === 'string') reported.entry = e.uuid;
     };
     const onAbort = () => { proc.endCause ??= 'abort'; void proc.stop(); };
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -541,6 +634,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         // A message of Claude Code's own ("No response requested.", an answer to a command such as /help, a notice) is not
         // an answer of the API: nothing of it goes into the turn.
         if (e.type === 'assistant' && e.message?.model === SYNTHETIC_MODEL) synthetic = true;
+        noteEntry(e);
         // A successful result here is not the end of a response (those end at message_stop, and their result is read
         // after it): Claude Code answered with a message of its own and made no request, so nothing else is coming. A
         // result that is late for the turn before has no synthetic message and a turn behind it.

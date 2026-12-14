@@ -6,20 +6,56 @@
 // process before it, and the whole conversation would be written to the prompt cache again. Each process records its
 // session (in the extension's own Claude Code folder); the notes it added are read from there and kept here, with the
 // conversation they follow, until the prompt cache they serve has expired.
-import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionContext } from './history.ts';
+import { TEMP } from './claude-process.ts';
 
 /** How long kept notes are used: the prompt cache's lifetime (Claude Code asks for one hour), after which they serve nothing. */
 export const CONTEXT_TTL_MS = 60 * 60_000;
 
-type Kept = { model: string; day: string; messages: number; prefix: string; entries: Array<Record<string, unknown>> };
+type Kept = { model: string; claudeCodeContext: boolean; day: string; messages: number; prefix: string; entries: Array<Record<string, unknown>> };
 
 /** The local day, as Claude Code dates its note. */
 const dayOf = (time: number) => { const d = new Date(time); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
 const digest = (fingerprints: string[]) => createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex');
 const fileOf = (dir: string, key: string) => join(dir, `${createHash('sha256').update(key).digest('hex').slice(0, 32)}.json`);
+
+/**
+ * Writes `data` to `file` as a new private file (0600, whatever the old file's rights were): a temporary file beside it
+ * is written whole and renamed over it, so a crash leaves the old file or the new one, never half of one, and a reader
+ * that has the old one open keeps it. `temp` names the temporary file (default: a random name).
+ */
+export function writePrivate(file: string, data: string | Buffer, temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`) {
+  try {
+    writeFileSync(temp, data, { mode: 0o600 });
+    chmodSync(temp, 0o600);
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+/** Where `/claude-logout` leaves the time it ran, in the data folder (not in a folder it removes). */
+const LOGOUT_MARK = 'logged-out';
+
+/**
+ * Records that the owner signed out now. A process that was started before it, and that is still running or still
+ * exiting, keeps nothing of its conversation afterwards (`loggedOutSince`): the folders the logout removed are not
+ * written again by those processes.
+ */
+export function markLoggedOut(data: string, now = Date.now()) {
+  try {
+    if (existsSync(data)) writePrivate(join(data, LOGOUT_MARK), String(now));
+  } catch { /* the logout goes on */ }
+}
+
+/** Whether the owner signed out at or after `since` (a process's start). */
+export function loggedOutSince(data: string, since: number): boolean {
+  try { return Number(readFileSync(join(data, LOGOUT_MARK), 'utf8')) >= since; } catch { return false; }
+}
 
 /**
  * The notes a process added to its first message, from the session Claude Code recorded: the entries it shows the
@@ -41,30 +77,33 @@ export function notesOf(transcript: string): Array<Record<string, unknown>> {
 
 /**
  * Keeps `entries`, the notes a process running `model` added after the conversation `fingerprints` (one per pi message),
- * for `key`.
+ * for `key`, with the Claude Code context setting it ran with: the notes hold what that context added (the account's
+ * email among it), so they are not put back once the setting is switched.
  */
-export function keepContext(dir: string, key: string, model: string, fingerprints: string[], entries: Array<Record<string, unknown>>, now = Date.now()) {
+export function keepContext(dir: string, key: string, model: string, claudeCodeContext: boolean, fingerprints: string[], entries: Array<Record<string, unknown>>, now = Date.now()) {
   if (!entries.length) return;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const kept: Kept = { model, day: dayOf(now), messages: fingerprints.length, prefix: digest(fingerprints), entries };
-  writeFileSync(fileOf(dir, key), JSON.stringify(kept), { mode: 0o600 });
+  const kept: Kept = { model, claudeCodeContext, day: dayOf(now), messages: fingerprints.length, prefix: digest(fingerprints), entries };
+  writePrivate(fileOf(dir, key), JSON.stringify(kept));
 }
 
 /**
  * The notes kept for `key`, if they are recent, from today (one of them says the date), name `model` (one says which
- * model answers; another model's process starts a new cache anyway) and follow a leading part of the conversation `fingerprints` other than all of it,
- * with how many pi messages they follow.
+ * model answers; another model's process starts a new cache anyway), were saved with the same Claude Code context setting
+ * (`claudeCodeContext`: with it on they hold the account's email, which must not reach a model that was not meant to see
+ * it; notes saved before the setting was stored count as another one) and follow a leading part of the conversation
+ * `fingerprints` other than all of it, with how many pi messages they follow.
  */
-export function keptContext(dir: string, key: string, model: string, fingerprints: string[], now = Date.now()): { messages: number; entries: SessionContext['entries'] } | undefined {
-  const found = inspectContext(dir, key, model, fingerprints, now);
+export function keptContext(dir: string, key: string, model: string, claudeCodeContext: boolean, fingerprints: string[], now = Date.now()): { messages: number; entries: SessionContext['entries'] } | undefined {
+  const found = inspectContext(dir, key, model, claudeCodeContext, fingerprints, now);
   return 'miss' in found ? undefined : found;
 }
 
 /** Why `keptContext` found nothing (the diagnostic trace records it). */
-export type ContextMiss = 'none-kept' | 'unreadable' | 'older-than-1h' | 'other-model' | 'other-day' | 'invalid-count' | 'ahead-of-conversation' | 'prefix-differs';
+export type ContextMiss = 'none-kept' | 'unreadable' | 'older-than-1h' | 'other-model' | 'context-changed' | 'other-day' | 'invalid-count' | 'ahead-of-conversation' | 'prefix-differs';
 
 /** What `keptContext` returns, or the first condition that failed. */
-export function inspectContext(dir: string, key: string, model: string, fingerprints: string[], now = Date.now()):
+export function inspectContext(dir: string, key: string, model: string, claudeCodeContext: boolean, fingerprints: string[], now = Date.now()):
   { messages: number; entries: SessionContext['entries'] } | { miss: ContextMiss } {
   const file = fileOf(dir, key);
   let mtime: number;
@@ -82,6 +121,7 @@ export function inspectContext(dir: string, key: string, model: string, fingerpr
     return { miss: 'unreadable' };
   }
   if (kept.model !== model) return { miss: 'other-model' };
+  if (kept.claudeCodeContext !== claudeCodeContext) return { miss: 'context-changed' };
   if (kept.day !== dayOf(now)) return { miss: 'other-day' };
   if (!Number.isInteger(kept.messages) || kept.messages < 1) return { miss: 'invalid-count' };
   if (kept.messages >= fingerprints.length) return { miss: 'ahead-of-conversation' };
@@ -102,4 +142,107 @@ export function pruneContext(dir: string, now = Date.now()) {
     const file = join(dir, name);
     try { if (now - statSync(file).mtimeMs > CONTEXT_TTL_MS) rmSync(file, { force: true }); } catch { /* gone */ }
   }
+}
+
+// Claude Code's own transcript of a conversation, kept when its process ends, so the next process resumes it natively
+// (`--resume <session> --fork-session --resume-session-at <entry>`) and sends the same messages the process before it did:
+// the API then reads the prompt cache instead of writing it again. The transcript is Claude Code's session record, copied
+// from the extension's own Claude Code folder into `transcriptDir` (`<key>.jsonl`), with an index beside it (`<key>.json`)
+// that ties pi's messages to the transcript's entries: after each answer, the fingerprints of pi's conversation up to
+// it, as a digest, and the `uuid` of the answer's last entry (an answer of several blocks is several entries, and the cut
+// must be at the last one). It lives as long as the context notes do (`CONTEXT_TTL_MS`); one that expired is not used.
+
+/** Where pi's conversation stood after one of the process's answers, and the answer's last transcript entry. */
+export type Mark = { messages: number; prefix: string; uuid: string; calls: string[] };
+/**
+ * What is saved of a process's transcript: its session and the folder Claude Code recorded it in, the model and whether
+ * thinking was on (the answers' signatures and the cache belong to them), whether Claude Code's context was on (the
+ * transcript holds what that context added, the account's email among it), and the marks.
+ */
+type SavedTranscript = { session: string; folder: string; model: string; thinking: boolean; context: boolean; marks: Mark[] };
+
+/** Why a native resume was not used (the diagnostic trace records it). */
+export type NativeMiss = 'none-saved' | 'history-mismatch' | 'refused' | 'other-model' | 'context-changed';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** A folder name of Claude Code's record folder: letters, digits and `._-`, and not only dots (`.` and `..` leave the projects folder). */
+const FOLDER = /^(?!\.+$)[A-Za-z0-9._-]+$/;
+const isMark = (m: any): m is Mark => typeof m === 'object' && m !== null && Number.isInteger(m.messages) && m.messages >= 1 && typeof m.prefix === 'string'
+  && typeof m.uuid === 'string' && m.uuid.length > 0 && Array.isArray(m.calls) && m.calls.every((c: unknown) => typeof c === 'string');
+const baseOf = (dir: string, key: string) => join(dir, createHash('sha256').update(key).digest('hex').slice(0, 32));
+
+/** The mark of an answer: pi's conversation `fingerprints` up to and including it, its last entry's `uuid` and the tool calls (ids) it made. */
+export const markOf = (fingerprints: string[], uuid: string, calls: string[]): Mark => ({ messages: fingerprints.length, prefix: digest(fingerprints), uuid, calls });
+
+/**
+ * Keeps the transcript `text` of the process `saved.session` for `key`, with the marks whose entry it holds (one Claude
+ * Code had not written yet when the process ended is left out). Nothing is kept for a process with no mark of its own, so
+ * the transcript of an earlier process stays.
+ */
+export function keepTranscript(dir: string, key: string, saved: SavedTranscript, text: string) {
+  const marks = saved.marks.filter((m) => text.includes(m.uuid));
+  if (!marks.length) return;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const base = baseOf(dir, key);
+  // The transcript first: an index that names a transcript is never written before it, and one the transcript lost an entry of is refused.
+  writePrivate(`${base}.jsonl`, text);
+  writePrivate(`${base}.json`, JSON.stringify({ ...saved, marks }));
+}
+
+/**
+ * The newest answer of the transcript kept for `key` that is a leading part of the conversation `fingerprints` (with
+ * something after it), or the reason there is none: nothing kept (or kept more than an hour ago, or an index that is not
+ * what this code writes: whatever it holds, this never throws), another model or thinking switched on or off (the
+ * signatures and the cache belong to the model), Claude Code's context switched on or off (the transcript holds what the
+ * context added, the account's email among it, which must not reach a model that was not meant to see it), or a history
+ * that has left it.
+ */
+export function inspectTranscript(dir: string, key: string, model: string, thinking: boolean, claudeCodeContext: boolean, fingerprints: string[], now = Date.now()):
+  { saved: SavedTranscript; mark: Mark } | { miss: NativeMiss } {
+  const base = baseOf(dir, key);
+  try {
+    if (now - statSync(`${base}.json`).mtimeMs > CONTEXT_TTL_MS) return { miss: 'none-saved' };
+    const saved = JSON.parse(readFileSync(`${base}.json`, 'utf8')) as SavedTranscript;
+    statSync(`${base}.jsonl`);
+    if (typeof saved !== 'object' || saved === null || typeof saved.session !== 'string' || !UUID.test(saved.session)
+      || typeof saved.folder !== 'string' || !FOLDER.test(saved.folder) || !Array.isArray(saved.marks) || !saved.marks.every(isMark)) return { miss: 'none-saved' };
+    if (saved.model !== model || saved.thinking !== thinking) return { miss: 'other-model' };
+    if (saved.context !== claudeCodeContext) return { miss: 'context-changed' };
+    for (const mark of [...saved.marks].sort((a, b) => b.messages - a.messages)) {
+      if (mark.messages < fingerprints.length && digest(fingerprints.slice(0, mark.messages)) === mark.prefix) return { saved, mark };
+    }
+    return { miss: 'history-mismatch' };
+  } catch {
+    return { miss: 'none-saved' };
+  }
+}
+
+/**
+ * Puts the kept transcript back where Claude Code finds a session to resume (its record folder, under the extension's own
+ * config). It never throws: the reason it could not is returned (`none-saved`: the transcript is gone; `refused`: it could
+ * not be written there), and the turn goes on rebuilt.
+ */
+export function restoreTranscript(dir: string, key: string, configDir: string, saved: Pick<SavedTranscript, 'session' | 'folder'>): NativeMiss | undefined {
+  let text: Buffer;
+  try {
+    text = readFileSync(`${baseOf(dir, key)}.jsonl`);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'none-saved' : 'refused';
+  }
+  try {
+    const folder = join(configDir, 'projects', saved.folder);
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    // The temporary file has a name `removeRecords` knows, so a pi that dies between the write and the rename leaves nothing behind.
+    const file = join(folder, `${saved.session}.jsonl`);
+    writePrivate(file, text, `${file}${TEMP}`);
+    return undefined;
+  } catch {
+    return 'refused';
+  }
+}
+
+/** Removes transcripts not used for an hour (both files of each). */
+export function pruneTranscripts(dir: string, now = Date.now()) {
+  pruneContext(dir, now);
 }

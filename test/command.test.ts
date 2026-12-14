@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { binaryPath, DownloadDeclined, ensureBinary } from '../src/binary.ts';
 import { COMMANDS, printable, runCommand, SIGN_IN_AGAIN } from '../src/command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, type DataPaths } from '../src/env.ts';
+import { loggedOutSince } from '../src/provider/context.ts';
 import { readClaudeSettings } from '../src/settings.ts';
 import { openTrace, traceFileName } from '../src/trace.ts';
 import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
@@ -241,6 +242,31 @@ test('S5: logout also removes the trace folder, and the printed text is the same
   mkdirSync(alone.traceDir, { recursive: true });
   assert.equal(await runCommand('claude-logout', '', fakeOwner(), alone, fakeDeps().deps), 0, 'with no login either');
   assert.ok(!existsSync(alone.traceDir));
+});
+
+test('(7) logout also removes the transcripts kept per conversation, which hold the conversation itself', async () => {
+  const paths = scratch();
+  signIn(paths);
+  mkdirSync(paths.transcriptDir, { recursive: true });
+  writeFileSync(join(paths.transcriptDir, 'k.jsonl'), '{"type":"user"}\n');
+  writeFileSync(join(paths.transcriptDir, 'k.json'), '{}');
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-logout', '', owner, paths, fakeDeps().deps), 0);
+  assert.ok(!existsSync(paths.transcriptDir));
+  assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
+});
+
+test('(R1-001) logout records when it ran, for processes started before it (they keep nothing afterwards), and makes no folder for it', async () => {
+  const paths = scratch();
+  signIn(paths);
+  const before = Date.now();
+  assert.equal(await runCommand('claude-logout', '', fakeOwner(), paths, fakeDeps().deps), 0);
+  assert.equal(loggedOutSince(paths.data, before), true, 'a process started before the logout');
+  assert.equal(loggedOutSince(paths.data, Date.now() + 1000), false, 'a process started after it');
+  assert.equal(statSync(join(paths.data, 'logged-out')).mode & 0o777, 0o600);
+  const alone = dataPaths(join(tempDir('ppc-command-'), 'not-made'));
+  assert.equal(await runCommand('claude-logout', '', fakeOwner(), alone, fakeDeps().deps), 0);
+  assert.ok(!existsSync(alone.data), 'nothing was kept, so nothing is left');
 });
 
 test('status shows the version, the sign-in, the settings (defaults: context off, extra usage ask) and the data folder', async () => {

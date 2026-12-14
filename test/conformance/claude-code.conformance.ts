@@ -4,7 +4,8 @@
 // Claude Code stops doing it: none compares Claude Code's own prompt text, which changes with every release.
 // `npm run conformance` downloads the pinned binary once (the extension's own checked download) and runs these.
 import assert from 'node:assert/strict';
-import { readdirSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { getSupportedThinkingLevels, normalizeContext, type AssistantMessage, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
@@ -299,7 +300,7 @@ test('tool results followed by a user message continue the warm process in one r
   t.diagnostic(`the continued request shares ${shared} of ${warm[0]!.body.messages.length} messages with the first`);
   assert.ok(shared >= SECOND_REQUEST_PREFIX);
 
-  // pi started again: the next process rebuilds the conversation, which ends in an answer, so no junction of its own.
+  // pi started again: the next process resumes the conversation natively (and a rebuilt one would end in an answer too), so no junction of its own.
   await s.close();
   messages.push(user('Thanks.'));
   api.reply = () => ({ blocks: [{ type: 'text', text: 'You are welcome.' }] });
@@ -310,6 +311,140 @@ test('tool results followed by a user message continue the warm process in one r
   const extends_ = sharedPrefix(warm[1]!, rebuilt);
   t.diagnostic(`the next process shares ${extends_} of ${warm[1]!.body.messages.length} messages with the continued request`);
   assert.ok(extends_ >= warm[1]!.body.messages.length - 1, `the next process shares ${extends_} of ${warm[1]!.body.messages.length} messages with the continued request: more than the message with the user text differs, and the cache would be written again`);
+});
+
+// Native resume, end to end: the extension's own service keeps Claude Code's transcript when its process ends and the next
+// process of the conversation resumes it at pi's last answer, sending only what comes after it live (the previous cases in
+// native-resume.conformance.ts pin what Claude Code does; these pin that the extension asks for it right).
+const transcriptsKept = (made: ReturnType<typeof install>): string[] => { try { return readdirSync(made.paths.transcriptDir); } catch { return []; } };
+const recordsLeft = (made: ReturnType<typeof install>): string[] => { try { return readdirSync(join(made.paths.configDir, 'projects'), { recursive: true }).map(String).filter((n) => n.endsWith('.jsonl')); } catch { return []; } };
+
+test('native resume: a turn, pi restarted, a turn: the second process\'s first request starts with the whole previous request', async (t) => {
+  const made = install();
+  const first = service({}, made);
+  api.reply = (req) => ({ blocks: [{ type: 'text', text: `Answer ${req.body.messages.filter((m: any) => m.role === 'user').length}` }] });
+  const messages: Message[] = [user('Hello')];
+  const from = api.requests.length;
+  await turn(first, messages);
+  messages.push(user('Second'));
+  await turn(first, messages);
+  const [one, two] = since(from);
+  await first.close(); // pi restarted: the process ends and its transcript is kept
+  assert.equal(transcriptsKept(made).length, 2, 'the transcript and its index are kept');
+  assert.deepEqual(recordsLeft(made), [], 'the record Claude Code made is moved out of its folder');
+
+  messages.push(user('Third'));
+  const second = service({}, made);
+  const at = api.requests.length;
+  const reply = await turn(second, messages);
+  assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+  const req = since(at);
+  assert.equal(req.length, 1, `the resumed process sent ${req.length} requests`);
+  assert.equal(syntheticAt(req[0]!.body), -1, 'Claude Code added a synthetic reply');
+  const shared = sharedPrefix(two!, req[0]!);
+  t.diagnostic(`the resumed request shares ${shared} of ${two!.body.messages.length} messages with the last request of the process before it`);
+  assert.equal(shared, two!.body.messages.length, 'the new process\'s request does not start with the previous one: the prompt cache would be written again');
+  assert.equal(req[0]!.body.messages.length, two!.body.messages.length + 2, 'the answer and the new message, nothing else');
+
+  // A process whose only answer is its first one: the documented known gap of the other cases (the environment message is
+  // sent as blocks in a process's first request and as a string after), once per conversation.
+  await second.close();
+  const other = install();
+  const a = service({}, other);
+  const b: Message[] = [user('Hello')];
+  const start = api.requests.length;
+  await turn(a, b);
+  await a.close();
+  b.push(user('Second'));
+  const resumed = await turn(service({}, other), b);
+  assert.equal(resumed.stopReason, 'stop', resumed.errorMessage);
+  const [firstRequest, resumedRequest] = since(start);
+  const gap = sharedPrefix(firstRequest!, resumedRequest!);
+  t.diagnostic(`after a process's first answer the resumed request shares ${gap} of ${firstRequest!.body.messages.length} messages`);
+  assert.ok(gap >= SECOND_REQUEST_PREFIX);
+  assert.equal(syntheticAt(resumedRequest!.body), -1);
+});
+
+test('native resume: pi restarted while a tool call waits: the tool result goes in live and the request extends the previous one', async (t) => {
+  const made = install();
+  const first = service({}, made);
+  api.reply = (req) => lastUserText(req.body).includes('tool_result')
+    ? { blocks: [{ type: 'text', text: 'It is a mango.' }] }
+    : lastUserText(req.body).includes('groceries') ? { blocks: [{ type: 'text', text: 'Looking.' }, { type: 'tool_use', id: 'toolu_conformance_native', ...READ_NOTE_CALL }] }
+    : { blocks: [{ type: 'text', text: 'Hello.' }] };
+  const messages: Message[] = [user('Hi')];
+  await turn(first, messages);
+  messages.push(user('Which fruit is on my groceries note?'));
+  const from = api.requests.length;
+  const call = await turn(first, messages);
+  assert.equal(call.stopReason, 'toolUse', call.errorMessage);
+  const asked = since(from);
+  assert.equal(asked.length, 1);
+  await first.close(); // the process was waiting for pi's tool
+  messages.push({ role: 'toolResult', toolCallId: 'toolu_conformance_native', toolName: 'read_note', content: [{ type: 'text', text: 'mango' }], isError: false, timestamp: Date.now() } as Message);
+  const at = api.requests.length;
+  const answer = await turn(service({}, made), messages);
+  assert.equal(answer.stopReason, 'stop', answer.errorMessage);
+  assert.deepEqual(answer.content, [{ type: 'text', text: 'It is a mango.' }]);
+  const req = since(at);
+  assert.equal(req.length, 1, `the resumed process sent ${req.length} requests`);
+  const shared = sharedPrefix(asked[0]!, req[0]!);
+  t.diagnostic(`the resumed request shares ${shared} of ${asked[0]!.body.messages.length} messages with the request that asked for the tool`);
+  assert.equal(shared, asked[0]!.body.messages.length);
+  assert.equal(syntheticAt(req[0]!.body), -1);
+  assert.deepEqual(req[0]!.body.messages.slice(-2).map((m: any) => [m.role, m.content.map((c: any) => c.type)]), [['assistant', ['text', 'tool_use']], ['user', ['tool_result']]]);
+});
+
+test('native resume, second generation: three processes in a row, each request starts with the whole one before it', async (t) => {
+  const made = install();
+  api.reply = (req) => ({ blocks: [{ type: 'text', text: `Answer ${req.body.messages.filter((m: any) => m.role === 'user').length}` }] });
+  const messages: Message[] = [user('Hello')];
+  const from = api.requests.length;
+  const first = service({}, made);
+  await turn(first, messages);
+  messages.push(user('Second'));
+  await turn(first, messages);
+  await first.close();
+  messages.push(user('Third'));
+  const second = service({}, made);
+  await turn(second, messages);
+  await second.close(); // the second process's transcript, which resumed the first one's, is the one kept now
+  messages.push(user('Fourth'));
+  const last = await turn(service({}, made), messages);
+  assert.equal(last.stopReason, 'stop', last.errorMessage);
+  const [, two, three, four] = since(from);
+  assert.equal(since(from).length, 4, 'one request per turn: no resume sent a request of its own');
+  for (const [before, after, label] of [[two!, three!, 'the second process'], [three!, four!, 'the third process']] as const) {
+    const shared = sharedPrefix(before, after);
+    t.diagnostic(`${label}: shares ${shared} of ${before.body.messages.length} messages with the request before it`);
+    assert.equal(shared, before.body.messages.length, `${label} does not start with the request before it: the prompt cache would be written again`);
+    assert.equal(syntheticAt(after.body), -1);
+  }
+});
+
+test('native resume: an index that names an entry the transcript does not have is refused by Claude Code, and the same turn goes on rebuilt', async () => {
+  const made = install();
+  api.reply = (req) => ({ blocks: [{ type: 'text', text: `Answer ${req.body.messages.filter((m: any) => m.role === 'user').length}` }] });
+  const messages: Message[] = [user('Hello')];
+  const first = service({ trace: true }, made);
+  await turn(first, messages);
+  messages.push(user('Second'));
+  await turn(first, messages);
+  await first.close();
+  const index = join(made.paths.transcriptDir, transcriptsKept(made).find((n) => n.endsWith('.json'))!);
+  const saved = JSON.parse(readFileSync(index, 'utf8'));
+  saved.marks = saved.marks.map((m: any) => ({ ...m, uuid: randomUUID() })); // an entry the transcript never had
+  writeFileSync(index, JSON.stringify(saved));
+
+  messages.push(user('Third'));
+  const at = api.requests.length;
+  const reply = await turn(service({ trace: true }, made), messages);
+  assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+  assert.deepEqual(reply.content, [{ type: 'text', text: 'Answer 3' }]);
+  assert.equal(since(at).length, 1, 'the refused process sent no request, the rebuilt one sent one');
+  const decisions = readFileSync(join(made.paths.traceDir, 'conformance.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    .filter((e) => e.event === 'decision' && e.decision === 'new-process');
+  assert.deepEqual(decisions.map((d) => [d.resume, d.nativeMiss]), [['rebuilt', 'none-saved'], ['rebuilt', 'refused']]);
 });
 
 test('a turn billed to Extra Usage is stopped in strict mode', async () => {

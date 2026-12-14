@@ -46,6 +46,33 @@ test('the summary counts turns and cache, new processes with their reasons, cach
   assert.equal(s.truncated, false);
 });
 
+test('a new process says whether it resumed natively or was rebuilt, and why not; anything not enumerated is left out', () => {
+  const text = [
+    turn('2026-12-14T06:00:00.000Z'),
+    line('2026-12-14T06:00:00.100Z', 'decision', { decision: 'new-process', process: 'aaaaaaaa', resume: 'native', resumedMessages: 4 }),
+    end('2026-12-14T06:00:05.000Z', 0, 60_000),
+    turn('2026-12-14T06:01:00.000Z'),
+    line('2026-12-14T06:01:00.100Z', 'decision', { decision: 'new-process', process: 'bbbbbbbb', resume: 'rebuilt', nativeMiss: 'history-mismatch', contextMiss: 'none-kept' }),
+    turn('2026-12-14T06:02:00.000Z'),
+    line('2026-12-14T06:02:00.100Z', 'decision', { decision: 'new-process', process: 'cccccccc', resume: 'rebuilt', nativeMiss: 'Secret Text!' }),
+  ].join('\n') + '\n';
+  const s = summarizeTrace(text);
+  assert.deepEqual(s.newProcesses.map((p) => p.reasons), [
+    ['no warm process (native resume)'], ['no warm process (rebuilt: history-mismatch) (context notes: none-kept)'], ['no warm process (rebuilt)'],
+  ]);
+  assert.match(formatTraceSummary(s, 'f'), /bbbbbbbb {2}no warm process \(rebuilt: history-mismatch\)/);
+  assert.ok(!formatTraceSummary(s, 'f').includes('Secret'));
+});
+
+test('a rebuilt process whose kept context notes were saved with the other Claude Code context setting shows context-changed', () => {
+  const s = summarizeTrace([
+    turn('2026-12-14T06:00:00.000Z'),
+    line('2026-12-14T06:00:00.100Z', 'decision', { decision: 'new-process', process: 'aaaaaaaa', resume: 'rebuilt', nativeMiss: 'context-changed', contextReused: false, contextMiss: 'context-changed' }),
+  ].join('\n') + '\n');
+  assert.deepEqual(s.newProcesses.map((p) => p.reasons), [['no warm process (rebuilt: context-changed) (context notes: context-changed)']]);
+  assert.match(formatTraceSummary(s, 'f'), /aaaaaaaa {2}no warm process \(rebuilt: context-changed\) \(context notes: context-changed\)/);
+});
+
 test('malformed lines are ignored and counted, and counters that are not numbers count as zero', () => {
   const s = summarizeTrace([
     'not json', '', '[1,2]', '{"event":3}', '{"t":"x"}', 'null',
