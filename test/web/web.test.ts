@@ -1,12 +1,15 @@
 // The web tools' requests (src/web/web.ts) on a stand-in runner: what each asks Claude Code, and what comes back.
 // Ported from sottile-plugin-claude's web tests, for pi's tools instead of Sottile's RPC methods.
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
 import { EXTRACT_SYSTEM, formatResults, parseModelResults } from '../../src/web/prompts.ts';
 import { ClaudeRunError, type ClaudeRun } from '../../src/web/run.ts';
 import * as webModule from '../../src/web/web.ts';
 import { createLimiter, type Limiter } from '../../src/web/limit.ts';
 import { WEB_MODEL, webRequests } from '../../src/web/web.ts';
+
+// A per-test time cap: a broken queue fails here instead of hanging the run.
+const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 15_000 }, fn);
 
 const result = (n: number) => ({ title: `Result ${n}`, url: `https://example.com/${n}`, snippet: `snippet ${n}` });
 
