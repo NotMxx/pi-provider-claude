@@ -75,9 +75,15 @@ export async function verifyManifest(manifest: Buffer, signature: Buffer, keyFil
     if (imported.code !== 0) throw new Error(`gpg could not import ${keyFile}`);
     const verified = await gpg(['--status-fd', '1', '--verify', sig, data], home);
     // VALIDSIG <signing key fpr> <date> ... <primary key fpr>
-    const valid = verified.stdout.split('\n').find((line) => line.startsWith('[GNUPG:] VALIDSIG '))?.split(' ');
-    if (verified.code !== 0 || valid?.at(-1) !== fingerprint) throw new Mismatch(`The manifest is not signed by the Claude Code release key ${fingerprint}`);
-    return JSON.parse(manifest.toString('utf8'));
+    const status = verified.stdout.split('\n');
+    const valid = status.find((line) => line.startsWith('[GNUPG:] VALIDSIG '))?.split(' ');
+    if (verified.code === 0 && valid?.at(-1) === fingerprint) return JSON.parse(manifest.toString('utf8'));
+    // A bad signature, one by another key (gpg has no public key for it), or a good one by another key is a mismatch;
+    // gpg failing without saying so about the signature (a broken download, its own environment) could not check it.
+    if (valid || status.some((line) => /^\[GNUPG:\] (BADSIG|ERRSIG|NO_PUBKEY) /.test(line))) {
+      throw new Mismatch(`The manifest is not signed by the Claude Code release key ${fingerprint}`);
+    }
+    throw new Error(`gpg could not check the manifest's signature (exit ${verified.code})`);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -146,9 +152,11 @@ export async function pinOf(version: string, date: string, source: string): Prom
     const meta = JSON.parse((await get(`${REGISTRY}/${name}/${version}`)).toString('utf8'));
     const tarball = `${REGISTRY}/${name}/-/claude-code-${platform}-${version}.tgz`;
     // The extension downloads from this address (src/binary.ts); npm must name the same one.
-    if (meta.dist?.tarball !== tarball) throw new Mismatch(`npm names ${meta.dist?.tarball} for ${name}@${version}, not ${tarball}`);
+    // Missing data (a release still being published) could not be checked; data that differs does not match.
+    if (!meta.dist?.tarball || !meta.dist?.integrity) throw new Error(`npm has no package data for ${name}@${version} yet`);
+    if (meta.dist.tarball !== tarball) throw new Mismatch(`npm names ${meta.dist.tarball} for ${name}@${version}, not ${tarball}`);
     const signed = manifest.platforms?.[platform];
-    if (!signed?.checksum || !signed?.size) throw new Mismatch(`The signed manifest has no ${platform}`);
+    if (!signed?.checksum || !signed?.size) throw new Error(`The signed manifest has no ${platform} yet`);
     platforms[platform] = checkPackage(await get(tarball, MAX_TGZ), meta.dist, signed);
   }
   return { version, date, source, platforms };

@@ -49,6 +49,13 @@ const result = (id: string, name: string, text: string): Message =>
 type Extra = { model?: string; systemPrompt?: string; tools?: typeof tools } & SimpleStreamOptions;
 
 /** One streamSimple; returns pi's final message, the events, and their types in order. */
+/** Waits until the fake has sent its late billing report (`billingDelayMs`), and the provider has had time to read it. */
+async function lateReport(env: Env) {
+  const end = Date.now() + 10_000;
+  while (!env.log().some((l) => l.kind === 'late-billing') && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 50));
+}
+
 async function step(env: Env, messages: Message[], extra: Extra = {}) {
   const { model = 'claude-haiku-5-5', systemPrompt = 'You are pi.', tools: toolList = tools, ...options } = extra;
   const context = normalizeContext({ systemPrompt, messages, tools: toolList });
@@ -868,13 +875,13 @@ test('strict: a billed answer that calls a tool is stopped before pi runs the to
 });
 
 test('strict: a billing report that comes after the wait still stops the tool results before Claude Code sends them on', async () => {
-  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 400, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { text: 'never' }] }]);
+  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 1000, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { text: 'never' }] }]);
   try {
     extraSettings(env, 'strict');
     const messages: Message[] = [user('Fruit on my note?')];
     const call = await step(env, messages);
     assert.equal(call.msg.stopReason, 'toolUse', 'the report had not come: the call goes to pi');
-    await new Promise((r) => setTimeout(r, 600)); // pi runs the tool; the late report arrives meanwhile
+    await lateReport(env); // pi runs the tool, or the owner writes; the late report arrives meanwhile
     const id = call.msg.content.find((c) => c.type === 'toolCall')!.id;
     messages.push(call.msg as Message, result(id, 'read_note', 'a mango'));
     const r = await step(env, messages);
@@ -885,12 +892,12 @@ test('strict: a billing report that comes after the wait still stops the tool re
 });
 
 test('strict: a late billing report also stops tool results that go to a new process (a changed setting)', async () => {
-  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 400, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { text: 'never' }] }]);
+  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 1000, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { text: 'never' }] }]);
   try {
     extraSettings(env, 'strict');
     const messages: Message[] = [user('Fruit on my note?')];
     const call = await step(env, messages);
-    await new Promise((r) => setTimeout(r, 600));
+    await lateReport(env); // pi runs the tool, or the owner writes; the late report arrives meanwhile
     const id = call.msg.content.find((c) => c.type === 'toolCall')!.id;
     messages.push(call.msg as Message, result(id, 'read_note', 'a mango'));
     // Thinking turned on: the warm process cannot take the results, and a new one would resume with them.
@@ -902,13 +909,13 @@ test('strict: a late billing report also stops tool results that go to a new pro
 });
 
 test('strict: a late billing report after a text answer stops the next message before it goes out', async () => {
-  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 300, text: 'Billed.' }, { text: 'never' }] }]);
+  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 1000, text: 'Billed.' }, { text: 'never' }] }]);
   try {
     extraSettings(env, 'strict');
     const messages: Message[] = [user('Hi')];
     const first = await step(env, messages);
     assert.equal(first.msg.stopReason, 'stop', 'the report had not come: the answer went to pi');
-    await new Promise((r) => setTimeout(r, 500));
+    await lateReport(env); // pi runs the tool, or the owner writes; the late report arrives meanwhile
     messages.push(first.msg as Message, user('And then?'));
     const r = await step(env, messages);
     assert.equal(r.msg.stopReason, 'error');
@@ -920,13 +927,13 @@ test('strict: a late billing report after a text answer stops the next message b
 
 test('ask: a late billing report is asked about before the tool results go on; a no keeps them from Claude Code', async () => {
   const asked: string[] = [];
-  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 400, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { overageInUse: true, text: 'never' }] }],
+  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 1000, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { overageInUse: true, text: 'never' }] }],
     { extraUsage: { ask: async (s) => { asked.push(s); return false; }, allowed: new Set(), declined: new Set() } });
   try {
     extraSettings(env, 'ask');
     const messages: Message[] = [user('Fruit on my note?')];
     const call = await step(env, messages);
-    await new Promise((r) => setTimeout(r, 600));
+    await lateReport(env); // pi runs the tool, or the owner writes; the late report arrives meanwhile
     const id = call.msg.content.find((c) => c.type === 'toolCall')!.id;
     messages.push(call.msg as Message, result(id, 'read_note', 'a mango'));
     const r = await step(env, messages);

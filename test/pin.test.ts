@@ -61,6 +61,9 @@ test('verifyManifest refuses a changed manifest, another key\'s signature, and a
   await assert.rejects(verifyManifest(data, other.sign(data), s.keyFile, s.fingerprint), /not signed by/);
   await assert.rejects(verifyManifest(data, signature, s.keyFile, FINGERPRINT), /not signed by/);
   await assert.rejects(verifyManifest(data, signature, s.keyFile, FINGERPRINT), Mismatch);
+  // A signature gpg cannot read (a broken download) was not checked: not a mismatch.
+  await assert.rejects(verifyManifest(data, Buffer.from('not a signature'), s.keyFile, s.fingerprint), (e: Error) => !(e instanceof Mismatch) && /could not check/.test(e.message));
+  await assert.rejects(verifyManifest(data, other.sign(data), s.keyFile, s.fingerprint), Mismatch, 'signed by another key');
 });
 
 test('checkPackage gives the pin when the npm package matches npm\'s integrity and the binary matches the signed manifest', () => {

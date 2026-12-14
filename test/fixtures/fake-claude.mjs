@@ -103,7 +103,7 @@ async function respond() {
   if (JSON.stringify(info) !== lastInfo) {
     lastInfo = JSON.stringify(info);
     // `billingDelayMs`: the report comes late (a loaded machine), after the extension stopped waiting for it.
-    if (step.billingDelayMs) setTimeout(() => out({ type: 'rate_limit_event', rate_limit_info: info }), step.billingDelayMs);
+    if (step.billingDelayMs) setTimeout(() => { out({ type: 'rate_limit_event', rate_limit_info: info }); log({ kind: 'late-billing' }); }, step.billingDelayMs);
     else out({ type: 'rate_limit_event', rate_limit_info: info });
   }
   if (!calls.length) { out({ type: 'result', subtype: 'success', is_error: false, result: step.text ?? '' }); return; }
