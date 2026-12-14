@@ -90,6 +90,8 @@ export class ClaudeProcess {
   awaiting: Array<{ id: string; name: string; args: unknown }> = [];
   busy = false;
   exited: Promise<number | null>;
+  /** How the process ended (set when it has): its exit code and the signal or start error that ended it. */
+  exit?: { code: number | null; signal: string | null };
   lastUsed = Date.now();
   model: string;
   effort?: string;
@@ -153,6 +155,7 @@ export class ClaudeProcess {
       const finish = (code: number | null, reason: string | null) => {
         if (finished) return;
         finished = true;
+        this.exit = { code, signal: reason };
         setImmediate(() => {
           const why = code || reason;
           if (why) this.events.push({ type: 'exit', code: why, stderr });

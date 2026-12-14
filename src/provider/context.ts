@@ -56,16 +56,27 @@ export function keepContext(dir: string, key: string, model: string, fingerprint
  * with how many pi messages they follow.
  */
 export function keptContext(dir: string, key: string, model: string, fingerprints: string[], now = Date.now()): { messages: number; entries: SessionContext['entries'] } | undefined {
+  const found = inspectContext(dir, key, model, fingerprints, now);
+  return 'miss' in found ? undefined : found;
+}
+
+/** Why `keptContext` found nothing (the diagnostic trace records it). */
+export type ContextMiss = 'none-kept' | 'older-than-1h' | 'other-model' | 'other-day' | 'prefix-differs';
+
+/** What `keptContext` returns, or the first condition that failed. */
+export function inspectContext(dir: string, key: string, model: string, fingerprints: string[], now = Date.now()):
+  { messages: number; entries: SessionContext['entries'] } | { miss: ContextMiss } {
   const file = fileOf(dir, key);
   try {
-    if (now - statSync(file).mtimeMs > CONTEXT_TTL_MS) return undefined;
+    if (now - statSync(file).mtimeMs > CONTEXT_TTL_MS) return { miss: 'older-than-1h' };
     const kept = JSON.parse(readFileSync(file, 'utf8')) as Kept;
-    if (kept.model !== model || kept.day !== dayOf(now)) return undefined;
-    if (!Number.isInteger(kept.messages) || kept.messages < 1 || kept.messages >= fingerprints.length) return undefined;
-    if (digest(fingerprints.slice(0, kept.messages)) !== kept.prefix || !Array.isArray(kept.entries)) return undefined;
+    if (kept.model !== model) return { miss: 'other-model' };
+    if (kept.day !== dayOf(now)) return { miss: 'other-day' };
+    if (!Number.isInteger(kept.messages) || kept.messages < 1 || kept.messages >= fingerprints.length) return { miss: 'prefix-differs' };
+    if (digest(fingerprints.slice(0, kept.messages)) !== kept.prefix || !Array.isArray(kept.entries)) return { miss: 'prefix-differs' };
     return { messages: kept.messages, entries: kept.entries };
   } catch {
-    return undefined;
+    return { miss: 'none-kept' };
   }
 }
 

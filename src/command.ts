@@ -42,13 +42,18 @@ export const COMMANDS = {
   'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription (when already signed in, it asks first)' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
-  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools and the context window' },
+  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window and the trace' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
 
 const WEB_TOOLS = {
   on: 'on (the model sees claude_web_search and claude_web_fetch; each call is a Haiku turn on your plan)',
   off: 'off (the model does not see claude_web_search or claude_web_fetch)',
+};
+
+const TRACE = {
+  on: 'on (each turn records why warm processes are continued, started or retired, and its cache usage, with no conversation text)',
+  off: 'off (nothing is recorded)',
 };
 
 const PRINT_MAX = 8000;
@@ -73,7 +78,8 @@ const DONE = 'Done';
 /** The settings, one per line, as `/claude-status` and `/claude-settings` show them. */
 function settingsText(settings: ClaudeSettings): string {
   return `Claude Code context: ${settings.claudeCodeContext ? CONTEXT.on : CONTEXT.off}\nExtra usage: ${EXTRA_USAGE[settings.extraUsage]}\n` +
-    `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}\nContext window: ${CONTEXT_WINDOW[settings.contextWindow]}`;
+    `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}\nContext window: ${CONTEXT_WINDOW[settings.contextWindow]}\n` +
+    `Trace: ${settings.trace ? TRACE.on : TRACE.off}`;
 }
 
 // Terminal escape sequences (CSI, OSC, then any other ESC pair), and control or invisible characters besides new lines
@@ -222,6 +228,7 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       `Extra usage: ${current.extraUsage}`,
       `Web tools: ${current.webTools ? 'on' : 'off'}`,
       `Context window: ${WINDOW_LABEL[current.contextWindow]}`,
+      `Trace: ${current.trace ? 'on' : 'off'}`,
       DONE,
     ];
     const picked = menu.indexOf((await choose('Claude settings', menu)) ?? DONE);
@@ -262,6 +269,12 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       await save(paths, { contextWindow: window });
       deps.contextWindowChanged?.(window);
       out.say(`Context window: ${CONTEXT_WINDOW[window]}; it applies now.`);
+    } else if (picked === 4) {
+      const value = await choose('Trace', [TRACE.on, TRACE.off]);
+      if (value === null) continue;
+      const on = value === TRACE.on;
+      await save(paths, { trace: on });
+      out.say(`Trace: ${on ? TRACE.on : TRACE.off}; it applies from the next Claude turn.`);
     } else {
       return 0;
     }
