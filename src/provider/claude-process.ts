@@ -7,7 +7,8 @@
 // answered only when pi's own agent loop has run the tool, so the call waits as long as that takes. No extra process,
 // socket, proxy or secret.
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { canonical, userBlocks, type ImagePart, type TextPart } from './history.ts';
@@ -35,6 +36,23 @@ export interface ClaudeLaunch {
 }
 
 export const SERVER = 'pi';
+
+/** A process's mark in its pi's run folder: `<session id>.record`. */
+export const RECORD = '.record';
+
+/** Where Claude Code records a session: `<config>/projects/<folder>/<id>.jsonl`, and the folder of the same name. */
+function recordFiles(configDir: string, sessionId: string): string[] {
+  const projects = join(configDir, 'projects');
+  let folders: string[];
+  try { folders = readdirSync(projects); } catch { return []; }
+  return folders.flatMap((f) => [join(projects, f, `${sessionId}.jsonl`), join(projects, f, sessionId)]);
+}
+
+/** Removes what Claude Code recorded for a session: the conversation, with the account's context notes. */
+export function removeRecords(configDir: string, sessionId: string) {
+  if (!/^[0-9a-f-]{36}$/.test(sessionId)) return;
+  for (const file of recordFiles(configDir, sessionId)) rmSync(file, { recursive: true, force: true });
+}
 type Held = { name: string; args: unknown; reply: (result: { content: unknown[]; isError: boolean }) => void };
 
 export class ClaudeProcess {
@@ -51,6 +69,10 @@ export class ClaudeProcess {
   /** How long `stop` waits for Claude Code to exit on its own before a kill. */
   graceMs = 10_000;
   readonly ready: Promise<void>;
+  /** The session Claude Code records for this process, in its config folder (`transcript`). */
+  readonly sessionId = randomUUID();
+  private configDir?: string;
+  private mark: string;
 
   private tools: McpTool[];
   private dir?: string;
@@ -67,7 +89,7 @@ export class ClaudeProcess {
     this.model = launch.model;
     this.effort = launch.effort;
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-      '--tools', '', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--no-chrome',
+      '--tools', '', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
       '--mcp-config', JSON.stringify({ mcpServers: { [SERVER]: { type: 'sdk', name: SERVER } } }),
       // Every tool of pi's server, including ones added later in the conversation.
       '--allowedTools', `mcp__${SERVER}`,
@@ -79,8 +101,16 @@ export class ClaudeProcess {
       this.dir = mkdtempSync(join(launch.runDir, 'session-')); // mode 0700
       const file = join(this.dir, 'session.jsonl');
       writeFileSync(file, launch.session, { mode: 0o600 });
-      args.push('--resume', file);
+      args.push('--resume', file, '--fork-session');
     }
+    // Claude Code records the session under its own id in its config folder; `transcript` reads it, and it is removed
+    // when the process ends.
+    args.push('--session-id', this.sessionId);
+    this.configDir = launch.env.CLAUDE_CONFIG_DIR;
+    // A pi that dies cannot remove the record; the mark in its run folder lets the next pi do it (`removeRecords`).
+    mkdirSync(launch.runDir, { recursive: true, mode: 0o700 });
+    this.mark = join(launch.runDir, `${this.sessionId}${RECORD}`);
+    writeFileSync(this.mark, '', { mode: 0o600 });
 
     this.child = spawn(launch.claudePath, args, { cwd: launch.cwd, env: launch.env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderr = '';
@@ -102,6 +132,8 @@ export class ClaudeProcess {
           this.requests.clear();
           this.wake?.();
           if (this.dir) rmSync(this.dir, { recursive: true, force: true });
+          if (this.configDir) removeRecords(this.configDir, this.sessionId);
+          rmSync(this.mark, { force: true });
           resolve(code);
         });
       };
@@ -244,6 +276,14 @@ export class ClaudeProcess {
   }
 
   /** Asks Claude Code to stop the turn and exit; it gets time to clean up after itself before a kill. */
+  /** The session Claude Code has recorded for this process so far (JSON lines), or '' when there is none. */
+  transcript(): string {
+    for (const file of this.configDir ? recordFiles(this.configDir, this.sessionId) : []) {
+      try { return readFileSync(file, 'utf8'); } catch { /* not this folder */ }
+    }
+    return '';
+  }
+
   async stop() {
     if (this.closed) return;
     void this.request({ subtype: 'interrupt' });

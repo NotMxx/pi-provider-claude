@@ -51,8 +51,9 @@ function install() {
   return made;
 }
 
-function service(settings: Partial<ClaudeSettings> = {}): ClaudeService {
-  const { paths, binary: bin } = install();
+/** A service on its own fake install, or on `made` (the same data folder: pi started again). */
+function service(settings: Partial<ClaudeSettings> = {}, made = install()): ClaudeService {
+  const { paths, binary: bin } = made;
   const s = openClaudeService({ paths, binary: async () => bin, settings: () => ({ ...SETTINGS, ...settings }) });
   services.push(s);
   return s;
@@ -113,7 +114,8 @@ test('a thinking level is sent as an effort', async () => {
 });
 
 test('a conversation with a tool call, thinking and usage on a warm process', async (t) => {
-  const s = service();
+  const made = install();
+  const s = service({}, made);
   const messages: Message[] = [user('Hello')];
   const from = api.requests.length;
   api.reply = (req) => {
@@ -159,17 +161,19 @@ test('a conversation with a tool call, thinking and usage on a warm process', as
     assert.equal(shared, warm[i - 1]!.body.messages.length, `request ${i + 1} does not extend request ${i} (shared ${shared} messages): the cache would be written again`);
   }
 
-  resumedConversation = { messages, lastWarm: warm[2]! };
+  resumedConversation = { messages, lastWarm: warm[2]!, made, warmService: s };
 });
 
 /** The conversation above and its last warm request, for the resume cases. */
-let resumedConversation: { messages: Message[]; lastWarm: Captured } | undefined;
+let resumedConversation: { messages: Message[]; lastWarm: Captured; made: ReturnType<typeof install>; warmService: ClaudeService } | undefined;
 let resumedRequest: Captured | undefined;
 
 test('a new process (pi restarted, or the warm one went idle) carries the whole conversation on', async () => {
   assert.ok(resumedConversation, 'the conversation case did not finish');
-  const { messages } = resumedConversation;
-  const resumed = service();
+  const { messages, made, warmService } = resumedConversation;
+  // pi started again: the warm process is gone, and a new service runs on the same data folder.
+  await warmService.close();
+  const resumed = service({}, made);
   messages.push(user('And the second fruit?'));
   const before = api.requests.length;
   api.reply = () => ({ blocks: [{ type: 'text', text: 'There is no second fruit.' }] });
@@ -184,10 +188,10 @@ test('a new process (pi restarted, or the warm one went idle) carries the whole 
   assert.match(JSON.stringify(result.content), /mango/, 'the resumed request lost the tool result\'s content');
 });
 
-// Known: on resume Claude Code puts its account and environment context after the newest message instead of where the
-// warm process had them, so a resumed request shares no leading message with the warm one and the whole conversation is
-// written to the cache again. A todo until the extension's session file keeps them in place.
-test('a resumed request extends the warm one, so the cache is read', { todo: 'Claude Code moves its context on resume' }, (t) => {
+// Claude Code adds its account and environment context to the first message of a process. A process that resumes a
+// session file without that context adds it after the newest message instead, so its request would share no leading
+// message with the warm one and the whole conversation would be written to the cache again.
+test('a resumed request extends the warm one, so the cache is read', (t) => {
   assert.ok(resumedConversation && resumedRequest, 'the resume case did not finish');
   const { lastWarm } = resumedConversation;
   const shared = sharedPrefix(lastWarm, resumedRequest);

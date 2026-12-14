@@ -71,30 +71,43 @@ export function toAnthropic(messages: Message[], options: HistoryOptions = {}): 
   for (const m of messages) {
     if (m?.role === 'user') push('user', userBlocks(m.content));
     else if (m?.role === 'toolResult') {
-      push('user', [{ type: 'tool_result', tool_use_id: toolId(m.toolCallId), content: userBlocks(m.content), is_error: m.isError === true }]);
+      // As Claude Code sends a result (its key order, `is_error` only when it is one), so a resumed request reads the same
+      // as a warm one.
+      push('user', [{ tool_use_id: toolId(m.toolCallId), type: 'tool_result', content: userBlocks(m.content), ...(m.isError === true ? { is_error: true } : {}) }]);
     } else if (m?.role === 'assistant' && !failed(m)) push('assistant', assistantBlocks(m, options));
   }
   return out;
 }
 
-/** A Claude Code session file holding `messages`, for `claude --resume <path>`. */
-export function sessionFile(messages: AnthropicMessage[], cwd: string, model: string): string {
+/**
+ * Claude Code's own context for a conversation (its environment, model, account and date notes), as entries of its
+ * session file, and where it goes: after the first `after` messages.
+ */
+export type SessionContext = { after: number; entries: Array<Record<string, unknown>> };
+
+/**
+ * A Claude Code session file holding `messages`, for `claude --resume <path>`. Claude Code adds its context to the first
+ * message of a process, and a resumed session that has none gets it after its newest message; `context` puts back the
+ * context an earlier process added, where it added it, so the conversation starts the same and the prompt cache is read.
+ */
+export function sessionFile(messages: AnthropicMessage[], cwd: string, model: string, context?: SessionContext): string {
   const sessionId = randomUUID();
   let parentUuid: string | null = null;
-  return messages.map((message, i) => {
+  const chain = (entry: Record<string, unknown>) => {
     const uuid = randomUUID();
-    const entry = {
-      parentUuid, isSidechain: false, userType: 'external', cwd, sessionId, version: CLAUDE_CODE_VERSION,
-      type: message.role, uuid, timestamp: new Date(0).toISOString(),
-      message: message.role === 'user' ? message : {
-        id: `msg_pi_${i}`, type: 'message', role: 'assistant', model, content: message.content,
-        stop_reason: message.content.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn',
-        usage: { input_tokens: 0, output_tokens: 0 },
-      },
-    };
+    const line = JSON.stringify({ ...entry, parentUuid, isSidechain: false, userType: 'external', cwd, sessionId, version: CLAUDE_CODE_VERSION, uuid });
     parentUuid = uuid;
-    return JSON.stringify(entry);
-  }).join('\n') + '\n';
+    return line;
+  };
+  const notes = (i: number) => (context?.after === i ? context.entries.map(chain) : []);
+  return [...notes(0), ...messages.flatMap((message, i) => [chain({
+    type: message.role, timestamp: new Date(0).toISOString(),
+    message: message.role === 'user' ? message : {
+      id: `msg_pi_${i}`, type: 'message', role: 'assistant', model, content: message.content,
+      stop_reason: message.content.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn',
+      usage: { input_tokens: 0, output_tokens: 0 },
+    },
+  }), ...notes(i + 1)])].join('\n') + '\n';
 }
 
 /** JSON with object keys sorted, so two equal objects compare equal whatever their key order. */

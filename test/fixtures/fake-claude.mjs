@@ -12,7 +12,9 @@
 // `limit` is a rate_limit_info sent with status `rejected`, followed by an error result, as when the plan limit is reached.
 // An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports.
 // `log.jsonl` there: JSON lines of what happened.
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+// With `--session-id`, the session is recorded in `projects/<folder>/<id>.jsonl` there, as Claude Code does: its context
+// note follows the first user message of the process, unless the resumed session already has one.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -108,11 +110,23 @@ async function respond() {
   await respond();
 }
 
+const recordFile = arg('--session-id') && join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-fake', `${arg('--session-id')}.jsonl`);
+function record(message) {
+  if (!recordFile) return;
+  const lines = [JSON.stringify({ type: 'user', message, sessionId: arg('--session-id') })];
+  if (!existsSync(recordFile) && !/"type":"attachment"/.test(resume ?? '')) {
+    lines.push(JSON.stringify({ type: 'attachment', attachment: { type: 'date', date: '2026-12-13' }, rendered: [{ content: '<system-reminder>\nFake context.\n</system-reminder>' }], renderedRole: 'system', parentUuid: 'x', uuid: 'y', sessionId: arg('--session-id'), cwd: process.cwd() }));
+  }
+  mkdirSync(join(recordFile, '..'), { recursive: true });
+  appendFileSync(recordFile, lines.join('\n') + '\n');
+}
+
 createInterface({ input: process.stdin }).on('line', async (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.type === 'control_response') { waiting.get(msg.response.request_id)?.(msg.response); waiting.delete(msg.response.request_id); return; }
   log({ kind: 'stdin', msg });
+  if (msg.type === 'user') record(msg.message);
   const ok = (response) => out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
   if (msg.type === 'control_request') {
     const r = msg.request;

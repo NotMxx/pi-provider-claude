@@ -25,6 +25,8 @@ export interface DataPaths {
   runDir: string;
   /** Private folders for one-shot runs. */
   tmpDir: string;
+  /** Claude Code's context notes per conversation, kept while their prompt cache lives (see provider/context.ts). */
+  contextDir: string;
 }
 
 const expandHome = (path: string) => (path === '~' ? homedir() : path.startsWith('~/') ? join(homedir(), path.slice(2)) : path);
@@ -48,6 +50,7 @@ export function dataPaths(data = dataDir()): DataPaths {
     workDir: join(data, 'work'),
     runDir: join(data, 'run'),
     tmpDir: join(data, 'tmp'),
+    contextDir: join(data, 'context'),
   };
 }
 
