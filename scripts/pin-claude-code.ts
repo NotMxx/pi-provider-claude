@@ -24,10 +24,17 @@ const ROOT = join(import.meta.dirname, '..');
 const KEY_FILE = join(ROOT, 'scripts', 'claude-code-release-key.asc');
 const MAX_TGZ = 400 * 1024 * 1024;
 
+/** A release that does not match Anthropic's signature or npm's hashes, as opposed to one that could not be checked. */
+export class Mismatch extends Error {
+  override name = 'Mismatch';
+}
+
 export interface Pin {
   version: string;
   /** The day it was pinned, YYYY-MM-DD. */
   date: string;
+  /** Where the version came from: a release channel, or a version asked for by name. */
+  source: string;
   platforms: Record<string, { integrity: string; bytes: number; unpacked: number }>;
 }
 
@@ -69,7 +76,7 @@ export async function verifyManifest(manifest: Buffer, signature: Buffer, keyFil
     const verified = await gpg(['--status-fd', '1', '--verify', sig, data], home);
     // VALIDSIG <signing key fpr> <date> ... <primary key fpr>
     const valid = verified.stdout.split('\n').find((line) => line.startsWith('[GNUPG:] VALIDSIG '))?.split(' ');
-    if (verified.code !== 0 || valid?.at(-1) !== fingerprint) throw new Error(`The manifest is not signed by the Claude Code release key ${fingerprint}`);
+    if (verified.code !== 0 || valid?.at(-1) !== fingerprint) throw new Mismatch(`The manifest is not signed by the Claude Code release key ${fingerprint}`);
     return JSON.parse(manifest.toString('utf8'));
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -82,11 +89,11 @@ export async function verifyManifest(manifest: Buffer, signature: Buffer, keyFil
  */
 export function checkPackage(tgz: Buffer, dist: { integrity: string; unpackedSize: number }, signed: { checksum: string; size: number }) {
   const integrity = `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
-  if (integrity !== dist.integrity) throw new Error(`The package does not match npm's integrity: npm has ${dist.integrity}, the download is ${integrity}`);
+  if (integrity !== dist.integrity) throw new Mismatch(`The package does not match npm's integrity: npm has ${dist.integrity}, the download is ${integrity}`);
   const binary = extract(gunzipSync(tgz, { maxOutputLength: 1024 * 1024 * 1024 }), 'package/claude');
   const checksum = createHash('sha256').update(binary).digest('hex');
   if (checksum !== signed.checksum || binary.length !== signed.size) {
-    throw new Error(`The package's binary is not the binary Anthropic signed: sha256 ${checksum} (${binary.length} bytes), the manifest says ${signed.checksum} (${signed.size} bytes)`);
+    throw new Mismatch(`The package's binary is not the binary Anthropic signed: sha256 ${checksum} (${binary.length} bytes), the manifest says ${signed.checksum} (${signed.size} bytes)`);
   }
   return { integrity, bytes: tgz.length, unpacked: dist.unpackedSize };
 }
@@ -110,7 +117,7 @@ export function rewrite(files: { env: string; binary: string; readme: string }, 
     `  '${platform}': { integrity: '${p.integrity}', bytes: ${grouped(p.bytes)}, unpacked: ${grouped(p.unpacked)} },`;
   let env = once('src/env.ts', files.env, /export const CLAUDE_CODE_VERSION = '[^']*';/, `export const CLAUDE_CODE_VERSION = '${pin.version}';`);
   env = once('src/env.ts', env, /\/\*\* The Claude Code release this extension is built and tested against \([^)]*\)\. \*\//,
-    `/** The Claude Code release this extension is built and tested against (npm's \`latest\` tag on ${pin.date}). */`);
+    `/** The Claude Code release this extension is built and tested against (${pin.source} on ${pin.date}). */`);
   let binary = once('src/binary.ts', files.binary, /`@anthropic-ai\/claude-code-<platform>@[^`]*`/, `\`@anthropic-ai/claude-code-<platform>@${pin.version}\``);
   binary = once('src/binary.ts', binary, /^ {2}'linux-x64': \{ integrity: .*$/m, line('linux-x64', x64));
   binary = once('src/binary.ts', binary, /^ {2}'linux-arm64': \{ integrity: .*$/m, line('linux-arm64', arm));
@@ -130,21 +137,21 @@ async function get(url: string, max = 16 * 1024 * 1024): Promise<Buffer> {
 }
 
 /** The checked pin of `version`. */
-export async function pinOf(version: string, date: string): Promise<Pin> {
+export async function pinOf(version: string, date: string, source: string): Promise<Pin> {
   const manifest = await verifyManifest(await get(`${RELEASES}/${version}/manifest.json`), await get(`${RELEASES}/${version}/manifest.json.sig`), KEY_FILE);
-  if (manifest.version !== version) throw new Error(`The signed manifest is for ${manifest.version}, not ${version}`);
+  if (manifest.version !== version) throw new Mismatch(`The signed manifest is for ${manifest.version}, not ${version}`);
   const platforms: Pin['platforms'] = {};
   for (const platform of PLATFORMS) {
     const name = `@anthropic-ai/claude-code-${platform}`;
     const meta = JSON.parse((await get(`${REGISTRY}/${name}/${version}`)).toString('utf8'));
     const tarball = `${REGISTRY}/${name}/-/claude-code-${platform}-${version}.tgz`;
     // The extension downloads from this address (src/binary.ts); npm must name the same one.
-    if (meta.dist?.tarball !== tarball) throw new Error(`npm names ${meta.dist?.tarball} for ${name}@${version}, not ${tarball}`);
+    if (meta.dist?.tarball !== tarball) throw new Mismatch(`npm names ${meta.dist?.tarball} for ${name}@${version}, not ${tarball}`);
     const signed = manifest.platforms?.[platform];
-    if (!signed?.checksum || !signed?.size) throw new Error(`The signed manifest has no ${platform}`);
+    if (!signed?.checksum || !signed?.size) throw new Mismatch(`The signed manifest has no ${platform}`);
     platforms[platform] = checkPackage(await get(tarball, MAX_TGZ), meta.dist, signed);
   }
-  return { version, date, platforms };
+  return { version, date, source, platforms };
 }
 
 async function main() {
@@ -157,7 +164,8 @@ async function main() {
     process.stdout.write(`${JSON.stringify({ from: current, to: version, changed: false })}\n`);
     return;
   }
-  const pin = await pinOf(version, new Date().toISOString().slice(0, 10));
+  const source = VERSION.test(wanted) ? 'asked for by version' : `the \`${wanted}\` channel`;
+  const pin = await pinOf(version, new Date().toISOString().slice(0, 10), source);
   const out = rewrite({ env: readFileSync(files.env, 'utf8'), binary: readFileSync(files.binary, 'utf8'), readme: readFileSync(files.readme, 'utf8') }, pin);
   writeFileSync(files.env, out.env);
   writeFileSync(files.binary, out.binary);
@@ -166,7 +174,9 @@ async function main() {
 }
 
 if (import.meta.main) {
+  // A failure says on stdout whether the release did not match (a security signal) or could not be checked (an outage).
   main().catch((error) => {
+    process.stdout.write(`${JSON.stringify({ failed: error instanceof Mismatch ? 'mismatch' : 'unchecked', message: (error as Error).message })}\n`);
     process.stderr.write(`${(error as Error).message}\n`);
     process.exitCode = 1;
   });

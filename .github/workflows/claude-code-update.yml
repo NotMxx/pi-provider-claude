@@ -33,6 +33,7 @@ jobs:
       changed: ${{ steps.pin.outputs.changed }}
       version: ${{ steps.pin.outputs.version }}
       branch: ${{ steps.pin.outputs.branch }}
+      failed: ${{ steps.pin.outputs.failed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,7 +47,11 @@ jobs:
         env:
           WANTED: ${{ inputs.version || 'latest' }}
         run: |
-          result=$(node scripts/pin-claude-code.ts "$WANTED")
+          # A failure is told apart: the release does not match (mismatch) or could not be checked (unchecked).
+          if ! result=$(node scripts/pin-claude-code.ts "$WANTED"); then
+            echo "failed=$(node -p "JSON.parse(process.argv[1]).failed" "$result" 2>/dev/null || echo unchecked)" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           echo "$result"
           changed=$(node -p "JSON.parse(process.argv[1]).changed" "$result")
           version=$(node -p "JSON.parse(process.argv[1]).to" "$result")
@@ -114,7 +119,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.pin.outputs.version }}
-          STAGE: ${{ needs.pin.result == 'failure' && 'its signature or hashes could not be checked' || needs.check.result == 'failure' && 'it fails the checks' || 'it could not land on main' }}
+          # A release that does not match Anthropic's signature or npm's hashes is a security signal; an outage, or a
+          # failure before the check (setup, npm ci), is not.
+          STAGE: ${{ needs.pin.outputs.failed == 'mismatch' && 'it does not match Anthropic''s signature or npm''s hashes' || needs.pin.result == 'failure' && 'it could not be checked (network or setup)' || needs.check.result == 'failure' && 'it fails the checks' || 'it could not land on main' }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh label create claude-code-update --color D93F0B --description 'A Claude Code release the update workflow could not pin' 2>/dev/null || true
