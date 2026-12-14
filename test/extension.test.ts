@@ -493,6 +493,72 @@ test('web errors: a transient failure says it may be retried once, then not', as
     message: 'Claude Code exited with 3. Temporary: this may work if retried once. If it fails again, do not retry this tool; continue without web results or tell the user.' });
 });
 
+const USAGE = { input: 100, output: 20, cacheRead: 5, cacheWrite: 7, totalTokens: 132, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+
+test('a failed web call that Claude Code billed tokens for reports them to pi: an error result with the usage and the same error text', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'error-usage');
+  const pi = load(paths);
+  const out = await pi.callTool('claude_web_search', { query: 'q' });
+  assert.equal(out.isError, true, 'pi shows the model an error, and codemode scripts get a rejected call');
+  assert.deepEqual(out.content, [{ type: 'text', text: 'Claude Code failed (error_during_execution). Temporary: this may work if retried once. If it fails again, do not retry this tool; continue without web results or tell the user.' }]);
+  assert.deepEqual(out.usage, USAGE, 'pi counts the failed run in the session totals');
+  assert.deepEqual(out.details, {});
+
+  const fetched = await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  assert.equal(fetched.isError, true);
+  assert.match(fetched.content[0].text, /^Claude Code failed \(error_during_execution\)\. Temporary: this may work if retried once\./);
+  assert.deepEqual(fetched.usage, USAGE);
+
+  const limitPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(limitPaths, 'rejected-usage');
+  const limit = await load(limitPaths).callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  assert.equal(limit.isError, true);
+  assert.match(limit.content[0].text, /^Claude subscription usage limit reached \(5-hour window\); it resets at .* Temporary: wait until it resets\. Do not retry this tool before then; /);
+  assert.deepEqual(limit.usage, USAGE);
+
+  const memoryPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(memoryPaths, 'no-tool-usage');
+  const memory = await load(memoryPaths).callTool('claude_web_search', { query: 'q' });
+  assert.equal(memory.isError, true, 'an answer refused for not using the tool was still billed');
+  assert.match(memory.content[0].text, /^Claude Code answered without using WebSearch\. Temporary: /);
+  assert.deepEqual(memory.usage, USAGE);
+});
+
+test('a web call that never started, or whose run reported no usage, throws and carries no usage', async () => {
+  const failed = (call: Promise<unknown>) => call.then(() => assert.fail('expected the call to fail'), (e: Error & { usage?: unknown }) => { assert.equal(e.usage, undefined); return e; });
+  // Not installed.
+  assert.match((await failed(load(dataPaths(join(scratch('ppc-ext-'), 'data'))).callTool('claude_web_search', { query: 'q' }))).message, /is not installed/);
+  // Declined: the second call stops before Claude Code starts.
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  const pi = load(paths, { confirm: [false] });
+  await failed(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }));
+  fake.reset();
+  assert.match((await failed(pi.callTool('claude_web_search', { query: 'q' }))).message, /not accepted for this session/);
+  assert.equal(fake.ran(), false);
+  // Blocked after the first Extra Usage charge in strict.
+  const strictPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const strictFake = installWeb(strictPaths, 'billed');
+  strictSettings(strictPaths);
+  const strict = load(strictPaths);
+  await failed(strict.callTool('claude_web_fetch', { url: 'https://example.com/a' }));
+  strictFake.reset();
+  assert.match((await failed(strict.callTool('claude_web_search', { query: 'q' }))).message, BLOCKED);
+  assert.equal(strictFake.ran(), false);
+  // A run that failed without a result event reports no usage.
+  const crashPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(crashPaths, 'crash');
+  await failed(load(crashPaths).callTool('claude_web_search', { query: 'q' }));
+  // A cancelled call.
+  const hangPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(hangPaths, 'hang');
+  const controller = new AbortController();
+  const cancelled = failed(load(hangPaths).callTool('claude_web_search', { query: 'q' }, controller.signal));
+  setTimeout(() => controller.abort(), 300);
+  await cancelled;
+});
+
 test('web errors: Extra Usage declined with no UI (a background subagent) does not say to try again, before and after Claude Code starts', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const fake = installWeb(paths, 'billed');

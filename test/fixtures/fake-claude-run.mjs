@@ -53,6 +53,13 @@ process.stdin.on('end', () => {
   }
   if (mode === 'classified') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Third-party apps now draw from your extra usage.' });
   if (mode === 'limit') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
+  // A run that was billed its tokens and then failed: Claude Code reports the usage on the result event of an error too.
+  if (mode === 'error-usage') return out({ type: 'result', is_error: true, subtype: 'error_during_execution', result: 'something broke', usage });
+  if (mode === 'rejected-usage') {
+    rateLimit({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: 4102444800 });
+    return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached', usage });
+  }
+  if (mode === 'no-tool-usage') return out({ type: 'result', is_error: false, result: 'from memory', usage }); // answers without using the tool
   if (mode === 'error') return out({ type: 'result', is_error: true, subtype: 'error_during_execution', result: 'something broke' });
   if (mode === 'searched') {
     out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'WebSearch', input: {} }] } });
