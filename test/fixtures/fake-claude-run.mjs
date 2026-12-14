@@ -3,7 +3,7 @@
 // `record.json` next to itself, then behaves as the `mode` file next to itself says. Tests copy it into a scratch
 // folder, so each copy has its own record and mode.
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const here = import.meta.dirname;
@@ -11,6 +11,7 @@ let input = '';
 process.stdin.on('data', (d) => { input += d; });
 process.stdin.on('end', () => {
   writeFileSync(join(here, 'record.json'), JSON.stringify({ argv: process.argv.slice(2), env: process.env, cwd: process.cwd(), input }));
+  appendFileSync(join(here, 'starts.log'), '.'); // one mark per start, whatever the other runs record
   const mode = readFileSync(join(here, 'mode'), 'utf8');
   const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
   if (mode === 'hang') return setTimeout(() => {}, 60_000);

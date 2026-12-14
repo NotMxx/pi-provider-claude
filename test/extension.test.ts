@@ -73,7 +73,7 @@ function installWeb(paths: DataPaths, mode: string) {
   writeFileSync(binaryPath(paths), `#!/bin/sh\nif [ "$1" = --version ]; then echo "${CLAUDE_CODE_VERSION} (Claude Code)"; exit 0; fi\nexec "${process.execPath}" "${join(dir, 'claude.mjs')}" "$@"\n`, { mode: 0o700 });
   mkdirSync(paths.configDir, { recursive: true });
   writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
-  return { ran: () => existsSync(join(dir, 'record.json')), record: () => JSON.parse(readFileSync(join(dir, 'record.json'), 'utf8')), reset: () => rmSync(join(dir, 'record.json'), { force: true }) };
+  return { starts: () => (existsSync(join(dir, 'starts.log')) ? readFileSync(join(dir, 'starts.log'), 'utf8').length : 0), ran: () => existsSync(join(dir, 'record.json')), record: () => JSON.parse(readFileSync(join(dir, 'record.json'), 'utf8')), reset: () => rmSync(join(dir, 'record.json'), { force: true }) };
 }
 
 /** The scripted fake as the installed pinned binary, signed in, following `script`. */
@@ -367,6 +367,28 @@ test('extra usage, strict: after the first billed web call the session\'s later 
   await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), /extra usage: strict/);
   assert.equal(fake.ran(), true, 'another session starts Claude Code on its own');
   assert.equal(pi.shown.confirm.length, 0, 'strict never asks');
+});
+
+test('web calls: 10 parallel calls of both tools queue behind the cap (see web.test.ts) and all complete', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'search-results');
+  const pi = load(paths);
+  const results = await Promise.all(Array.from({ length: 10 }, (_, n) => (n % 2 ? pi.callTool('claude_web_search', { query: `q${n}` }) : pi.callTool('claude_web_fetch', { url: `https://example.com/${n}` }))));
+  assert.equal(results.length, 10);
+  assert.equal(fake.starts(), 10);
+});
+
+test('extra usage, strict: calls waiting in the queue when the session gets blocked fail with the block without starting Claude Code', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  strictSettings(paths);
+  const pi = load(paths);
+  // The first four start together and are billed; the other three wait, and by the time a slot frees the session is blocked.
+  const calls = Array.from({ length: 7 }, (_, n) => pi.callTool('claude_web_fetch', { url: `https://example.com/${n}` }).then(() => 'ok', (e: Error) => e.message));
+  const messages = await Promise.all(calls);
+  assert.equal(fake.starts(), 4, 'only the calls that had a slot started Claude Code');
+  for (const message of messages.slice(0, 4)) assert.match(message, /extra usage: strict/);
+  for (const message of messages.slice(4)) assert.match(message, BLOCKED);
 });
 
 test('extra usage, strict: the first billed turn blocks the session\'s web calls before Claude Code starts', async () => {

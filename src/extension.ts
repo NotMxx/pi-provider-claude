@@ -184,9 +184,8 @@ export function createExtension(options: ExtensionOptions = {}) {
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
     const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext));
-    const webOptions = (ctx: ExtensionContext, signal: AbortSignal | undefined): WebOptions => {
-      latest = ctx;
-      const session = ctx.sessionManager.getSessionId();
+    // Whether the session may start a web run now: it throws the stop (declined, or blocked after its first Extra Usage charge).
+    const checkWeb = (session: string) => {
       const current = readClaudeSettings(paths.data);
       // A stop before Claude Code starts is the same kind of error as one during the run.
       try {
@@ -195,7 +194,15 @@ export function createExtension(options: ExtensionOptions = {}) {
       } catch (error) {
         throw new ClaudeRunError('billing', (error as Error).message);
       }
-      return { signal, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
+      return current;
+    };
+    const webOptions = (ctx: ExtensionContext, signal: AbortSignal | undefined): WebOptions => {
+      latest = ctx;
+      const session = ctx.sessionManager.getSessionId();
+      const current = checkWeb(session);
+      // Calls past the cap of parallel web runs wait in a queue (web/limit.ts); one that waited is checked again as it
+      // leaves it, as the session may have been billed to Extra Usage or declined meanwhile.
+      return { signal, beforeStart: () => { checkWeb(session); }, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
     };
     // A failed call ends with what the model needs to know: permanent, waiting for a time, or worth one more try.
     const callWeb = async <T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> => {
