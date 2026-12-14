@@ -308,14 +308,14 @@ test('settings: Extra usage sets strict, ask or allow without touching the other
   assert.equal(readClaudeSettings(paths.data).extraUsage, 'ask', 'an unknown mode reads as the default');
 });
 
-test('settings: choosing the Extra usage mode it already has saves it but releases nothing', async () => {
+test('settings: choosing the Extra usage mode it already has saves it and clears declines, but is not a change of mode', async () => {
   const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
-  let changed = 0;
-  const deps = { ...fakeDeps().deps, extraUsageChanged: () => { changed++; } };
+  const calls: boolean[] = [];
+  const deps = { ...fakeDeps().deps, extraUsageChanged: (changed: boolean) => { calls.push(changed); } };
   // extra usage → ask (the default), extra usage → strict, extra usage → strict again, Done.
   const owner = fakeOwner([], [], [1, 1, 1, 0, 1, 0, 4]);
   assert.equal(await runCommand('claude-settings', '', owner, paths, deps), 0);
-  assert.equal(changed, 1, 'only the change from ask to strict releases');
+  assert.deepEqual(calls, [false, true, false], 'only the change from ask to strict is a change of mode');
   assert.equal(readClaudeSettings(paths.data).extraUsage, 'strict');
   assert.deepEqual(owner.printed, [
     `Extra usage: ${ASK}; it applies from the next Claude turn.`,

@@ -26,8 +26,11 @@ export interface CommandDeps {
   spawn?: typeof nodeSpawn;
   /** Accepts Extra Usage for one pi session (from `/claude-settings`), in memory only. */
   allowSession?: (session: string) => void;
-  /** The Extra Usage mode was changed to another one: past declines and blocks no longer hold. */
-  extraUsageChanged?: () => void;
+  /**
+   * An Extra Usage mode was chosen: past declines no longer hold, so ask asks again. `changed` is true when it is a
+   * different mode than before; only then do strict blocks end too.
+   */
+  extraUsageChanged?: (changed: boolean) => void;
   /** Shows or hides the web tools in the running session, after `/claude-settings` saved the setting. */
   webToolsChanged?: (on: boolean) => void;
   /** Declares the models' new context window to pi, after `/claude-settings` saved it. */
@@ -241,8 +244,8 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       }
       const mode = EXTRA_USAGE_MODES[options.indexOf(value)]!;
       await save(paths, { extraUsage: mode });
-      // Only a change of mode releases declines and blocks; choosing the one already in force leaves them.
-      if (mode !== current.extraUsage) deps.extraUsageChanged?.();
+      // Choosing a mode clears ask's past declines, so it asks again; strict blocks end only on a change of mode.
+      deps.extraUsageChanged?.(mode !== current.extraUsage);
       out.say(`Extra usage: ${EXTRA_USAGE[mode]}; it applies from the next Claude turn.`);
     } else if (picked === 2) {
       const value = await choose('Web tools', [WEB_TOOLS.on, WEB_TOOLS.off]);
