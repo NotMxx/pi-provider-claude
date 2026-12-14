@@ -44,9 +44,9 @@ Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11
 
 | Command | What it does |
 |---|---|
-| `/claude-login` | Downloads the pinned Claude Code after you say yes, then signs you in to your Claude subscription |
+| `/claude-login` | Downloads the pinned Claude Code after you say yes, then signs you in to your Claude subscription; when you are already signed in (after an update), it only downloads and keeps the sign-in |
 | `/claude-logout` | Signs out and removes the extension's Claude Code login |
-| `/claude-status` | Shows Claude Code's version, whether you are signed in, the settings and the data folder |
+| `/claude-status` | Shows Claude Code's version (and the previous one turns use until the new one is downloaded), whether you are signed in, the settings and the data folder |
 | `/claude-settings` | A menu of the settings with their values: Claude Code context (default off), Extra usage (default ask), Web tools (default on) and Context window (default 400K) |
 
 In `/claude-settings`, choose a setting, then its value: it is saved and the menu comes back with the new value, until Done or Escape. Extra usage also offers allow-session, which accepts Extra Usage for the current pi session only and saves nothing. Context and Extra usage apply from the next Claude turn, the web tools and the context window at once. Without a UI (print mode), `/claude-settings` prints the settings.
@@ -128,7 +128,7 @@ The pin follows Claude Code's `latest` channel, its own default. Every 6 hours t
 2. Each npm package matches the integrity npm publishes, and the binary inside is the one the signed manifest names.
 3. Every check of CI passes on the new pin, `npm run conformance` on the real new binary included.
 
-Then the pin lands on main, and `gentle-shell update` (or `pi update`) brings it to you; the extension asks before it downloads the new binary. When a release fails a step, nothing lands and the workflow opens an issue. `npm run pin-claude-code [latest|stable|<version>]` runs steps 1 and 2 locally and writes the pin; it never pins a release older than the current one.
+Then the pin lands on main, and `gentle-shell update` (or `pi update`) brings it to you. Your turns keep running on the Claude Code you have until you accept the new one: the next session asks once (in pi's UI) whether to download it, keeping your sign-in, and `/claude-login` downloads it too. The previous binary is removed once the new one is in place. When a release fails a step, nothing lands and the workflow opens an issue. `npm run pin-claude-code [latest|stable|<version>]` runs steps 1 and 2 locally and writes the pin; it never pins a release older than the current one.
 
 ## Tests
 

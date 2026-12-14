@@ -5,9 +5,9 @@ import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSyn
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { normalizeContext, type AssistantMessageEvent, type Message, type Provider } from '@earendil-works/pi-ai';
-import { binaryPath, claudePlatform, PINNED } from '../src/binary.ts';
+import { binaryPath, claudePlatform, DownloadDeclined, PINNED } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';
-import { createExtension, ownerOf } from '../src/extension.ts';
+import { createExtension, ownerOf, type ExtensionOptions } from '../src/extension.ts';
 import { EXTRA_USAGE_WARNING } from '../src/provider/provider.ts';
 import { scratch } from './fixtures/scratch.ts';
 
@@ -18,7 +18,7 @@ const FAKE_RUN = join(import.meta.dirname, 'fixtures', 'fake-claude-run.mjs');
 const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'];
 
 /** A fake pi API recording registrations, and a UI context recording what the extension shows and asks. */
-function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = []) {
+function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary']) {
   const providers: Provider[] = [];
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
@@ -54,7 +54,7 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
     setActiveTools: (names: string[]) => { active.splice(0, active.length, ...names); activeSets.push([...names]); },
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
-  createExtension({ paths })(pi);
+  createExtension({ paths, ensureBinary })(pi);
   const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   /** Runs a registered tool as pi's agent loop would. */
   const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
@@ -127,6 +127,71 @@ test('a turn without the binary ends with an error telling the owner to run /cla
   assert.equal(r.msg.stopReason, 'error');
   assert.equal(r.msg.errorMessage, `Claude Code ${CLAUDE_CODE_VERSION} is not installed for pi-provider-claude. Run /claude-login: it asks before downloading it (about ${Math.round(Math.max(...Object.values(PINNED).map((p) => p.bytes!)) / (1024 * 1024))} MB) and then signs you in to your Claude subscription.`);
   assert.equal(existsSync(paths.binDir), false);
+});
+
+/** The scripted fake as the binary a former pin left (`version`), signed in; the pin itself is not downloaded. */
+function installPrevious(paths: DataPaths, version: string, script: unknown[]) {
+  mkdirSync(join(paths.binDir, version), { recursive: true });
+  writeFileSync(join(paths.binDir, version, 'claude'), `#!/bin/sh\nif [ "$1" = --version ]; then echo "${version} (Claude Code)"; exit 0; fi\nexec "${process.execPath}" "${FAKE}" "$@"\n`, { mode: 0o700 });
+  mkdirSync(paths.configDir, { recursive: true });
+  writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
+  writeFileSync(join(paths.configDir, 'script.json'), JSON.stringify(script));
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 100));
+
+test('after a new pin, turns keep using the previous Claude Code until the owner downloads the new one', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installPrevious(paths, '2.1.300', [{ steps: [{ text: 'Still here.' }] }]);
+  const pi = load(paths);
+  const r = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.deepEqual(r.msg.content, [{ type: 'text', text: 'Still here.' }], r.msg.errorMessage);
+  await pi.emit('session_shutdown');
+});
+
+test('a session start offers the new Claude Code to a signed-in owner once; a yes downloads it and keeps the sign-in', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installPrevious(paths, '2.1.300', []);
+  const downloads: unknown[] = [];
+  const pi = load(paths, { confirm: [true] }, [], async (_p, options) => {
+    downloads.push(options);
+    if (options?.confirm && !(await options.confirm(`Claude Code ${CLAUDE_CODE_VERSION} needs a one-time download of about 148 MB (291 MB on disk). Download it now? (y/n)`))) throw new Error('declined');
+    options?.say?.(`Claude Code ${CLAUDE_CODE_VERSION} is ready.`);
+    return binaryPath(paths);
+  });
+  await pi.emit('session_start');
+  await settle();
+  assert.deepEqual(pi.shown.confirm, [['Claude Code update', `Claude Code ${CLAUDE_CODE_VERSION} needs a one-time download of about 148 MB (291 MB on disk). Download it now? Until then pi keeps using Claude Code 2.1.300; your sign-in is kept.`]]);
+  assert.equal(downloads.length, 1);
+  assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} is ready.`, 'info']);
+  await pi.emit('session_start');
+  await settle();
+  assert.equal(pi.shown.confirm.length, 1, 'asked once per pi');
+});
+
+test('a no at session start downloads nothing and is not asked again in this pi; without a UI or a sign-in nothing is asked', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installPrevious(paths, '2.1.300', []);
+  const pi = load(paths, { confirm: [false] }, [], async (_p, options) => {
+    if (options?.confirm && !(await options.confirm('Download it now? (y/n)'))) throw new DownloadDeclined();
+    throw new Error('no download expected');
+  });
+  await pi.emit('session_start');
+  await settle();
+  assert.equal(pi.shown.confirm.length, 1);
+  assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} was not downloaded; pi keeps using 2.1.300. /claude-login downloads it.`, 'info']);
+  await pi.emit('session_start');
+  await settle();
+  assert.equal(pi.shown.confirm.length, 1);
+
+  const headless = load(paths, {}, [], async () => { throw new Error('no download expected'); });
+  headless.ctx.hasUI = false;
+  await headless.emit('session_start');
+  rmSync(paths.configDir, { recursive: true, force: true });
+  const signedOut = load(paths, {}, [], async () => { throw new Error('no download expected'); });
+  await signedOut.emit('session_start');
+  await settle();
+  assert.deepEqual([headless.shown.confirm, signedOut.shown.confirm], [[], []]);
 });
 
 test('a turn with the binary but no sign-in tells the owner to run /claude-login', async () => {

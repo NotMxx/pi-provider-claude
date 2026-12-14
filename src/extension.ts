@@ -1,13 +1,15 @@
 // The pi extension: registers the `claude-subscription` provider, the `claude_web_search` and `claude_web_fetch` tools and
 // the `/claude-*` commands. Nothing starts when it loads: the warm Claude Code processes start with the first turn and
 // close with the session, a web tool runs one Claude Code process per call, and the pinned binary is downloaded only
-// from `/claude-login`, after the owner says yes.
+// after the owner says yes: from `/claude-login`, or when a session starts after an update moved the pin (turns keep
+// running on the previous binary until then).
 import { createProvider, type Provider, type SimpleStreamOptions, type Usage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { signInState } from './account.ts';
 import { declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
-import { installedBinary, PINNED } from './binary.ts';
+import { basename, dirname } from 'node:path';
+import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, PINNED, previousBinary } from './binary.ts';
 import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
 import { claudeModels } from './models.ts';
@@ -20,14 +22,19 @@ import { webRequests, type WebOptions } from './web/web.ts';
 export interface ExtensionOptions {
   /** The data folder's paths (default: `dataPaths()`, read when the extension loads). */
   paths?: DataPaths;
+  /** The download of the pin offered at session start (default: the checked npm download); tests replace it. */
+  ensureBinary?: typeof nodeEnsureBinary;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
 const largest = Math.max(...Object.values(PINNED).map((pin) => pin.bytes ?? 0));
 
-/** What a turn says when the binary or the sign-in is missing: it never downloads on its own. */
+/**
+ * The binary a turn runs: the pin, or the one a former pin left while the owner has not downloaded the new one yet. When
+ * neither is there, or the sign-in is missing, it says what to do: it never downloads on its own.
+ */
 async function usableBinary(paths: DataPaths): Promise<string> {
-  const bin = await installedBinary(paths);
+  const bin = (await installedBinary(paths)) ?? (await previousBinary(paths));
   if (!bin) {
     throw new Error(`Claude Code ${CLAUDE_CODE_VERSION} is not installed for pi-provider-claude. Run /claude-login: it asks before ` +
       `downloading it (about ${mb(largest)} MB) and then signs you in to your Claude subscription.`);
@@ -63,6 +70,29 @@ export function createExtension(options: ExtensionOptions = {}) {
     const remember = (_event: unknown, ctx: ExtensionContext) => { latest = ctx; };
     pi.on('session_start', remember);
     pi.on('agent_start', remember);
+
+    // After an update moved the pin: a signed-in owner is offered the new binary once per pi, and turns run on the
+    // previous one until then. Not awaited, so the session starts while the question is open.
+    let offered = false;
+    pi.on('session_start', (_event, ctx) => {
+      if (offered || !ctx.hasUI) return;
+      void (async () => {
+        if (signInState(paths) !== true || (await installedBinary(paths))) return;
+        const previous = await previousBinary(paths);
+        if (!previous || offered) return;
+        offered = true;
+        const version = basename(dirname(previous));
+        try {
+          await (options.ensureBinary ?? nodeEnsureBinary)(paths, {
+            say: (text) => ctx.ui.notify(text, 'info'),
+            confirm: (question) => ctx.ui.confirm('Claude Code update', `${question.replace(/\s*\(y\/n\)$/, '')} Until then pi keeps using Claude Code ${version}; your sign-in is kept.`),
+          });
+        } catch (error) {
+          ctx.ui.notify(error instanceof DownloadDeclined ? `Claude Code ${CLAUDE_CODE_VERSION} was not downloaded; pi keeps using ${version}. /claude-login downloads it.`
+            : `Claude Code ${CLAUDE_CODE_VERSION} could not be downloaded (${(error as Error).message}); pi keeps using ${version}.`, error instanceof DownloadDeclined ? 'info' : 'warning');
+        }
+      })().catch(() => { /* a replaced session's context */ });
+    });
 
     // The web tools setting of `/claude-settings`: whether the model sees them. Only this extension's own tools are shown or hidden.
     const showWebTools = (on: boolean) => {

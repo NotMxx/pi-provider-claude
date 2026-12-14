@@ -107,6 +107,31 @@ test('login asks before the download, forwards the sign-in with its URL, asks fo
   assert.ok(existsSync(join(paths.configDir, '.credentials.json')));
 });
 
+test('login when already signed in downloads the pin and keeps the sign-in, without running the sign-in again', async () => {
+  const paths = scratch();
+  signIn(paths);
+  const owner = fakeOwner([], [true]);
+  const fake = fakeDeps();
+  assert.equal(await runCommand('claude-login', '', owner, paths, fake.deps), 0);
+  assert.deepEqual(fake.spawned, [], 'no sign-in ran');
+  assert.deepEqual(owner.asked, []);
+  assert.deepEqual(owner.printed, [
+    `Downloading Claude Code ${CLAUDE_CODE_VERSION} (linux-x64)…`,
+    'You are signed in to your Claude subscription; the sign-in is kept. To sign in with another account, run /claude-logout first.',
+  ]);
+  assert.ok(existsSync(binaryPath(paths)));
+});
+
+test('status names the previous Claude Code that turns use until the pin is downloaded', async () => {
+  const paths = scratch();
+  signIn(paths);
+  mkdirSync(join(paths.binDir, '2.1.300'), { recursive: true });
+  writeFileSync(join(paths.binDir, '2.1.300', 'claude'), fakeClaudeSource('2.1.300'), { mode: 0o700 });
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-status', '', owner, paths), 0);
+  assert.match(owner.printed[0]!, new RegExp(`^Claude Code ${CLAUDE_CODE_VERSION.replace(/\./g, '\\.')}: not downloaded yet; turns use 2\\.1\\.300 until /claude-login downloads it\n`));
+});
+
 test('login asks before downloading Claude Code with its size, and a no cancels it with nothing downloaded', async () => {
   const paths = scratch();
   const owner = fakeOwner([], [false]);
