@@ -33,7 +33,7 @@ import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { openTrace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
 import { inspectContext, keepContext, notesOf, pruneContext, touchContext } from './context.ts';
-import { TOOL_PREFIX, fingerprint, sessionFile, systemKey, systemReminder, toAnthropic, toolId, type Message } from './history.ts';
+import { TOOL_PREFIX, fingerprint, sessionFile, systemKey, systemReminder, toAnthropic, toAnthropicWithIds, toolId, type Message } from './history.ts';
 
 export { ASK_QUESTION, EXTRA_USAGE_WARNING, type ExtraUsageHooks } from '../billing.ts';
 
@@ -208,8 +208,10 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     let proc: Pooled | undefined;
     let tr = noTrace;
     const startedAt = Date.now();
+    // What the API reported about the response that the trace records (see `cacheMissReason`).
+    const reported: { cacheMissReason?: string } = {};
     // The end of the turn is recorded after anything else it does, and never fails it: with the trace off nothing is computed.
-    const traceEnd = () => { if (tr === noTrace) return; try { tr('turn-end', usageFields(output, proc, startedAt)); } catch { /* the trace only observes */ } };
+    const traceEnd = () => { if (tr === noTrace) return; try { tr('turn-end', usageFields(output, proc, startedAt, reported.cacheMissReason)); } catch { /* the trace only observes */ } };
     try {
       if (closed) throw new Error(`${PROVIDER_ID} provider is closed`);
       if (model.provider !== PROVIDER_ID) throw new Error(`this extension serves ${PROVIDER_ID}, not ${model.provider}`);
@@ -260,7 +262,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         // The newest user message goes in live, as in a warm process; a history that ends in tool results is
         // continued with an empty trigger, the only way Claude Code takes them.
         const last = conversation.at(-1);
-        const history = toAnthropic(last?.role === 'user' ? conversation.slice(0, -1) : conversation, { thinkingModel: effort ? model.id : undefined });
+        const converted = toAnthropicWithIds(last?.role === 'user' ? conversation.slice(0, -1) : conversation, { thinkingModel: effort ? model.id : undefined });
+        const history = converted.messages;
         const live = last?.role === 'user' ? toAnthropic([last])[0]?.content ?? [] : [];
         await payload(live, history);
         // Claude Code's context notes go back where the process that added them had them; a process that has none to
@@ -274,7 +277,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         proc = Object.assign(new ClaudeProcess({
           claudePath, env: claudeEnv(paths, maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens) } : {}, { ...process.env, ...opts.env }),
           model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, tools, effort, cwd, runDir,
-          session: history.length ? sessionFile(history, cwd, model.id, context) : undefined,
+          session: history.length ? sessionFile(history, cwd, model.id, context, converted.ids) : undefined,
         }), {
           configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: system.keys, reminded: 0,
           contextKey: tools.length ? conversationKey : undefined,
@@ -310,7 +313,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       proc.seen = fps;
       // The request is set up: Claude Code has the input.
       stream.push({ type: 'start', partial: output });
-      await consume(proc, model, output, stream, opts, current, sessionKey);
+      await consume(proc, model, output, stream, opts, current, sessionKey, reported);
       proc.seen.push(fingerprint(output as unknown as Message));
       if (proc.contextKey !== undefined) {
         if (proc.capture) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.capture, notesOf(proc.transcript()));
@@ -442,7 +445,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
 
   /** Reads one API response from the process and streams it into `output` as pi-ai's events. */
   async function consume(proc: Pooled, model: Model<string>, output: AssistantMessage, stream: AssistantMessageEventStream,
-    opts: SimpleStreamOptions, current: ClaudeSettings, session: string): Promise<void> {
+    opts: SimpleStreamOptions, current: ClaudeSettings, session: string, reported: { cacheMissReason?: string }): Promise<void> {
     const signal = opts.signal;
     // Anthropic block index → the block in `output.content`; a tool call keeps its arguments' JSON text.
     const open = new Map<number, { index: number; json?: string }>();
@@ -516,6 +519,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         if (ev.type === 'message_start') {
           if (ev.message?.id) output.responseId = String(ev.message.id);
           if (ev.message?.model && ev.message.model !== model.id) output.responseModel = String(ev.message.model);
+          reported.cacheMissReason = cacheMissReason(ev.message?.diagnostics) ?? reported.cacheMissReason;
           applyUsage(usage, ev.message?.usage);
           total();
         } else if (ev.type === 'content_block_start') {
@@ -571,6 +575,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           }
         } else if (ev.type === 'message_delta') {
           if (ev.delta?.stop_reason) output.rawStopReason = String(ev.delta.stop_reason);
+          reported.cacheMissReason = cacheMissReason(ev.diagnostics) ?? reported.cacheMissReason;
           applyUsage(usage, ev.usage);
           total();
         } else if (ev.type === 'message_stop') {
@@ -615,13 +620,25 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
  * What a turn ended with, for the trace: the cache usage and the stop reason. It never throws, whatever the usage holds:
  * a counter that is not a number is `null`.
  */
-export function usageFields(output: AssistantMessage, proc: Pooled | undefined, startedAt: number) {
+export function usageFields(output: AssistantMessage, proc: Pooled | undefined, startedAt: number, cacheMissReason?: string) {
   const count = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : null;
   const usage: Partial<AssistantMessage['usage']> = output?.usage ?? {};
   return {
     process: proc && String(proc.sessionId).slice(0, 8), input: count(usage.input), output: count(usage.output),
     cacheRead: count(usage.cacheRead), cacheWrite: count(usage.cacheWrite), stopReason: output?.stopReason, ms: Date.now() - startedAt,
+    ...(cacheMissReason !== undefined ? { cacheMissReason } : {}),
   };
+}
+
+/**
+ * Why the API says the prompt cache missed, from the `diagnostics` of a response (`{ cache_miss_reason: { type } }`, as
+ * Claude Code passes it on). The trace keeps only an enumerated value: lowercase letters and underscores, 64 characters
+ * at most; anything else (it is not ours to say what it holds) is dropped.
+ */
+export function cacheMissReason(diagnostics: unknown): string | undefined {
+  const reason = (diagnostics as { cache_miss_reason?: unknown } | null | undefined)?.cache_miss_reason;
+  const type = typeof reason === 'string' ? reason : (reason as { type?: unknown } | null | undefined)?.type;
+  return typeof type === 'string' && /^[a-z_]{1,64}$/.test(type) ? type : undefined;
 }
 
 /** Anthropic's usage counters, as pi-ai counts them; Claude Code reports cumulative values on each event. */

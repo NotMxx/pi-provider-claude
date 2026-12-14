@@ -188,6 +188,19 @@ test('a new process (after a restart) gets the whole conversation as a native se
   } finally { await env.service.close(); }
 });
 
+test('a resumed session writes each answer under its real response id, msg_pi_<index> when it has none or the id repeats', async () => {
+  const env = setup([{ steps: [{ text: 'Done.' }] }]);
+  try {
+    const answer = (text: string, responseId?: string): Message => ({ role: 'assistant', api: 'claude-code-process', provider: PROVIDER_ID, model: 'claude-haiku-5-5', stopReason: 'stop',
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: 'text', text }], timestamp: 1, ...(responseId ? { responseId } : {}) } as Message);
+    const messages = [user('one'), answer('a', 'msg_01REAL_ONE'), user('two'), answer('b'), user('three'), answer('c', 'msg_01REAL_ONE'), user('four')];
+    assert.deepEqual((await step(env, messages)).msg.content, [{ type: 'text', text: 'Done.' }]);
+    const session = env.log().find((l) => l.kind === 'spawn').resume.trim().split('\n').map((l: string) => JSON.parse(l));
+    assert.deepEqual(session.filter((e: any) => e.type === 'assistant').map((e: any) => e.message.id), ['msg_01REAL_ONE', 'msg_pi_3', 'msg_pi_5']);
+  } finally { await env.service.close(); }
+});
+
 test('a process after a restart gets Claude Code\'s context where the first process had it; the recorded sessions are removed', async () => {
   const env = setup([{ steps: [{ text: 'Hi.' }, { text: 'Again.' }] }]);
   const recorded = () => { try { return readdirSync(join(env.paths.configDir, 'projects', '-fake')); } catch { return []; } };

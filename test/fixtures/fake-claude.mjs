@@ -5,7 +5,8 @@
 // The extension passes only a few variables through, so the fake finds its files in CLAUDE_CONFIG_DIR, which it always gets.
 // `script.json` there: an array of { match?: string, steps: Step[] }. The first entry whose `match` appears in the
 // system prompt is used; its position is kept in `script.json.<entry>.pos`, so it continues across processes.
-// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs? }
+// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs?, diagnostics? }
+// `diagnostics` goes out on the message as the API reports it (`{ cache_miss_reason: { type } }`), for Claude Code to pass on.
 // `overage` marks the response as drawn from usage credits (Extra Usage) with `isUsingOverage` (a plan window used up);
 // `overageInUse` marks it the way Anthropic reports third-party Extra Usage billing (`overageInUse`, `rateLimitType: overage`).
 // The billing state goes out as a `rate_limit_event` after the message ends, and only when it changed, as Claude Code does.
@@ -70,7 +71,7 @@ async function respond() {
     ? { status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false }
     : { status: 'allowed', isUsingOverage: step.overage === true };
   if (step.resetsAt !== undefined) info.resetsAt = step.resetsAt; // when the plan window resets (seconds since the epoch)
-  out({ type: 'stream_event', event: { type: 'message_start', message: { id, model, usage: { ...usage, output_tokens: 1 } } } });
+  out({ type: 'stream_event', event: { type: 'message_start', message: { id, model, usage: { ...usage, output_tokens: 1 }, ...(step.diagnostics !== undefined ? { diagnostics: step.diagnostics } : {}) } } });
   let index = 0;
   if (step.thinking) {
     out({ type: 'stream_event', event: { type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '' } } });

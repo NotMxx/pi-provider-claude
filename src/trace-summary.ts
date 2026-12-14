@@ -8,7 +8,8 @@ export const BREAK_FLOOR = 20_000;
 const LISTED = 20;
 
 export interface NewProcess { t: string; process: string; reasons: string[] }
-export interface CacheBreak { t: string; tokens: number; reasons: string[] }
+/** `cacheMissReason`: what the API itself said about the miss, when it said anything. */
+export interface CacheBreak { t: string; tokens: number; reasons: string[]; cacheMissReason?: string }
 
 export interface TraceSummary {
   turns: number;
@@ -71,7 +72,8 @@ export function summarizeTrace(text: string): TraceSummary {
         summary.cacheRead += read;
         summary.cacheWrite += written;
         if (written > BREAK_FLOOR && written > read) {
-          summary.breaks.push({ t, tokens: written, reasons: [...turn.skips, ...(turn.decision ? [`${turn.decision}${missNote(turn)}`] : [])] });
+          summary.breaks.push({ t, tokens: written, reasons: [...turn.skips, ...(turn.decision ? [`${turn.decision}${missNote(turn)}`] : [])],
+            ...(typeof e.cacheMissReason === 'string' && /^[a-z_]{1,64}$/.test(e.cacheMissReason) ? { cacheMissReason: e.cacheMissReason } : {}) });
           summary.tokensLost += written;
         }
         break;
@@ -103,7 +105,8 @@ export function formatTraceSummary(s: TraceSummary, file: string): string {
     ...more(s.newProcesses),
     `Cache breaks (more than ${count(BREAK_FLOOR)} tokens written, and more than read): ` +
       (s.breaks.length ? `${s.breaks.length}, ${count(s.tokensLost)} tokens rewritten` : 'none'),
-    ...s.breaks.slice(0, LISTED).map((b) => `  ${b.t}  ${count(b.tokens)} tokens  ${b.reasons.join('; ') || 'no reason recorded'}`),
+    ...s.breaks.slice(0, LISTED).map((b) => `  ${b.t}  ${count(b.tokens)} tokens  ${b.reasons.join('; ') || 'no reason recorded'}`
+      + (b.cacheMissReason ? `  (API cache miss reason: ${b.cacheMissReason})` : '')),
     ...more(s.breaks),
     `Process ends: ${Object.entries(s.ends).map(([cause, n]) => `${cause} ${n}`).join(', ') || 'none'}`,
     ...(s.malformed ? [`${s.malformed} line${s.malformed === 1 ? '' : 's'} could not be read and ${s.malformed === 1 ? 'was' : 'were'} ignored.`] : []),

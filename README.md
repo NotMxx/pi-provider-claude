@@ -138,12 +138,12 @@ When prompt-cache reads drop and a conversation is written to the cache again, t
   - `turn`: the pi session, model, effort, `maxTokens`, Claude Code context, tool count and hash, system prompt hash and message count.
   - `skip`: a warm process that was considered and not continued, with the reason (`busy`, `other-session`, `config-change` naming what changed, `history-prefix-mismatch` with the index of the first different message, `system-prompt-changed`, `new-input-not-continuable`, …).
   - `decision`: `continued-tool-results`, `continued-user-input` or `new-process`; a new process says whether Claude Code's kept context notes were reused and, if not, why (`contextMiss`).
-  - `turn-end`: input, output, `cacheRead` and `cacheWrite` tokens, the stop reason and the turn's time.
+  - `turn-end`: input, output, `cacheRead` and `cacheWrite` tokens, the stop reason and the turn's time, and `cacheMissReason` when the API reported why the prompt cache missed (`diagnostics.cache_miss_reason`, for example `previous_message_not_found`; kept only as lowercase letters and underscores, 64 characters at most, and absent when not reported).
   - `process-end`: why a process ended (`idle-timeout`, `pool-eviction`, `error`, `abort`, `exit` with its code or signal, …).
   - `truncated`: the file was cut at its size limit (see below).
 - **Where:** `trace/<pi session id>.jsonl` in the data folder (`no-session.jsonl` when there is no session), `0600` in a `0700` folder.
 - **Retention:** files not written for 7 days are deleted when the extension starts and at most once an hour after; a file stops growing past 5 MB, with one final `truncated` event, and later events are dropped. `/claude-logout` removes the whole folder.
-- **Reading it:** `/claude-trace` summarizes the current session's file (in print mode too, as text): the turns, the cache read and written, each new process with its reason, the cache breaks and the process ends by cause. A cache break is a turn that wrote more than 20,000 tokens to the cache and more than it read; the tokens rewritten are the cache written by those turns. With no file it says how to turn the trace on, or that there are no turns yet.
+- **Reading it:** `/claude-trace` summarizes the current session's file (in print mode too, as text): the turns, the cache read and written, each new process with its reason, the cache breaks and the process ends by cause. A cache break is a turn that wrote more than 20,000 tokens to the cache and more than it read; the tokens rewritten are the cache written by those turns. Each break shows the API's own cache miss reason next to it when it reported one. With no file it says how to turn the trace on, or that there are no turns yet.
 
 For example, a break found by `/claude-trace`:
 

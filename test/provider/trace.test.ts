@@ -138,6 +138,27 @@ test('a turn records its settings, tools and hashes, whether it continued with t
   } finally { await env.service.close(); }
 });
 
+test('turn-end records the API\'s cache miss reason as a bounded enumerated string, and nothing when it is not reported or is not one', async () => {
+  const miss = (cache_miss_reason: unknown) => ({ diagnostics: { cache_miss_reason } });
+  const env = setup([{ steps: [
+    { text: 'a', ...miss({ type: 'previous_message_not_found' }) }, { text: 'b' }, { text: 'c', ...miss({ type: MARKER }) },
+    { text: 'd', ...miss({ type: 'x'.repeat(65) }) }, { text: 'e', ...miss({ type: 'a'.repeat(64) }) }, { text: 'f', ...miss({ type: 7 }) }, { text: 'g', ...miss('Not enumerated: free text') },
+  ] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [];
+    for (const text of ['1', '2', '3', '4', '5', '6', '7']) {
+      messages.push(user(text));
+      messages.push((await step(env, messages)).msg as Message);
+    }
+    const ends = named(env.trace(), 'turn-end');
+    assert.deepEqual(ends.map((e) => e.cacheMissReason), ['previous_message_not_found', undefined, undefined, undefined, 'a'.repeat(64), undefined, undefined]);
+    assert.equal('cacheMissReason' in ends[1], false, 'absent, not null, when nothing was reported');
+    const text = readFileSync(env.file(), 'utf8');
+    assert.ok(!text.includes(MARKER) && !text.includes('free text'), 'a value that is not an enumerated reason is not written');
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1);
+  } finally { await env.service.close(); }
+});
+
 test('user messages after tool results start a new process, and the reason and the old process end are recorded', async () => {
   const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Done.' }] }], { settings: () => settings() });
   try {
