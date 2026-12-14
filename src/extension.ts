@@ -20,6 +20,7 @@ import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from '.
 import { formatResults } from './web/prompts.ts';
 import { forModel } from './web/errors.ts';
 import { ClaudeRunError, claudeRunner } from './web/run.ts';
+import type { Limiter } from './web/limit.ts';
 import { webRequests, type WebOptions } from './web/web.ts';
 
 export interface ExtensionOptions {
@@ -34,6 +35,8 @@ export interface ExtensionOptions {
   gentleConfigHome?: string | null;
   /** The clock for the end of a strict session block (default `Date.now`); tests replace it. */
   now?: () => number;
+  /** The limiter of parallel web runs (default: the process's shared one); tests pass a fresh one. */
+  limiter?: Limiter;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
@@ -183,7 +186,7 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
-    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext));
+    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext), options.limiter);
     // Whether the session may start a web run now: it throws the stop (declined, or blocked after its first Extra Usage charge).
     const checkWeb = (session: string) => {
       const current = readClaudeSettings(paths.data);
@@ -199,10 +202,11 @@ export function createExtension(options: ExtensionOptions = {}) {
     const webOptions = (ctx: ExtensionContext, signal: AbortSignal | undefined): WebOptions => {
       latest = ctx;
       const session = ctx.sessionManager.getSessionId();
-      const current = checkWeb(session);
+      let current = checkWeb(session);
       // Calls past the cap of parallel web runs wait in a queue (web/limit.ts); one that waited is checked again as it
-      // leaves it, as the session may have been billed to Extra Usage or declined meanwhile.
-      return { signal, beforeStart: () => { checkWeb(session); }, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
+      // leaves it, as the session may have been billed to Extra Usage or declined meanwhile, and the guard of its run uses
+      // the settings read then (the mode may have changed while it waited), not those of when it queued.
+      return { signal, beforeStart: () => { current = checkWeb(session); }, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
     };
     // One web call, as the tool's result. `usage` is the Haiku turn the call made: pi counts it in the footer and session totals.
     // A failed call ends with what the model needs to know: permanent, waiting for a time, or worth one more try. A run that

@@ -26,7 +26,7 @@ export interface CommandDeps {
   spawn?: typeof nodeSpawn;
   /** Accepts Extra Usage for one pi session (from `/claude-settings`), in memory only. */
   allowSession?: (session: string) => void;
-  /** The Extra Usage mode was changed: past declines no longer hold. */
+  /** The Extra Usage mode was changed to another one: past declines and blocks no longer hold. */
   extraUsageChanged?: () => void;
   /** Shows or hides the web tools in the running session, after `/claude-settings` saved the setting. */
   webToolsChanged?: (on: boolean) => void;
@@ -241,7 +241,8 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       }
       const mode = EXTRA_USAGE_MODES[options.indexOf(value)]!;
       await save(paths, { extraUsage: mode });
-      deps.extraUsageChanged?.();
+      // Only a change of mode releases declines and blocks; choosing the one already in force leaves them.
+      if (mode !== current.extraUsage) deps.extraUsageChanged?.();
       out.say(`Extra usage: ${EXTRA_USAGE[mode]}; it applies from the next Claude turn.`);
     } else if (picked === 2) {
       const value = await choose('Web tools', [WEB_TOOLS.on, WEB_TOOLS.off]);
