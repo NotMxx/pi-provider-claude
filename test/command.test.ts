@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { binaryPath, DownloadDeclined, ensureBinary } from '../src/binary.ts';
-import { COMMANDS, printable, runCommand } from '../src/command.ts';
+import { COMMANDS, printable, runCommand, SIGN_IN_AGAIN } from '../src/command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, type DataPaths } from '../src/env.ts';
 import { readClaudeSettings } from '../src/settings.ts';
 import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
@@ -110,16 +110,39 @@ test('login asks before the download, forwards the sign-in with its URL, asks fo
 test('login when already signed in downloads the pin and keeps the sign-in, without running the sign-in again', async () => {
   const paths = scratch();
   signIn(paths);
-  const owner = fakeOwner([], [true]);
+  const owner = fakeOwner([], [true, false]);
   const fake = fakeDeps();
   assert.equal(await runCommand('claude-login', '', owner, paths, fake.deps), 0);
   assert.deepEqual(fake.spawned, [], 'no sign-in ran');
   assert.deepEqual(owner.asked, []);
+  assert.deepEqual(owner.confirmed, ['Download it now? (y/n)', SIGN_IN_AGAIN]);
   assert.deepEqual(owner.printed, [
     `Downloading Claude Code ${CLAUDE_CODE_VERSION} (linux-x64)…`,
     'You are signed in to your Claude subscription; the sign-in is kept. To sign in with another account, run /claude-logout first.',
   ]);
   assert.ok(existsSync(binaryPath(paths)));
+});
+
+test('login when signed in signs in again if the owner says so (a sign-in Anthropic revoked looks the same here)', async () => {
+  const paths = scratch();
+  signIn(paths);
+  const owner = fakeOwner(['good-code'], [true, true]);
+  const fake = fakeDeps();
+  assert.equal(await runCommand('claude-login', '', owner, paths, fake.deps), 0);
+  assert.deepEqual(owner.confirmed, ['Download it now? (y/n)', SIGN_IN_AGAIN]);
+  assert.deepEqual(fake.spawned.map((c) => c.args), [['auth', 'login']]);
+});
+
+test('login with a sign-in that has expired signs in again without asking', async () => {
+  const paths = scratch();
+  mkdirSync(paths.configDir, { recursive: true });
+  const past = Date.now() - 1000;
+  writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt: past, refreshTokenExpiresAt: past } }));
+  const owner = fakeOwner(['good-code'], [true]);
+  const fake = fakeDeps();
+  assert.equal(await runCommand('claude-login', '', owner, paths, fake.deps), 0);
+  assert.deepEqual(owner.confirmed, ['Download it now? (y/n)'], 'no question about signing in again');
+  assert.deepEqual(fake.spawned.map((c) => c.args), [['auth', 'login']]);
 });
 
 test('status names the previous Claude Code that turns use until the pin is downloaded', async () => {

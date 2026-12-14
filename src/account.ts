@@ -13,6 +13,16 @@ export function signedIn(paths: DataPaths): boolean {
   return signInState(paths) === true;
 }
 
+/** Whether the sign-in has run out: its refresh token's expiry (Claude Code's `refreshTokenExpiresAt`, ms) is past. */
+export function signInExpired(paths: DataPaths, now = Date.now()): boolean {
+  try {
+    const oauth = JSON.parse(readFileSync(join(paths.configDir, '.credentials.json'), 'utf8'))?.claudeAiOauth;
+    return typeof oauth?.refreshTokenExpiresAt === 'number' && oauth.refreshTokenExpiresAt < now;
+  } catch {
+    return false;
+  }
+}
+
 /** The sign-in, or `unknown` when the file is there but cannot be read or understood. */
 export function signInState(paths: DataPaths): boolean | 'unknown' {
   let text: string;
