@@ -1,13 +1,14 @@
 // The commands against the fake binary; nothing signs in or downloads the real Claude Code.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { binaryPath, DownloadDeclined, ensureBinary } from '../src/binary.ts';
 import { COMMANDS, printable, runCommand, SIGN_IN_AGAIN } from '../src/command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, type DataPaths } from '../src/env.ts';
 import { readClaudeSettings } from '../src/settings.ts';
+import { openTrace, traceFileName } from '../src/trace.ts';
 import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
 import { scratch as tempDir } from './fixtures/scratch.ts';
 
@@ -227,6 +228,21 @@ test('logout without the binary removes the config folder without running anythi
   assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
 });
 
+test('S5: logout also removes the trace folder, and the printed text is the same as before', async () => {
+  const paths = scratch();
+  signIn(paths);
+  mkdirSync(paths.traceDir, { recursive: true });
+  writeFileSync(join(paths.traceDir, 's.jsonl'), '{"event":"turn"}\n');
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-logout', '', owner, paths, fakeDeps().deps), 0);
+  assert.ok(!existsSync(paths.traceDir), 'traces name sessions and models: they go with the sign-in');
+  assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
+  const alone = scratch();
+  mkdirSync(alone.traceDir, { recursive: true });
+  assert.equal(await runCommand('claude-logout', '', fakeOwner(), alone, fakeDeps().deps), 0, 'with no login either');
+  assert.ok(!existsSync(alone.traceDir));
+});
+
 test('status shows the version, the sign-in, the settings (defaults: context off, extra usage ask) and the data folder', async () => {
   const paths = scratch();
   const owner = fakeOwner();
@@ -401,12 +417,12 @@ test('settings without a UI prints the settings and asks nothing', async () => {
   ]);
 });
 
-test('the commands are login, logout, status and settings', () => {
-  assert.deepEqual(Object.keys(COMMANDS), ['claude-login', 'claude-logout', 'claude-status', 'claude-settings']);
+test('the commands are login, logout, status, settings and trace', () => {
+  assert.deepEqual(Object.keys(COMMANDS), ['claude-login', 'claude-logout', 'claude-status', 'claude-settings', 'claude-trace']);
 });
 
 test('wrong arguments print the command\'s usage and return 2', async () => {
-  for (const [name, args] of [['claude-login', 'now'], ['claude-status', 'x'], ['claude-settings', 'web off']] as const) {
+  for (const [name, args] of [['claude-login', 'now'], ['claude-status', 'x'], ['claude-settings', 'web off'], ['claude-trace', 'all']] as const) {
     const owner = fakeOwner();
     assert.equal(await runCommand(name, args, owner, scratch(), fakeDeps().deps), 2);
     const { args: usage, text } = COMMANDS[name];
@@ -418,4 +434,86 @@ test('printable strips escapes and control characters and splits long text', () 
   assert.deepEqual(printable('\x1b[31mred\x1b[0m\r\n\x1b]0;title\x07ok​\tx\x00'), ['red\nok\tx']);
   const parts = printable('a'.repeat(20_000));
   assert.deepEqual(parts.map((p) => p.length), [8000, 8000, 4000]);
+});
+
+// ---- T2: /claude-trace and the Trace setting surviving other saves.
+
+const NO_TRACE_ON = 'The trace is off, so nothing was recorded for this session. Turn on Trace in /claude-settings, or set PI_PROVIDER_CLAUDE_TRACE=1, and run a turn; then run /claude-trace again.';
+
+/** Writes a session's trace through the trace module itself, as the provider does. */
+function recordTurns(paths: DataPaths, session: string | undefined) {
+  const at = openTrace(paths, () => ({ ...readClaudeSettings(paths.data), trace: true }), {}).at(session);
+  at('turn', { session, model: 'claude-opus-5-5', messages: 3 });
+  at('decision', { decision: 'new-process', process: 'aaaaaaaa', contextReused: false, contextMiss: 'other-day' });
+  at('turn-end', { process: 'aaaaaaaa', input: 1, output: 2, cacheRead: 0, cacheWrite: 61_000, stopReason: 'stop', ms: 5 });
+  at('turn', { session, model: 'claude-opus-5-5', messages: 5 });
+  at('decision', { decision: 'continued-user-input', process: 'aaaaaaaa' });
+  at('turn-end', { process: 'aaaaaaaa', input: 1, output: 2, cacheRead: 61_000, cacheWrite: 400, stopReason: 'stop', ms: 5 });
+  at('process-end', { process: 'aaaaaaaa', cause: 'idle-timeout', code: null, signal: null });
+}
+
+test('S4: /claude-trace summarizes the current session\'s trace file, with a UI, and shows the file path', async () => {
+  const paths = scratch();
+  recordTurns(paths, 'sess-1');
+  recordTurns(paths, 'other-session'); // another session's file is not read
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-trace', '', owner, paths, {}, 'sess-1'), 0);
+  assert.equal(owner.printed.length, 1);
+  const [text] = owner.printed as [string];
+  const file = join(paths.traceDir, traceFileName('sess-1'));
+  assert.match(text, new RegExp(`^Claude trace of this pi session: ${file}\\nTurns: 2\\nCache: 61,000 tokens read, 61,400 written\\nNew processes: 1\\n`));
+  assert.match(text, /aaaaaaaa  no warm process \(context notes: other-day\)\n/);
+  assert.match(text, /Cache breaks \(more than 20,000 tokens written, and more than read\): 1, 61,000 tokens rewritten\n  \S+  61,000 tokens  new-process \(context notes: other-day\)\n/);
+  assert.match(text, /\nProcess ends: idle-timeout 1$/);
+  assert.doesNotMatch(text, /claude-opus-5-5|sess-1\b(?!\.jsonl)/, 'metadata only: no model or session text beyond the file name');
+  assert.deepEqual(owner.menus, [], 'nothing is asked');
+});
+
+test('S4: without a UI /claude-trace prints the same text; with no session it reads no-session.jsonl', async () => {
+  const paths = scratch();
+  recordTurns(paths, undefined);
+  const withUi = fakeOwner();
+  const { choose: _, ...noUi } = fakeOwner();
+  assert.equal(await runCommand('claude-trace', '', withUi, paths), 0);
+  assert.equal(await runCommand('claude-trace', '', noUi, paths), 0);
+  assert.deepEqual(noUi.printed, withUi.printed);
+  assert.match(noUi.printed[0]!, /no-session\.jsonl\nTurns: 2\n/);
+});
+
+test('S4: with no trace file /claude-trace says how to turn the trace on when it is off, and that there are no turns yet when it is on', async () => {
+  const paths = scratch();
+  const off = fakeOwner();
+  assert.equal(await runCommand('claude-trace', '', off, paths, { env: {} }, 's'), 0);
+  assert.deepEqual(off.printed, [NO_TRACE_ON]);
+  assert.ok(!existsSync(paths.traceDir), 'reading writes nothing');
+  mkdirSync(paths.data, { recursive: true });
+  writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ trace: true }));
+  const bySetting = fakeOwner();
+  await runCommand('claude-trace', '', bySetting, paths, { env: {} }, 's');
+  const none = `The trace is on, but this session has no turns yet (${join(paths.traceDir, 's.jsonl')}). Run a turn, then /claude-trace again.`;
+  assert.deepEqual(bySetting.printed, [none]);
+  const other = scratch();
+  const byEnv = fakeOwner();
+  await runCommand('claude-trace', '', byEnv, other, { env: { PI_PROVIDER_CLAUDE_TRACE: '1' } }, 's');
+  assert.deepEqual(byEnv.printed, [`The trace is on, but this session has no turns yet (${join(other.traceDir, 's.jsonl')}). Run a turn, then /claude-trace again.`]);
+});
+
+test('S4/S5: a truncated trace is reported, and unreadable lines are counted', async () => {
+  const paths = scratch();
+  mkdirSync(paths.traceDir, { recursive: true });
+  writeFileSync(join(paths.traceDir, 's.jsonl'), '{"t":"2026-12-14T06:00:00.000Z","event":"turn"}\nnot json\n{"t":"2026-12-14T06:00:01.000Z","event":"truncated","maxBytes":5242880}\n');
+  const owner = fakeOwner();
+  await runCommand('claude-trace', '', owner, paths, { env: {} }, 's');
+  assert.match(owner.printed[0]!, /The trace was truncated: the file reached its size limit/);
+  assert.match(owner.printed[0]!, /\n1 line could not be read and was ignored\.$/);
+});
+
+test('R3-003: Trace stays on in settings.json when another setting is changed in /claude-settings', async () => {
+  const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
+  // Trace → on, Done; then, in a later menu, Web tools → off, Context window → 1M, Extra usage → strict, Context → on, Done.
+  assert.equal(await runCommand('claude-settings', '', fakeOwner([], [], [4, 0, 5]), paths, fakeDeps().deps), 0);
+  assert.equal(readClaudeSettings(paths.data).trace, true);
+  assert.equal(await runCommand('claude-settings', '', fakeOwner([], [], [2, 1, 3, 1, 1, 0, 0, 0, 5]), paths, fakeDeps().deps), 0);
+  assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: true, extraUsage: 'strict', webTools: false, contextWindow: '1m', trace: true });
+  assert.equal(JSON.parse(readFileSync(join(paths.data, 'settings.json'), 'utf8')).trace, true, 'as saved on disk');
 });

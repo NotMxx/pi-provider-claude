@@ -108,7 +108,7 @@ test('the extension registers the claude-subscription provider with the plugin\'
     assert.deepEqual(m.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 'a subscription, not per-token billing');
     assert.equal(m.promptCache, undefined, 'no cache warming requests on the plan');
   }
-  assert.deepEqual([...pi.commands.keys()], ['claude-login', 'claude-logout', 'claude-status', 'claude-settings']);
+  assert.deepEqual([...pi.commands.keys()], ['claude-login', 'claude-logout', 'claude-status', 'claude-settings', 'claude-trace']);
   assert.deepEqual([...pi.tools.keys()], ['claude_web_search', 'claude_web_fetch']);
   assert.deepEqual([...pi.handlers.keys()].sort(), ['agent_start', 'session_shutdown', 'session_start']);
   assert.equal(existsSync(paths.data), false, 'loading writes nothing');
@@ -838,4 +838,22 @@ test('gentle shell: with a config home the web tools are still hidden and shown 
   assert.deepEqual(next.active, ['read']);
   await pi.commands.get('claude-settings').handler('', pi.ctx);
   assert.deepEqual(pi.active, ['read', 'web_search', 'claude_web_search', 'claude_web_fetch']);
+});
+
+test('S4: /claude-trace is registered and summarizes the trace the provider wrote for the current session, and no other', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  mkdirSync(paths.data, { recursive: true });
+  writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ trace: true }));
+  const pi = load(paths);
+  await turn(pi.providers[0]!, [user('Hi')], 'session-1');
+  await pi.commands.get('claude-trace').handler('', pi.ctx);
+  assert.equal(pi.shown.notify.length, 1);
+  const [text, level] = pi.shown.notify[0]!;
+  assert.equal(level, 'info');
+  assert.match(text, new RegExp(`^Claude trace of this pi session: ${join(paths.traceDir, 'session-1.jsonl')}\\nTurns: 1\\n`));
+  assert.match(text, /New processes: 1\n  \S+  \S{8}  no warm process/);
+  pi.setSession('session-2');
+  await pi.commands.get('claude-trace').handler('', pi.ctx);
+  assert.match(pi.shown.notify[1]![0], /^The trace is on, but this session has no turns yet \(.*session-2\.jsonl\)/);
 });
