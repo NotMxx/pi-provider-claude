@@ -1,7 +1,8 @@
 // One Claude Code run for the web tools, from sottile-plugin-claude's `src/web/run.ts`: the pinned binary, signed in with
 // the owner's subscription in the extension's own config folder, answers one prompt with only the tools named
 // (`WebSearch`, `WebFetch`, or none), in a private throwaway folder under `tmpDir`, and is stopped at the time cap.
-// Nothing else of Claude Code is on: no settings, MCP servers, memory, skills, session file or account email.
+// Nothing else of Claude Code is on: no settings, MCP servers, memory, skills or session file, and with the Claude Code
+// context setting off, no account email.
 //
 // Unlike Sottile's, it reads Claude Code's events as they come, so a request billed to Extra Usage reaches the same
 // usage-credit guard as a conversation turn (see billing.ts) while it runs, and a refusal stops it at once.
@@ -63,8 +64,12 @@ export function toUsage(u: ResultUsage): Usage {
   return { ...usage, totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
-/** A runner on the extension's Claude Code; `binary` gives its path, or throws why it cannot (it never downloads). */
-export function claudeRunner(paths: DataPaths, binary: () => Promise<string>): RunClaude {
+/**
+ * A runner on the extension's Claude Code; `binary` gives its path, or throws why it cannot (it never downloads).
+ * `claudeCodeContext` is the setting of that name: off, the account email is removed from the shared config first, as
+ * a conversation's process does; on, it is left for the conversations that keep Claude Code's context.
+ */
+export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false): RunClaude {
   return async (run) => {
     let file: string;
     try {
@@ -77,7 +82,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>): R
       '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--no-chrome',
       '--model', run.model, '--system-prompt', run.system];
     const env = claudeEnv(paths);
-    hideAccountEmail(paths.configDir);
+    if (!claudeCodeContext()) hideAccountEmail(paths.configDir);
     await mkdir(paths.tmpDir, { recursive: true, mode: 0o700 });
     const cwd = await mkdtemp(join(paths.tmpDir, 'web-')); // mode 0700
     const events: Event[] = [];

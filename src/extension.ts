@@ -159,7 +159,7 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
-    const web = webRequests(claudeRunner(paths, () => usableBinary(paths)));
+    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext));
     const webOptions = (ctx: ExtensionContext, signal: AbortSignal | undefined): WebOptions => {
       latest = ctx;
       const session = ctx.sessionManager.getSessionId();
