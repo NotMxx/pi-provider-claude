@@ -8,6 +8,7 @@
 // Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse? }
 // `overage` marks the response as drawn from usage credits (Extra Usage) with `isUsingOverage` (a plan window used up);
 // `overageInUse` marks it the way Anthropic reports third-party Extra Usage billing (`overageInUse`, `rateLimitType: overage`).
+// The billing state goes out as a `rate_limit_event` after the message ends, and only when it changed, as Claude Code does.
 // `limit` is a rate_limit_info sent with status `rejected`, followed by an error result, as when the plan limit is reached.
 // An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports.
 // `log.jsonl` there: JSON lines of what happened.
@@ -47,6 +48,9 @@ const listTools = async () => { tools = (await mcp('tools/list', {})).result.too
 // Like Claude Code, MCP servers are connected before the first turn runs.
 let started;
 let msgN = 0;
+// The billing state last reported by this process.
+let lastInfo;
+
 async function respond() {
   const step = nextStep();
   if (step.crash) { process.stderr.write(typeof step.crash === 'string' ? step.crash : 'fake crash: something broke\n'); process.exit(3); }
@@ -62,7 +66,6 @@ async function respond() {
     // As Claude Code reports Anthropic's third-party Extra Usage billing: the header's overageInUse, isUsingOverage false.
     ? { status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false }
     : { status: 'allowed', isUsingOverage: step.overage === true };
-  out({ type: 'rate_limit_event', rate_limit_info: info });
   out({ type: 'stream_event', event: { type: 'message_start', message: { id, model, usage: { ...usage, output_tokens: 1 } } } });
   let index = 0;
   if (step.thinking) {
@@ -94,6 +97,8 @@ async function respond() {
   const stop = calls.length ? 'tool_use' : (step.stop ?? 'end_turn');
   out({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: stop }, usage: { output_tokens: usage.output_tokens } } });
   out({ type: 'stream_event', event: { type: 'message_stop' } });
+  // As Claude Code 2.1.346 does: the billing state after the message has ended, and only when it changed.
+  if (JSON.stringify(info) !== lastInfo) { out({ type: 'rate_limit_event', rate_limit_info: info }); lastInfo = JSON.stringify(info); }
   if (!calls.length) { out({ type: 'result', subtype: 'success', is_error: false, result: step.text ?? '' }); return; }
   // Like Claude Code: one MCP call at a time, in order, then the model continues on its own.
   for (const c of calls) {

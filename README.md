@@ -87,10 +87,10 @@ The system prompt is the start of every request, so changing it loses the prompt
 
 ## The Extra Usage brake
 
-Anthropic can bill a request to Extra Usage (usage credits) instead of your plan: when a plan window is used up and Extra Usage is on, or when it classifies the request as third-party app usage. Claude Code reports this on each response, and the extension acts on it by the `extraUsage` mode:
+Anthropic can bill a request to Extra Usage (usage credits) instead of your plan: when a plan window is used up and Extra Usage is on, or when it classifies the request as third-party app usage. Claude Code reports the billing just after a response ends, and only when it changes; the extension checks it before pi sees the answer or runs its tools, and treats every later response of the same Claude Code process as billed the same way until it reports otherwise. It acts by the `extraUsage` mode:
 
 - `ask` (default): pi warns you and asks whether to continue on Extra Usage. A yes holds for that pi session only, kept in memory: a new session or a restart asks again. A no, or no way to ask (print mode), stops the turn; allow-session in `/claude-settings` then accepts it for the current session.
-- `strict`: the turn stops with an error, every time.
+- `strict`: the turn stops with an error, every time, and its tool calls are not run, so no further request goes out.
 - `allow`: the turn goes on, with a warning notification every time.
 
 The web tools follow the same mode, and share the session's answer: a no to one stops the other's later requests too.

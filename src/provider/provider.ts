@@ -117,7 +117,18 @@ const isAlive = (pid: number) => {
  * system messages it has been given (its prompt, then those sent as reminders; `systemKey` each) and the characters of
  * reminders sent to it.
  */
-type Pooled = ClaudeProcess & { configKey: string; session?: string; oneShot: boolean; system: string[]; reminded: number };
+/**
+ * A warm process. `overage` is the billing state it last reported: Claude Code reports the state only when it changes,
+ * so a process billed to Extra Usage stays so for the next responses until it reports otherwise.
+ */
+type Pooled = ClaudeProcess & { configKey: string; session?: string; oneShot: boolean; system: string[]; reminded: number; overage?: boolean };
+
+/**
+ * How long a turn waits after its message ends for Claude Code's billing report, which follows the message within a
+ * millisecond (2.1.346). A turn that ends with a result stops waiting there; one that calls pi's tools has nothing else
+ * coming (Claude Code asked for the tools before the message ended and waits for pi), so it waits this long.
+ */
+const BILLING_WAIT_MS = 100;
 type SystemState = { messages: Message[]; keys: string[] };
 type Want = { model: string; effort?: string; tools: McpTool[] };
 
@@ -322,7 +333,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   }
 
   /** Reads one API response from the process and streams it into `output` as pi-ai's events. */
-  async function consume(proc: ClaudeProcess, model: Model<string>, output: AssistantMessage, stream: AssistantMessageEventStream,
+  async function consume(proc: Pooled, model: Model<string>, output: AssistantMessage, stream: AssistantMessageEventStream,
     opts: SimpleStreamOptions, current: ClaudeSettings, session: string): Promise<void> {
     const signal = opts.signal;
     // Anthropic block index → the block in `output.content`; a tool call keeps its arguments' JSON text.
@@ -334,6 +345,41 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
       // The models cost 0 (a subscription), so this stays 0 unless the owner gives them a price in models.json.
       calculateCost(model, usage);
+    };
+    // Whether this response was put to the Extra Usage guard; a response is guarded once.
+    let guarded = false;
+    const guard = async () => {
+      if (guarded) return;
+      guarded = true;
+      await guardExtraUsage(options.extraUsage ?? {}, current, session, signal);
+      signal?.throwIfAborted();
+    };
+    const billing = async (info: RateLimitInfo) => {
+      proc.overage = billedToExtraUsage(info);
+      if (proc.overage) await guard();
+      limit = info.status === 'rejected' ? info : undefined;
+    };
+    /**
+     * After the message: Claude Code reports a change of billing state just after a message ends (2.1.346), then sends
+     * the result, or waits for pi's tools. A billed answer is stopped here, before pi runs its tools, and the guard also
+     * holds for a response billed like the one before it, which Claude Code does not report again.
+     */
+    const settle = async () => {
+      const wait = AbortSignal.timeout(BILLING_WAIT_MS);
+      for (;;) {
+        let e: any;
+        try {
+          e = await proc.next(signal ? AbortSignal.any([signal, wait]) : wait);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          break;
+        }
+        if (e === undefined || e.type === 'exit') break;
+        await opts.onProviderStreamEvent?.(e, model);
+        if (e.type === 'result') break;
+        if (e.type === 'rate_limit_event') await billing(e.rate_limit_info ?? {});
+      }
+      if (proc.overage) await guard();
     };
     const onAbort = () => { void proc.stop(); };
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -353,12 +399,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           throw new Error(`claude: ${text}`);
         }
         if (e.type === 'rate_limit_event') {
-          const info: RateLimitInfo = e.rate_limit_info ?? {};
-          if (billedToExtraUsage(info)) {
-            await guardExtraUsage(options.extraUsage ?? {}, current, session, signal);
-            signal?.throwIfAborted();
-          }
-          limit = info.status === 'rejected' ? info : undefined;
+          await billing(e.rate_limit_info ?? {});
           continue;
         }
         if (e.type !== 'stream_event') continue;
@@ -429,6 +470,13 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           if (raw === 'refusal') throw new Error('The model refused to complete the request');
           if (raw === 'sensitive') throw new Error('Provider stopped with: sensitive');
           if (!['end_turn', 'pause_turn', 'stop_sequence', 'tool_use', 'max_tokens'].includes(String(raw))) throw new Error(`Unhandled stop reason: ${raw}`);
+          try {
+            await settle();
+          } catch (error) {
+            // Nothing of a stopped answer is passed on: its tool calls must not run.
+            output.content = [];
+            throw error;
+          }
           output.stopReason = raw === 'tool_use' ? 'toolUse' : raw === 'max_tokens' ? 'length' : 'stop';
           return;
         }
