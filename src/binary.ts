@@ -3,7 +3,7 @@
 // reader, checked to report the pin, then moved into place. Nothing half-written is ever left behind.
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { chmod, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -96,6 +96,28 @@ export async function installedBinary(paths: DataPaths): Promise<string | undefi
   const bin = binaryPath(paths);
   if (!existsSync(bin)) return undefined;
   return (await checkedVersion(paths, bin)) === CLAUDE_CODE_VERSION ? bin : undefined;
+}
+
+/**
+ * The binary a former pin left behind, while the pin is not downloaded yet: the newest version folder older than the pin
+ * whose binary reports that version. A plugin update moves the pin, and turns keep running on this one until the
+ * owner accepts the new download, which then removes it.
+ */
+export async function previousBinary(paths: DataPaths): Promise<string | undefined> {
+  let names: string[];
+  try {
+    names = readdirSync(paths.binDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch {
+    return undefined;
+  }
+  const byNumber = (a: string, b: string) => a.localeCompare(b, 'en', { numeric: true });
+  // Only older than the pin: a pin moved back from a bad release does not keep running it.
+  const versions = names.filter((n) => /^\d+\.\d+\.\d+$/.test(n) && byNumber(n, CLAUDE_CODE_VERSION) < 0).sort((a, b) => byNumber(b, a));
+  for (const version of versions) {
+    const bin = join(paths.binDir, version, 'claude');
+    if (existsSync(bin) && (await checkedVersion(paths, bin)) === version) return bin;
+  }
+  return undefined;
 }
 
 /** The owner said no to the download. */

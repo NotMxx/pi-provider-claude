@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { binaryPath, DownloadDeclined, claudePlatform, ensureBinary, installedBinary, PINNED } from '../src/binary.ts';
+import { binaryPath, DownloadDeclined, claudePlatform, ensureBinary, installedBinary, PINNED, previousBinary } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths } from '../src/env.ts';
 import { fakeClaudeSource, fakePackage, tar } from './fixtures/tarball.ts';
 import { gzipSync } from 'node:zlib';
@@ -100,6 +100,25 @@ test('a binary that already answered with the pinned version is not run again un
   writeFileSync(binaryPath(paths), `#!/bin/sh\necho x >> '${runs}'\necho "${CLAUDE_CODE_VERSION} (Claude Code)"\n`, { mode: 0o700 });
   for (let i = 0; i < 3; i++) await ensureBinary(paths, { fetch: stubFetch(Buffer.alloc(0)).fetch, platform: 'linux-x64' });
   assert.equal(readFileSync(runs, 'utf8'), 'x\n');
+});
+
+test('previousBinary finds the newest version a former pin left behind, only when its binary reports that version', async () => {
+  const paths = scratch();
+  assert.equal(await previousBinary(paths), undefined);
+  const place = (folder: string, reports = folder) => {
+    mkdirSync(join(paths.binDir, folder), { recursive: true });
+    writeFileSync(join(paths.binDir, folder, 'claude'), fakeClaudeSource(reports), { mode: 0o700 });
+  };
+  place('2.1.300');
+  place('2.1.332');
+  place('2.1.333', '9.9.9');
+  place('not-a-version');
+  assert.equal(await previousBinary(paths), join(paths.binDir, '2.1.332', 'claude'));
+  place(CLAUDE_CODE_VERSION);
+  assert.equal(await previousBinary(paths), join(paths.binDir, '2.1.332', 'claude'), 'the pin itself is not a previous binary');
+  // A pin moved back from a bad release must not keep running it.
+  place('99.0.0');
+  assert.equal(await previousBinary(paths), join(paths.binDir, '2.1.332', 'claude'), 'a version newer than the pin is not a previous binary');
 });
 
 test('ensureBinary keeps a good binary without fetching', async () => {

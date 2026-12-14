@@ -5,8 +5,9 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
+import { basename, dirname } from 'node:path';
 import { signedIn } from './account.ts';
-import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary } from './binary.ts';
+import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary, previousBinary } from './binary.ts';
 import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
 import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode } from './settings.ts';
 
@@ -35,7 +36,7 @@ export interface CommandDeps {
 
 /** The commands with what they take, as pi lists them. */
 export const COMMANDS = {
-  'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription' },
+  'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription, unless already signed in' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
   'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools and the context window' },
@@ -149,6 +150,11 @@ async function login(paths: DataPaths, out: ReturnType<typeof speaker>, deps: Co
   } catch (error) {
     out.say(error instanceof DownloadDeclined ? 'Sign-in cancelled; nothing was downloaded.' : (error as Error).message);
     return 1;
+  }
+  // After an update only the binary is new: the sign-in in the extension's folder still holds.
+  if (signedIn(paths)) {
+    out.say('You are signed in to your Claude subscription; the sign-in is kept. To sign in with another account, run /claude-logout first.');
+    return 0;
   }
   await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
   let cancelled = false;
@@ -264,7 +270,9 @@ export async function runCommand(name: CommandName, argText: string, owner: Owne
   else if (name === 'claude-logout' && args.length === 0) exit = await logout(paths, out, deps);
   else if (name === 'claude-status' && args.length === 0) {
     const downloaded = existsSync(binaryPath(paths));
-    out.say(`Claude Code ${CLAUDE_CODE_VERSION}: ${downloaded ? 'downloaded' : 'not downloaded yet'}\nSigned in: ${signedIn(paths) ? 'yes' : 'no'}\n` +
+    const previous = downloaded ? undefined : await previousBinary(paths);
+    const state = downloaded ? 'downloaded' : previous ? `not downloaded yet; turns use ${basename(dirname(previous))} until /claude-login downloads it` : 'not downloaded yet';
+    out.say(`Claude Code ${CLAUDE_CODE_VERSION}: ${state}\nSigned in: ${signedIn(paths) ? 'yes' : 'no'}\n` +
       `${settingsText(readClaudeSettings(paths.data))}\nData: ${paths.data}`);
     exit = 0;
   } else if (name === 'claude-settings' && args.length === 0) {
