@@ -8,10 +8,12 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { Type } from 'typebox';
 import { signInState } from './account.ts';
 import { declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
+import { homedir } from 'node:os';
 import { basename, dirname } from 'node:path';
 import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, PINNED, previousBinary } from './binary.ts';
 import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
+import { gentleConfigHome, syncOverlay } from './gentle-shell.ts';
 import { claudeModels } from './models.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
@@ -24,6 +26,11 @@ export interface ExtensionOptions {
   paths?: DataPaths;
   /** The download of the pin offered at session start (default: the checked npm download); tests replace it. */
   ensureBinary?: typeof nodeEnsureBinary;
+  /**
+   * gentle-pi's config home, where the extension keeps its tool overlay drop-in for Gentle Shell subagents (default: where
+   * gentle-pi looks, from the environment; `null` writes none). Tests pass a scratch folder or `null`.
+   */
+  gentleConfigHome?: string | null;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
@@ -104,6 +111,14 @@ export function createExtension(options: ExtensionOptions = {}) {
     // A session starts with them hidden when they are off. When on, it is left alone, so a session started without them
     // (pi --tools) stays so.
     pi.on('session_start', () => { if (!readClaudeSettings(paths.data).webTools) showWebTools(false); });
+
+    // Gentle Shell subagents get the web tools through a drop-in in gentle-pi's config home, present while the setting is on.
+    // gentle-pi reads it each time it discovers agents, so a subagent started afterwards has the tools.
+    const syncGentleShell = (on: boolean) => {
+      const home = options.gentleConfigHome === undefined ? gentleConfigHome(process.env, homedir()) : options.gentleConfigHome;
+      if (home !== null) syncOverlay(home, on);
+    };
+    pi.on('session_start', () => syncGentleShell(readClaudeSettings(paths.data).webTools));
 
     // The usage-credit guard's side in pi, one for the provider and the web tools: a session's yes or no holds for both.
     const extraUsage: ExtraUsageHooks = {
@@ -206,7 +221,7 @@ export function createExtension(options: ExtensionOptions = {}) {
         description: COMMANDS[name].text,
         handler: async (args, ctx) => {
           latest = ctx;
-          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear(), webToolsChanged: showWebTools, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
+          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear(), webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
         },
       });
     }

@@ -40,6 +40,24 @@ Checked with Gentle Shell 4.7.0 on pi 1.5.2 and with its main branch (2026-11-11
 - A reached plan limit says "usage limit", which Gentle Shell reads as quota and may answer with its fallback model. The 5-hour and weekly limits cover every model of the subscription, so point fallback chains at another provider; only a per-model limit (such as the weekly Opus one) is worth a fallback within `claude-subscription`.
 - A subagent has no UI, so it cannot answer the Extra Usage question. In `ask` mode a subagent turn billed to Extra Usage fails (Gentle Shell treats it as quota and may fall back), unless the parent has a UI or the mode is `allow`. Once a session declines, its later turns stop before reaching Claude Code, on any model, so a fallback is not billed again; allow-session or a new mode in `/claude-settings` clears it.
 
+### Web tools for `gentle-ai-explore`
+
+A subagent only gets the tools its agent file lists, and `gentle-ai-explore` lists `pi-web-access` tools instead of this extension's. So the extension adds ours with gentle-pi's per-agent tool overlay: it writes the drop-in `agent-overlays.d/pi-provider-claude.json` in gentle-pi's config home (`~/.gentle-shell/gentle-ai` for the standalone launcher, `<prefix>/config/gentle-ai` in a bundled Gentle Shell, `$GENTLE_PI_CONFIG_HOME` or `~/.pi/gentle-ai` otherwise), with exactly:
+
+```json
+{
+  "gentle-ai-explore": {
+    "add": ["claude_web_search", "claude_web_fetch"]
+  }
+}
+```
+
+- It only adds these two tools to `gentle-ai-explore`: no other agent, no other tool, and the agent's own tools stay (`add` is merged into its list, never written to the agent file).
+- It is written when a session starts and when the Web tools setting turns on, only if the config home already exists (the extension never creates it, so without Gentle Shell nothing is written), and only when its content changes. Other files in `agent-overlays.d/`, `tools.json` and the agent files are never touched. A file system error is ignored.
+- gentle-pi reads the overlay each time it discovers agents (every `run`, with no cache), so a subagent started after the file is written has the tools, including one started in the same session. A subagent that is already running keeps the tools it started with.
+- To opt out, turn Web tools off in `/claude-settings`: the extension removes the drop-in (the tools would be hidden anyway). Or delete the file (a session start writes it again while Web tools is on), or override it with a `remove` in your own `tools.json`: `{"gentle-ai-explore": {"remove": ["claude_web_search", "claude_web_fetch"]}}`, which wins over the drop-in.
+- Each call is a Haiku turn on your plan, as in any session. The Extra Usage question (`ask` mode) cannot be answered by a background subagent, which treats it as declined, and a yes given in the parent session does not carry over to its children. Set Extra usage to `allow` if subagents should not depend on it.
+
 ## Commands
 
 | Command | What it does |

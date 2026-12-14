@@ -1,7 +1,7 @@
 // The extension as pi loads it, with a fake `pi` that records what is registered and a fake UI context. The binary is
 // the scripted fake behind a wrapper that answers `--version` with the pin; nothing downloads or signs in for real.
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { normalizeContext, type AssistantMessageEvent, type Message, type Provider } from '@earendil-works/pi-ai';
@@ -18,7 +18,7 @@ const FAKE_RUN = join(import.meta.dirname, 'fixtures', 'fake-claude-run.mjs');
 const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'];
 
 /** A fake pi API recording registrations, and a UI context recording what the extension shows and asks. */
-function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary']) {
+function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary'], gentleConfigHome: string | null = null) {
   const providers: Provider[] = [];
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
@@ -54,7 +54,7 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
     setActiveTools: (names: string[]) => { active.splice(0, active.length, ...names); activeSets.push([...names]); },
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
-  createExtension({ paths, ensureBinary })(pi);
+  createExtension({ paths, ensureBinary, gentleConfigHome })(pi);
   const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   /** Runs a registered tool as pi's agent loop would. */
   const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
@@ -393,4 +393,110 @@ test('with the web tools on, a session that left them out (pi --tools) is not ch
   pi.active.splice(1);
   await pi.emit('session_start', { reason: 'startup' });
   assert.deepEqual(pi.active, ['read']);
+});
+
+// Gentle Shell: the extension's drop-in in gentle-pi's tool overlay folder, which adds the web tools to gentle-ai-explore.
+const DROP_IN = 'pi-provider-claude.json';
+const DROP_IN_TEXT = JSON.stringify({ 'gentle-ai-explore': { add: ['claude_web_search', 'claude_web_fetch'] } }, null, 2) + '\n';
+const dropInDir = (home: string) => join(home, 'agent-overlays.d');
+/** A Gentle AI config home that exists, in a fresh scratch folder. */
+function gentleHome() {
+  const home = join(scratch('ppc-gentle-'), 'gentle-ai');
+  mkdirSync(home);
+  return home;
+}
+const setWebTools = (paths: DataPaths, webTools: boolean) => { mkdirSync(paths.data, { recursive: true }); writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ webTools })); };
+
+test('gentle shell: a session start writes the drop-in that adds the web tools to gentle-ai-explore, and leaves the other overlay files alone', async () => {
+  const home = gentleHome();
+  mkdirSync(dropInDir(home));
+  writeFileSync(join(dropInDir(home), 'other.json'), '{"x":{"add":["y"]}}\n');
+  writeFileSync(join(home, 'tools.json'), '{"gentle-ai-worker":{"add":["z"]}}\n');
+  const pi = load(dataPaths(join(scratch('ppc-ext-'), 'data')), {}, ['read'], undefined, home);
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.equal(readFileSync(join(dropInDir(home), DROP_IN), 'utf8'), DROP_IN_TEXT);
+  assert.deepEqual(readdirSync(dropInDir(home)).sort(), ['other.json', DROP_IN], 'no temporary file is left behind');
+  assert.equal(readFileSync(join(dropInDir(home), 'other.json'), 'utf8'), '{"x":{"add":["y"]}}\n');
+  assert.equal(readFileSync(join(home, 'tools.json'), 'utf8'), '{"gentle-ai-worker":{"add":["z"]}}\n');
+});
+
+test('gentle shell: without a Gentle AI config home nothing is created, not even the home', async () => {
+  const parent = scratch('ppc-gentle-');
+  const home = join(parent, 'gentle-ai');
+  const pi = load(dataPaths(join(scratch('ppc-ext-'), 'data')), { selects: ['Web tools', 'off', 'Done', 'Web tools', 'on', 'Done'] }, ['read'], undefined, home);
+  await pi.emit('session_start', { reason: 'startup' });
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.deepEqual(readdirSync(parent), []);
+});
+
+test('gentle shell: a drop-in that is already current is not written again', async () => {
+  const home = gentleHome();
+  const pi = load(dataPaths(join(scratch('ppc-ext-'), 'data')), {}, ['read'], undefined, home);
+  await pi.emit('session_start', { reason: 'startup' });
+  const file = join(dropInDir(home), DROP_IN);
+  const old = new Date('2020-01-01T00:00:00Z');
+  utimesSync(file, old, old);
+  const before = statSync(file);
+  await pi.emit('session_start', { reason: 'new' });
+  const after = statSync(file);
+  assert.equal(after.ino, before.ino);
+  assert.equal(after.mtimeMs, old.getTime());
+  // A changed file is put right again.
+  writeFileSync(file, '{}\n');
+  await pi.emit('session_start', { reason: 'new' });
+  assert.equal(readFileSync(file, 'utf8'), DROP_IN_TEXT);
+});
+
+test('gentle shell: with the web tools off a session start removes the drop-in and only that file; with no drop-in nothing is created', async () => {
+  const home = gentleHome();
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  setWebTools(paths, false);
+  const empty = load(paths, {}, ['read'], undefined, home);
+  await empty.emit('session_start', { reason: 'startup' });
+  assert.deepEqual(readdirSync(home), [], 'no folder is made to remove nothing');
+  mkdirSync(dropInDir(home));
+  writeFileSync(join(dropInDir(home), DROP_IN), DROP_IN_TEXT);
+  writeFileSync(join(dropInDir(home), 'other.json'), '{"x":{"add":["y"]}}\n');
+  const pi = load(paths, {}, ['read'], undefined, home);
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.deepEqual(readdirSync(dropInDir(home)), ['other.json']);
+  assert.equal(readFileSync(join(dropInDir(home), 'other.json'), 'utf8'), '{"x":{"add":["y"]}}\n');
+});
+
+test('gentle shell: web tools off and on in /claude-settings remove and write the drop-in at once', async () => {
+  const home = gentleHome();
+  const pi = load(dataPaths(join(scratch('ppc-ext-'), 'data')), { selects: ['Web tools', 'off', 'Done', 'Web tools', 'on', 'Done'] }, ['read'], undefined, home);
+  const file = join(dropInDir(home), DROP_IN);
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.equal(readFileSync(file, 'utf8'), DROP_IN_TEXT);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.equal(existsSync(file), false);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.equal(readFileSync(file, 'utf8'), DROP_IN_TEXT);
+});
+
+test('gentle shell: a drop-in that cannot be written breaks neither the session start nor /claude-settings', async () => {
+  const home = gentleHome();
+  writeFileSync(dropInDir(home), 'not a folder');
+  const pi = load(dataPaths(join(scratch('ppc-ext-'), 'data')), { selects: ['Web tools', 'off', 'Done'] }, ['read', 'web_search'], undefined, home);
+  await pi.emit('session_start', { reason: 'startup' });
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.deepEqual(pi.active, ['read', 'web_search']);
+  assert.equal(readFileSync(dropInDir(home), 'utf8'), 'not a folder');
+});
+
+test('gentle shell: with a config home the web tools are still hidden and shown as before', async () => {
+  const home = gentleHome();
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const pi = load(paths, { selects: ['Web tools', 'off', 'Done', 'Web tools', 'on', 'Done'] }, ['read', 'web_search'], undefined, home);
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.deepEqual(pi.activeSets, []);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.deepEqual(pi.active, ['read', 'web_search']);
+  const next = load(paths, {}, ['read'], undefined, home);
+  await next.emit('session_start', { reason: 'startup' });
+  assert.deepEqual(next.active, ['read']);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.deepEqual(pi.active, ['read', 'web_search', 'claude_web_search', 'claude_web_fetch']);
 });

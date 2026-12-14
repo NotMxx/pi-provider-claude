@@ -26,7 +26,7 @@ test('a real pi loads the extension, lists its models and runs a turn with a too
     chmodSync(join(bin, 'claude'), 0o700);
     writeFileSync(join(data, 'claude-code', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake-not-real' } }), { mode: 0o600 });
     writeFileSync(join(data, 'claude-code', 'script.json'), JSON.stringify([{ steps: [{ toolCalls: [{ name: 'read', args: { path: 'package.json' } }] }, { text: 'TOOL-TURN-OK' }] }]));
-    const env = { ...process.env, HOME: home, TMPDIR: home, PI_PROVIDER_CLAUDE_DATA: data };
+    const env = { ...process.env, HOME: home, TMPDIR: home, PI_PROVIDER_CLAUDE_DATA: data, GENTLE_SHELL_PREFIX: '', GENTLE_PI_CONFIG_HOME: '', GENTLE_SHELL_CONFIG_HOME: '' };
     // stdin is closed at once: in print mode pi reads piped input before it answers.
     const pi = (...args: string[]) => {
       const running = run(process.execPath, [cli!, '-ne', '-e', './src/extension.ts', ...args], { cwd: root, env, timeout: 90_000 });
