@@ -181,6 +181,8 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   if (existsSync(bin)) await runClaude(bin, ['auth', 'logout'], paths, out, deps.spawn ?? nodeSpawn);
   const had = existsSync(paths.configDir);
   await rm(paths.configDir, { recursive: true, force: true });
+  // Claude Code's context notes kept per conversation name the account.
+  await rm(paths.contextDir, { recursive: true, force: true });
   out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
   return 0;
 }

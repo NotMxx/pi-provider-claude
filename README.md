@@ -102,11 +102,11 @@ A request Anthropic refuses as "out of extra usage" without a plan limit having 
 Everything goes in `~/.pi/agent/pi-provider-claude/` (under `$PI_CODING_AGENT_DIR` when set; `$PI_PROVIDER_CLAUDE_DATA` overrides it):
 
 - `bin/<version>/claude`: the pinned binary.
-- `claude-code/`: Claude Code's config and your login for this extension (`CLAUDE_CONFIG_DIR`). Each process records its session in `claude-code/projects/` while it runs; the record is removed when the process ends, or, if pi itself died, when pi next starts a turn.
+- `claude-code/`: Claude Code's config and your login for this extension (`CLAUDE_CONFIG_DIR`). Each process records its session in `claude-code/projects/` while it runs; the record is removed when the process ends, or, if pi itself died, when pi next starts a turn (and any record untouched for more than a day then).
 - `work/`: an empty working folder per conversation.
 - `tmp/`: an empty working folder per web tool call, removed when it ends.
 - `run/`: private session files while a process runs.
-- `context/`: per conversation, the notes Claude Code adds to the first message of a process (its working folder, the model, your account's email and the date), so a new process starts the conversation the same way and reads the prompt cache instead of writing it again. Private (`0600`), and removed an hour after their last use, when the cache they serve has expired.
+- `context/`: per conversation, the notes Claude Code adds to the first message of a process (its working folder, the model, your account's email and the date), so a new process starts the conversation the same way and reads the prompt cache instead of writing it again. Private (`0600`), used only on the same day and with the same model, removed an hour after their last use (when the cache they serve has expired) and by `/claude-logout`.
 - `settings.json`: `claudeCodeContext`, `extraUsage`, `webTools` and `contextWindow` (`400k` or `1m`).
 - `claude-stderr.log`: the error output of the last Claude Code process that exited mid-turn (private, `0600`). The turn's error points to it. It is kept out of the error message because pi starts a turn again when the message reads like a transient error, which would be another request on your plan.
 

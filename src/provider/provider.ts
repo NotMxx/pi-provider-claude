@@ -30,7 +30,7 @@ import {
   type ExtraUsageHooks, type RateLimitInfo,
 } from '../billing.ts';
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
-import { ClaudeProcess, RECORD, removeRecords, type McpTool, type ToolResult } from './claude-process.ts';
+import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
 import { keepContext, keptContext, notesOf, pruneContext, touchContext } from './context.ts';
 import { TOOL_PREFIX, fingerprint, sessionFile, systemKey, systemReminder, toAnthropic, toolId, type Message } from './history.ts';
 
@@ -167,6 +167,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       }
     } catch { /* no run folder yet */ }
     pruneContext(paths.contextDir);
+    removeStaleRecords(paths.configDir);
     // A process waiting for one of pi's tools is kept as long as the tool may take; an idle one for idleMs, or
     // oneShotIdleMs when it started with no tools.
     const expired = (p: Pooled) => Date.now() - p.lastUsed > (p.awaiting.length ? 24 * 3600_000 : p.oneShot ? oneShotIdleMs : idleMs);
