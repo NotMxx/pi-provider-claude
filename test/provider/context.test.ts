@@ -26,23 +26,33 @@ test('the notes are the shown attachments before the first answer, without what 
   ].join('\n');
   assert.deepEqual(notesOf(transcript), [note('environment', 'env'), note('date', 'date')]);
   assert.deepEqual(notesOf(''), []);
+  // A resumed process's record starts with the conversation it resumed; its notes follow its live message.
+  const resumed = [
+    own({ type: 'user', message: { role: 'user', content: 'Hello' } }),
+    own({ type: 'assistant', message: { role: 'assistant', content: [] } }),
+    own({ type: 'user', message: { role: 'user', content: 'Second' } }),
+    own(note('environment', 'env')),
+    own({ type: 'assistant', message: { role: 'assistant', content: [] } }),
+  ].join('\n');
+  assert.deepEqual(notesOf(resumed), [note('environment', 'env')]);
 });
 
 test('kept notes are used for the conversation they follow while it goes on, and not once it changed or their cache expired', () => {
   const d = dir();
   const conversation = ['a', 'b', 'c'];
-  keepContext(d, 'k', ['a'], [note('date', 'x')]);
+  keepContext(d, 'k', 'm', ['a'], [note('date', 'x')]);
   assert.equal(statSync(readdirSync(d).map((n) => join(d, n))[0]!).mode & 0o777, 0o600, 'the notes name the account: only the owner reads them');
-  assert.deepEqual(keptContext(d, 'k', conversation), { messages: 1, entries: [note('date', 'x')] });
-  assert.equal(keptContext(d, 'other', conversation), undefined, 'another conversation');
-  assert.equal(keptContext(d, 'k', ['z', 'b', 'c']), undefined, 'the message they follow changed');
-  assert.equal(keptContext(d, 'k', ['a']), undefined, 'nothing after them to resume');
-  assert.equal(keptContext(d, 'k', conversation, Date.now() + CONTEXT_TTL_MS + 1000), undefined, 'their prompt cache expired');
+  assert.deepEqual(keptContext(d, 'k', 'm', conversation), { messages: 1, entries: [note('date', 'x')] });
+  assert.equal(keptContext(d, 'other', 'm', conversation), undefined, 'another conversation');
+  assert.equal(keptContext(d, 'k', 'another model', conversation), undefined, 'they name the model that answered');
+  assert.equal(keptContext(d, 'k', 'm', ['z', 'b', 'c']), undefined, 'the message they follow changed');
+  assert.equal(keptContext(d, 'k', 'm', ['a']), undefined, 'nothing after them to resume');
+  assert.equal(keptContext(d, 'k', 'm', conversation, Date.now() + CONTEXT_TTL_MS + 1000), undefined, 'their prompt cache expired');
   touchContext(d, 'k', Date.now() + CONTEXT_TTL_MS);
-  assert.ok(keptContext(d, 'k', conversation, Date.now() + CONTEXT_TTL_MS + 1000), 'a turn that read the cache keeps them');
+  assert.ok(keptContext(d, 'k', 'm', conversation, Date.now() + CONTEXT_TTL_MS + 1000), 'a turn that read the cache keeps them');
   pruneContext(d, Date.now() + 3 * CONTEXT_TTL_MS);
   assert.deepEqual(readdirSync(d), [], 'expired notes are removed');
-  keepContext(d, 'k', ['a'], []);
+  keepContext(d, 'k', 'm', ['a'], []);
   assert.deepEqual(readdirSync(d), [], 'no notes, nothing kept');
 });
 
