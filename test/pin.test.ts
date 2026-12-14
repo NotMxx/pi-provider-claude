@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkPackage, FINGERPRINT, newer, rewrite, verifyManifest, type Pin } from '../scripts/pin-claude-code.ts';
+import { Mismatch, checkPackage, FINGERPRINT, newer, rewrite, verifyManifest, type Pin } from '../scripts/pin-claude-code.ts';
 import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
 import { scratch } from './fixtures/scratch.ts';
 
@@ -60,6 +60,7 @@ test('verifyManifest refuses a changed manifest, another key\'s signature, and a
   await assert.rejects(verifyManifest(manifest('9.9.8'), signature, s.keyFile, s.fingerprint), /not signed by/);
   await assert.rejects(verifyManifest(data, other.sign(data), s.keyFile, s.fingerprint), /not signed by/);
   await assert.rejects(verifyManifest(data, signature, s.keyFile, FINGERPRINT), /not signed by/);
+  await assert.rejects(verifyManifest(data, signature, s.keyFile, FINGERPRINT), Mismatch);
 });
 
 test('checkPackage gives the pin when the npm package matches npm\'s integrity and the binary matches the signed manifest', () => {
@@ -76,11 +77,14 @@ test('checkPackage refuses a package that is not npm\'s, or whose binary is not 
   assert.throws(() => checkPackage(tgz, { integrity: fakePackage({ version: '0.0.1' }).integrity, unpackedSize: 5000 }, signed), /does not match npm's integrity/);
   assert.throws(() => checkPackage(tgz, { integrity, unpackedSize: 5000 }, { ...signed, checksum: 'b'.repeat(64) }), /not the binary Anthropic signed/);
   assert.throws(() => checkPackage(tgz, { integrity, unpackedSize: 5000 }, { ...signed, size: signed.size + 1 }), /not the binary Anthropic signed/);
+  // A package that does not match is a Mismatch, which the update workflow reports apart from an outage.
+  assert.throws(() => checkPackage(tgz, { integrity, unpackedSize: 5000 }, { ...signed, size: signed.size + 1 }), Mismatch);
 });
 
 const PIN: Pin = {
   version: '2.1.400',
   date: '2027-01-02',
+  source: 'the `stable` channel',
   platforms: {
     'linux-x64': { integrity: `sha512-${'A'.repeat(86)}==`, bytes: 160 * 1024 * 1024, unpacked: 300 * 1024 * 1024 },
     'linux-arm64': { integrity: `sha512-${'B'.repeat(86)}==`, bytes: 170 * 1024 * 1024, unpacked: 320 * 1024 * 1024 },
@@ -91,7 +95,7 @@ test('rewrite writes the version, the integrities and the sizes into the extensi
   const files = { env: read('src/env.ts'), binary: read('src/binary.ts'), readme: read('README.md') };
   const out = rewrite(files, PIN);
   assert.match(out.env, /export const CLAUDE_CODE_VERSION = '2\.1\.400';/);
-  assert.match(out.env, /npm's `latest` tag on 2027-01-02/);
+  assert.match(out.env, /\(the `stable` channel on 2027-01-02\)/, 'where the version came from');
   assert.match(out.binary, /`@anthropic-ai\/claude-code-<platform>@2\.1\.400`/);
   assert.match(out.binary, /'linux-x64': \{ integrity: 'sha512-A{86}==', bytes: 167_772_160, unpacked: 314_572_800 \},/);
   assert.match(out.binary, /'linux-arm64': \{ integrity: 'sha512-B{86}==', bytes: 178_257_920, unpacked: 335_544_320 \},/);
