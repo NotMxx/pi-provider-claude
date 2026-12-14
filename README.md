@@ -120,6 +120,16 @@ This is an unofficial extension, not made or endorsed by Anthropic or by pi's au
 - There is no proxy: Claude Code talks to Anthropic itself. Claude Code gets only a minimal environment (path, home, locale, proxy variables) and never other credentials from yours.
 - Because Claude Code builds and sends each request itself, an extension's `before_provider_request` replacement payload cannot apply here: the extension calls the hook but ignores what it returns.
 
+## Claude Code updates
+
+The pin follows Claude Code's `latest` channel, its own default. Every 6 hours the `claude-code-update` workflow looks for a newer release and pins it only when it checks out:
+
+1. Its release manifest carries Anthropic's signature, made with the Claude Code release key kept in this repository (`scripts/claude-code-release-key.asc`, fingerprint `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, as Anthropic's setup docs give it).
+2. Each npm package matches the integrity npm publishes, and the binary inside is the one the signed manifest names.
+3. Every check of CI passes on the new pin, `npm run conformance` on the real new binary included.
+
+Then the pin lands on main, and `gentle-shell update` (or `pi update`) brings it to you; the extension asks before it downloads the new binary. When a release fails a step, nothing lands and the workflow opens an issue. `npm run pin-claude-code [latest|stable|<version>]` runs steps 1 and 2 locally and writes the pin; it never pins a release older than the current one.
+
 ## Tests
 
 `npm test` runs the tests against fake Claude Code binaries and a fake npm registry. Nothing signs in or downloads the real binary. `npm run typecheck` checks the types.
