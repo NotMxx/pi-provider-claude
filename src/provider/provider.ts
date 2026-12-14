@@ -30,7 +30,8 @@ import {
   type ExtraUsageHooks, type RateLimitInfo,
 } from '../billing.ts';
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
-import { ClaudeProcess, type McpTool, type ToolResult } from './claude-process.ts';
+import { ClaudeProcess, RECORD, removeRecords, type McpTool, type ToolResult } from './claude-process.ts';
+import { keepContext, keptContext, notesOf, pruneContext, touchContext } from './context.ts';
 import { TOOL_PREFIX, fingerprint, sessionFile, systemKey, systemReminder, toAnthropic, toolId, type Message } from './history.ts';
 
 export { ASK_QUESTION, EXTRA_USAGE_WARNING, type ExtraUsageHooks } from '../billing.ts';
@@ -121,7 +122,11 @@ const isAlive = (pid: number) => {
  * A warm process. `overage` is the billing state it last reported: Claude Code reports the state only when it changes,
  * so a process billed to Extra Usage stays so for the next responses until it reports otherwise.
  */
-type Pooled = ClaudeProcess & { configKey: string; session?: string; oneShot: boolean; system: string[]; reminded: number; overage?: boolean };
+type Pooled = ClaudeProcess & {
+  configKey: string; session?: string; oneShot: boolean; system: string[]; reminded: number; overage?: boolean;
+  /** The conversation key its context notes are kept under; `capture`: the conversation they follow, until they are read. */
+  contextKey?: string; capture?: string[];
+};
 
 /**
  * How long a turn waits after its message ends for Claude Code's billing report, which follows the message within a
@@ -155,9 +160,16 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     try {
       for (const name of readdirSync(paths.runDir)) {
         const pid = /^\d+$/.test(name) ? Number(name) : undefined;
-        if (pid === undefined || (pid !== process.pid && !isAlive(pid))) rmSync(join(paths.runDir, name), { recursive: true, force: true });
+        if (pid === undefined || (pid !== process.pid && !isAlive(pid))) {
+          // What Claude Code recorded for the processes of a pi that died: their own exit did not remove it.
+          try {
+            for (const mark of readdirSync(join(paths.runDir, name))) if (mark.endsWith(RECORD)) removeRecords(paths.configDir, mark.slice(0, -RECORD.length));
+          } catch { /* not a folder */ }
+          rmSync(join(paths.runDir, name), { recursive: true, force: true });
+        }
       }
     } catch { /* no run folder yet */ }
+    pruneContext(paths.contextDir);
     // A process waiting for one of pi's tools is kept as long as the tool may take; an idle one for idleMs, or
     // oneShotIdleMs when it started with no tools.
     const expired = (p: Pooled) => Date.now() - p.lastUsed > (p.awaiting.length ? 24 * 3600_000 : p.oneShot ? oneShotIdleMs : idleMs);
@@ -213,7 +225,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         if (closed) throw new Error(`${PROVIDER_ID} provider is closed`);
         signal?.throwIfAborted();
         // A new process gets the conversation as a native session file, in a working folder kept per conversation.
-        const cwd = join(paths.workDir, createHash('sha256').update(opts.sessionId ?? fps[0] ?? 'empty').digest('hex').slice(0, 16));
+        const conversationKey = opts.sessionId ?? fps[0] ?? 'empty';
+        const cwd = join(paths.workDir, createHash('sha256').update(conversationKey).digest('hex').slice(0, 16));
         mkdirSync(cwd, { recursive: true, mode: 0o700 });
         madeWork.add(cwd);
         // The newest user message goes in live, as in a warm process; a history that ends in tool results is
@@ -222,11 +235,21 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         const history = toAnthropic(last?.role === 'user' ? conversation.slice(0, -1) : conversation, { thinkingModel: effort ? model.id : undefined });
         const live = last?.role === 'user' ? toAnthropic([last])[0]?.content ?? [] : [];
         await payload(live, history);
+        // Claude Code's context notes go back where the process that added them had them; a process that has none to
+        // put back records the ones Claude Code adds after its live message, for the processes after it. Not for
+        // one-shot calls, whose conversation is their own.
+        const kept = tools.length ? keptContext(paths.contextDir, conversationKey, fps) : undefined;
+        const after = kept ? toAnthropic(conversation.slice(0, kept.messages)).length : 0;
+        const context = kept && after <= history.length ? { after, entries: kept.entries } : undefined;
         proc = Object.assign(new ClaudeProcess({
           claudePath, env: claudeEnv(paths, maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens) } : {}, { ...process.env, ...opts.env }),
           model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, tools, effort, cwd, runDir,
-          session: history.length ? sessionFile(history, cwd, model.id) : undefined,
-        }), { configKey, session: opts.sessionId, oneShot: tools.length === 0, system: system.keys, reminded: 0 });
+          session: history.length ? sessionFile(history, cwd, model.id, context) : undefined,
+        }), {
+          configKey, session: opts.sessionId, oneShot: tools.length === 0, system: system.keys, reminded: 0,
+          contextKey: tools.length ? conversationKey : undefined,
+          capture: tools.length && !context && last?.role === 'user' ? [...fps] : undefined,
+        });
         const spawned = proc;
         void spawned.exited.then(() => pool.delete(spawned));
         // This session's conversation went somewhere its idle processes cannot follow (a compaction, a branch): they
@@ -255,6 +278,11 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       stream.push({ type: 'start', partial: output });
       await consume(proc, model, output, stream, opts, current, sessionKey);
       proc.seen.push(fingerprint(output as unknown as Message));
+      if (proc.contextKey !== undefined) {
+        if (proc.capture) keepContext(paths.contextDir, proc.contextKey, proc.capture, notesOf(proc.transcript()));
+        else touchContext(paths.contextDir, proc.contextKey);
+        proc.capture = undefined;
+      }
       proc.awaiting = output.stopReason === 'toolUse'
         ? output.content.flatMap((c) => c.type === 'toolCall' ? [{ id: toolId(c.id), name: c.name, args: c.arguments }] : []) : [];
       proc.busy = false;

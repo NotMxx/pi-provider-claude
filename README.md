@@ -2,7 +2,7 @@
 
 A [pi](https://github.com/earendil-works/pi) extension that serves your own Claude subscription to pi as a model provider, `claude-subscription`, through the unmodified Claude Code binary.
 
-- It runs one warm Claude Code process per conversation, kept across tool rounds and prompts, so the prompt cache keeps working. A reviewer or compaction call that resends the conversation, or another session with the same opening, never takes or closes it.
+- It runs one warm Claude Code process per conversation, kept across tool rounds and prompts, so the prompt cache keeps working. A new process for the conversation (pi started again, or the warm one went idle) starts it the same way, so it reads the cache too. A reviewer or compaction call that resends the conversation, or another session with the same opening, never takes or closes it.
 - pi runs every tool: Claude Code's own tools are off, and pi's tools reach Claude through an in-process MCP bridge. pi's approvals, extensions and subagents apply. Parallel tool calls, images both ways, thinking, abort and several conversations at once work.
 - Two web tools, `claude_web_search` and `claude_web_fetch`, search the web and read pages with Claude Code's own `WebSearch` and `WebFetch`, on the same sign-in (see [Web tools](#web-tools)).
 - It uses a pinned Claude Code release (2.1.346) from the npm registry, checked against a pinned hash. It downloads it only when you run `/claude-login` and say yes.
@@ -102,10 +102,11 @@ A request Anthropic refuses as "out of extra usage" without a plan limit having 
 Everything goes in `~/.pi/agent/pi-provider-claude/` (under `$PI_CODING_AGENT_DIR` when set; `$PI_PROVIDER_CLAUDE_DATA` overrides it):
 
 - `bin/<version>/claude`: the pinned binary.
-- `claude-code/`: Claude Code's config and your login for this extension (`CLAUDE_CONFIG_DIR`).
+- `claude-code/`: Claude Code's config and your login for this extension (`CLAUDE_CONFIG_DIR`). Each process records its session in `claude-code/projects/` while it runs; the record is removed when the process ends, or, if pi itself died, when pi next starts a turn.
 - `work/`: an empty working folder per conversation.
 - `tmp/`: an empty working folder per web tool call, removed when it ends.
 - `run/`: private session files while a process runs.
+- `context/`: per conversation, the notes Claude Code adds to the first message of a process (its working folder, the model, your account's email and the date), so a new process starts the conversation the same way and reads the prompt cache instead of writing it again. Private (`0600`), and removed an hour after their last use, when the cache they serve has expired.
 - `settings.json`: `claudeCodeContext`, `extraUsage`, `webTools` and `contextWindow` (`400k` or `1m`).
 - `claude-stderr.log`: the error output of the last Claude Code process that exited mid-turn (private, `0600`). The turn's error points to it. It is kept out of the error message because pi starts a turn again when the message reads like a transient error, which would be another request on your plan.
 
@@ -134,7 +135,7 @@ Then the pin lands on main, and `gentle-shell update` (or `pi update`) brings it
 
 `npm test` runs the tests against fake Claude Code binaries and a fake npm registry. Nothing signs in or downloads the real binary. `npm run typecheck` checks the types.
 
-`npm run conformance` checks what the extension depends on in Claude Code against the real binary of the pin: it downloads the binary once with the extension's own checked download (into `~/.cache/pi-provider-claude-conformance`, or `PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE`), signs it in with a made-up subscription, and drives it with the extension's own service against a scripted Anthropic API on 127.0.0.1. Nothing leaves the machine: every other request goes to a proxy that does not exist. It checks the system prompt, that the model sees only pi's tools, the tool loop, usage, thinking and its effort, the cache prefix of a warm process, resuming in a new process, the plan limit and the web search. Known gaps in Claude Code are kept as `todo` cases, which report without failing until they are fixed. CI runs it on x64 and arm64 on every change; `CONFORMANCE_DUMP=<folder>` keeps every request it made.
+`npm run conformance` checks what the extension depends on in Claude Code against the real binary of the pin: it downloads the binary once with the extension's own checked download (into `~/.cache/pi-provider-claude-conformance`, or `PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE`), signs it in with a made-up subscription, and drives it with the extension's own service against a scripted Anthropic API on 127.0.0.1. Nothing leaves the machine: every other request goes to a proxy that does not exist. It checks the system prompt, that the model sees only pi's tools, the tool loop, usage, thinking and its effort, the cache prefix of a warm process, resuming in a new process with the same cache prefix, the plan limit and the web search. Known gaps in Claude Code are kept as `todo` cases, which report without failing until they are fixed. CI runs it on x64 and arm64 on every change; `CONFORMANCE_DUMP=<folder>` keeps every request it made.
 
 ## License
 

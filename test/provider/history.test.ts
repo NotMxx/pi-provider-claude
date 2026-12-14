@@ -38,7 +38,7 @@ test('thinking with its signature is kept for a process that thinks with the mod
       { type: 'text', text: 'Checking.' },
       { type: 'tool_use', id: 'call_1', name: 'mcp__pi__read', input: { path: 'a' } },
     ] },
-    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: [{ type: 'text', text: 'A' }], is_error: false }] },
+    { role: 'user', content: [{ tool_use_id: 'call_1', type: 'tool_result', content: [{ type: 'text', text: 'A' }] }] },
     { role: 'assistant', content: [{ type: 'text', text: 'Hi.' }] },
     { role: 'user', content: [{ type: 'text', text: 'again' }] },
     { role: 'assistant', content: [{ type: 'text', text: 'Yo.' }] },

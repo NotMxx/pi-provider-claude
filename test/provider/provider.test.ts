@@ -4,6 +4,7 @@
 // transcript carries, as pi's agent loop does.
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
@@ -137,7 +138,8 @@ test("the binary runs with all of Claude Code's own features off, pi's prompt re
     assert.equal(flag('--allowedTools'), 'mcp__pi', 'every tool of pi\'s server, also ones added later');
     assert.equal(flag('--system-prompt-snapshot'), 'off');
     assert.deepEqual(spawned.mcpConfig, { pi: { type: 'sdk', name: 'pi' } }, 'tools travel on the binary\'s own channel');
-    for (const f of ['--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--no-chrome', '--thinking=disabled']) assert.ok(args.includes(f), f);
+    for (const f of ['--strict-mcp-config', '--disable-slash-commands', '--no-chrome', '--thinking=disabled']) assert.ok(args.includes(f), f);
+    assert.match(flag('--session-id'), /^[0-9a-f-]{36}$/, 'Claude Code records the session under an id the extension knows');
     assert.ok(!args.includes('--bare'), '--bare would switch off the subscription login');
     const init = env.log().find((l) => l.kind === 'initialize');
     assert.deepEqual([init.systemPrompt, init.appendSystemPrompt], [['You are pi.'], undefined], 'by default pi\'s prompt replaces Claude Code\'s');
@@ -168,7 +170,7 @@ test('a new process (after a restart) gets the whole conversation as a native se
     assert.deepEqual(session.map((e: any) => e.message.content), [
       [{ type: 'text', text: 'Fruit on my note?' }],
       [{ type: 'text', text: 'Checking.' }, { type: 'tool_use', id: 'call_1', name: 'mcp__pi__read_note', input: { name: 'groceries' } }],
-      [{ type: 'tool_result', tool_use_id: 'call_1', content: [{ type: 'text', text: 'eggs and a mango' }], is_error: false }],
+      [{ tool_use_id: 'call_1', type: 'tool_result', content: [{ type: 'text', text: 'eggs and a mango' }] }],
     ], 'another provider\'s signature is not sent, and a failed answer is left out');
     assert.equal(session[1].message.stop_reason, 'tool_use');
     assert.ok(session.every((e: any, i: number) => e.parentUuid === (i ? session[i - 1].uuid : null)), 'entries are chained');
@@ -176,6 +178,56 @@ test('a new process (after a restart) gets the whole conversation as a native se
     assert.ok(spawned.args.includes('--resume'));
     assert.deepEqual(env.log().filter((l) => l.kind === 'stdin' && l.msg.type === 'user').map((l) => l.msg.message.content),
       [[{ type: 'text', text: 'Which fruit was it?' }]], 'the newest user message goes in live, as in a warm process');
+  } finally { await env.service.close(); }
+});
+
+test('a process after a restart gets Claude Code\'s context where the first process had it; the recorded sessions are removed', async () => {
+  const env = setup([{ steps: [{ text: 'Hi.' }, { text: 'Again.' }] }]);
+  const recorded = () => { try { return readdirSync(join(env.paths.configDir, 'projects', '-fake')); } catch { return []; } };
+  const messages = [user('Hello')];
+  messages.push((await step(env, messages)).msg as Message);
+  assert.equal(recorded().length, 1, 'the process records its session');
+  await env.service.close();
+  assert.deepEqual(recorded(), [], 'removed when the process ends');
+  const again = { ...env, service: openClaudeService({ paths: env.paths, binary: async () => FAKE }) };
+  try {
+    messages.push(user('And now?'));
+    assert.deepEqual((await step(again, messages)).msg.content, [{ type: 'text', text: 'Again.' }]);
+    const spawned = env.log().filter((l) => l.kind === 'spawn');
+    assert.equal(spawned.length, 2);
+    const session = spawned[1].resume.trim().split('\n').map((l: string) => JSON.parse(l));
+    assert.deepEqual(session.map((e: any) => e.type), ['user', 'attachment', 'assistant'], 'the context follows the first message, as in the first process');
+    assert.deepEqual(session[1].rendered, [{ content: '<system-reminder>\nFake context.\n</system-reminder>' }]);
+    assert.ok(spawned[1].args.includes('--fork-session'), 'a resumed process records a session of its own');
+  } finally { await again.service.close(); }
+  assert.deepEqual(recorded(), []);
+});
+
+test('what Claude Code recorded for a pi that died is removed when the next pi starts; a live pi\'s is kept', async () => {
+  const env = setup([{ steps: [{ text: 'Hi.' }] }]);
+  const dead = spawnSync(process.execPath, ['-e', '']).pid!;
+  const projects = join(env.paths.configDir, 'projects', '-somewhere');
+  mkdirSync(projects, { recursive: true });
+  const leftBy = (pid: number, id: string) => {
+    mkdirSync(join(env.paths.runDir, String(pid)), { recursive: true });
+    writeFileSync(join(env.paths.runDir, String(pid), `${id}.record`), '');
+    writeFileSync(join(projects, `${id}.jsonl`), '{"conversation":"and the account"}\n');
+    mkdirSync(join(projects, id));
+  };
+  const deadId = '00000000-0000-4000-8000-00000000dead', liveId = '00000000-0000-4000-8000-0000000011fe';
+  leftBy(dead, deadId);
+  leftBy(process.ppid, liveId);
+  try {
+    await step(env, [user('Hello')]);
+    assert.deepEqual(readdirSync(projects).sort(), [liveId, `${liveId}.jsonl`], 'the dead pi\'s record is gone, the live one\'s stays');
+  } finally { await env.service.close(); }
+});
+
+test('a one-shot call (no tools) neither keeps nor gets the conversation\'s context', async () => {
+  const env = setup([{ steps: [{ text: 'Summary.' }, { text: 'Summary 2.' }] }]);
+  try {
+    await step(env, [user('Summarize.')], { tools: [] });
+    assert.ok(!existsSync(env.paths.contextDir) || readdirSync(env.paths.contextDir).length === 0);
   } finally { await env.service.close(); }
 });
 
@@ -401,7 +453,9 @@ test('a resumed history lives in a private folder only while its process runs, a
     const first = await step(env, [user('earlier'), noted, user('go')]);
     assert.equal(first.msg.stopReason, 'toolUse');
     const mine = join(env.paths.runDir, String(process.pid));
-    const [dir] = readdirSync(mine);
+    const dir = readdirSync(mine).find((n) => n.startsWith('session-'));
+    assert.deepEqual(readdirSync(mine).filter((n) => n !== dir).map((n) => n.replace(/^[0-9a-f-]{36}/, '<id>')), ['<id>.record'], 'and the mark of the process\'s record');
+    assert.equal(statSync(join(mine, readdirSync(mine).find((n) => n.endsWith('.record'))!)).mode & 0o777, 0o600);
     assert.deepEqual(readdirSync(join(mine, dir!)), ['session.jsonl'], 'only the session file: no socket, no MCP config file');
     assert.equal(statSync(join(mine, dir!)).mode & 0o777, 0o700);
     assert.equal(statSync(join(mine, dir!, 'session.jsonl')).mode & 0o777, 0o600);

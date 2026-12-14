@@ -22,7 +22,7 @@ test('the data folder is under pi\'s agent folder, follows PI_CODING_AGENT_DIR, 
   assert.equal(dataDir({ PI_CODING_AGENT_DIR: '~/elsewhere' }), join(homedir(), 'elsewhere', 'pi-provider-claude'));
   assert.equal(dataDir({ PI_CODING_AGENT_DIR: '/agent', PI_PROVIDER_CLAUDE_DATA: '/tmp/x' }), '/tmp/x');
   assert.deepEqual(dataPaths('/d'), {
-    data: '/d', binDir: '/d/bin', configDir: '/d/claude-code', workDir: '/d/work', runDir: '/d/run', tmpDir: '/d/tmp',
+    data: '/d', binDir: '/d/bin', configDir: '/d/claude-code', workDir: '/d/work', runDir: '/d/run', tmpDir: '/d/tmp', contextDir: '/d/context',
   });
 });
 
