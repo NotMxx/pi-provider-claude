@@ -45,6 +45,11 @@ process.stdin.on('end', () => {
     rateLimit({ status: 'rejected', rateLimitType: 'five_hour' });
     return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
   }
+  if (mode === 'rejected-resets') {
+    // The plan limit reached, with the window's reset (2100-01-01T00:00:00Z, in seconds).
+    rateLimit({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: 4102444800 });
+    return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
+  }
   if (mode === 'classified') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Third-party apps now draw from your extra usage.' });
   if (mode === 'limit') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
   if (mode === 'error') return out({ type: 'result', is_error: true, subtype: 'error_during_execution', result: 'something broke' });

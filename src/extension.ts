@@ -18,7 +18,8 @@ import { claudeModels } from './models.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
 import { formatResults } from './web/prompts.ts';
-import { claudeRunner } from './web/run.ts';
+import { forModel } from './web/errors.ts';
+import { ClaudeRunError, claudeRunner } from './web/run.ts';
 import { webRequests, type WebOptions } from './web/web.ts';
 
 export interface ExtensionOptions {
@@ -130,6 +131,8 @@ export function createExtension(options: ExtensionOptions = {}) {
       declined,
       blocked,
       ...(options.now ? { now: options.now } : {}),
+      // Whether pi has a UI: print mode and background subagents have none, so nothing says "try again" there.
+      interactive: () => latest?.hasUI === true,
       async ask(_session, message, signal) {
         try {
           // The dialog closes when the turn is aborted.
@@ -185,9 +188,18 @@ export function createExtension(options: ExtensionOptions = {}) {
       latest = ctx;
       const session = ctx.sessionManager.getSessionId();
       const current = readClaudeSettings(paths.data);
-      if (current.extraUsage === 'ask' && declined.has(session) && !allowed.has(session)) throw new Error(declinedMessage());
-      assertNotBlocked(extraUsage, current, session);
-      return { signal, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info) };
+      // A stop before Claude Code starts is the same kind of error as one during the run.
+      try {
+        if (current.extraUsage === 'ask' && declined.has(session) && !allowed.has(session)) throw new Error(declinedMessage('call'));
+        assertNotBlocked(extraUsage, current, session);
+      } catch (error) {
+        throw new ClaudeRunError('billing', (error as Error).message);
+      }
+      return { signal, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
+    };
+    // A failed call ends with what the model needs to know: permanent, waiting for a time, or worth one more try.
+    const callWeb = async <T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> => {
+      try { return await call(); } catch (error) { throw forModel(error, signal); }
     };
     pi.registerTool({
       name: 'claude_web_search',
@@ -200,7 +212,7 @@ export function createExtension(options: ExtensionOptions = {}) {
       parameters: Type.Object({ query: Type.String({ description: 'What to search for' }) }),
       async execute(_id, params, signal, _onUpdate, ctx) {
         let usage: Usage | undefined;
-        const results = await web.search(params.query, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } });
+        const results = await callWeb(signal, () => web.search(params.query, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } }));
         // `usage` is the Haiku turn the call made: pi counts it in the footer and session totals.
         return { content: [{ type: 'text', text: formatResults(results) }], details: { results }, ...(usage ? { usage } : {}) };
       },
@@ -218,7 +230,7 @@ export function createExtension(options: ExtensionOptions = {}) {
       }),
       async execute(_id, params, signal, _onUpdate, ctx) {
         let usage: Usage | undefined;
-        const text = await web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } });
+        const text = await callWeb(signal, () => web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } }));
         return { content: [{ type: 'text', text }], details: {}, ...(usage ? { usage } : {}) };
       },
     });

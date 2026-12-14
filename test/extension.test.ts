@@ -434,6 +434,98 @@ test('extra usage, strict: the block ends at the plan window reset Claude Code r
   assert.equal(fake.ran(), true, 'past the reset, Claude Code starts again');
 });
 
+// What the model reads when a web call fails (S2): whether it is permanent, waits for a time or may pass, and what to do.
+const NO_RETRY = 'Do not retry this tool; continue without web results or tell the user.';
+const PERMANENT = `Permanent for this session. ${NO_RETRY}`;
+const STRICT_CALL = 'Claude Code billing: this request was billed to Extra Usage (usage credits), not your Claude plan. The call was stopped so no ' +
+  'more requests are billed (extra usage: strict). Turn Extra Usage off at claude.ai/settings/usage, or change the mode to ask or allow with /claude-settings.';
+
+test('web errors: a permanent failure (strict stop, the block, a classified rejection, no binary) ends with the no-retry instruction', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'billed');
+  strictSettings(paths);
+  const pi = load(paths);
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), { name: 'ClaudeRunError', message: `${STRICT_CALL} ${PERMANENT}` });
+  await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), (e: Error) => BLOCKED.test(e.message) && e.message.endsWith(` ${PERMANENT}`));
+
+  const classifiedPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(classifiedPaths, 'classified');
+  await assert.rejects(load(classifiedPaths).callTool('claude_web_search', { query: 'q' }),
+    (e: Error) => /^Claude Code billing: Anthropic classified this request as Extra Usage/.test(e.message) && e.message.endsWith(`Original error: Third-party apps now draw from your extra usage. ${PERMANENT}`));
+
+  const bare = load(dataPaths(join(scratch('ppc-ext-'), 'data')));
+  await assert.rejects(bare.callTool('claude_web_search', { query: 'q' }), (e: Error) => /is not installed for pi-provider-claude\. Run \/claude-login/.test(e.message) && e.message.endsWith(` ${PERMANENT}`));
+});
+
+test('web errors: a reached plan limit says it waits, until when it resets, and not to retry before then', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'rejected-resets');
+  await assert.rejects(load(paths).callTool('claude_web_search', { query: 'q' }), (e: Error) =>
+    /^Claude subscription usage limit reached \(5-hour window\); it resets at (2099-12-31|2100-01-01) \d\d:\d\d\. Temporary: wait until it resets\. Do not retry this tool before then; continue without web results or tell the user\.$/.test(e.message));
+});
+
+test('web errors: a transient failure says it may be retried once, then not', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'crash');
+  await assert.rejects(load(paths).callTool('claude_web_search', { query: 'q' }), { name: 'ClaudeRunError',
+    message: 'Claude Code exited with 3. Temporary: this may work if retried once. If it fails again, do not retry this tool; continue without web results or tell the user.' });
+});
+
+test('web errors: Extra Usage declined with no UI (a background subagent) does not say to try again, before and after Claude Code starts', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  const pi = load(paths);
+  pi.ctx.hasUI = false;
+  const declined = 'Claude Code billing: this request was billed to Extra Usage (usage credits), not your Claude plan. The call was stopped: Extra Usage was not ' +
+    'accepted for this session (extra usage: ask). To accept it for this session only, the user can choose allow-session under Extra usage in /claude-settings.';
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), { message: `${declined} ${PERMANENT}` });
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), { message: `${declined} ${PERMANENT}` });
+  assert.equal(fake.ran(), false, 'the second call stopped before Claude Code');
+});
+
+test('web errors say call, never turn', async () => {
+  const messages: string[] = [];
+  const failure = async (mode: string, extraUsage: string, ui = true, calls = 1) => {
+    const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+    installWeb(paths, mode);
+    writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ extraUsage }));
+    const pi = load(paths);
+    pi.ctx.hasUI = ui;
+    for (let i = 0; i < calls; i++) await pi.callTool('claude_web_search', { query: 'q' }).catch((e: Error) => { messages.push(e.message); });
+  };
+  await failure('billed', 'strict', true, 2); // the stop and then the block
+  await failure('billed', 'ask', true, 2); // declined, and declined again before Claude Code
+  await failure('billed', 'ask', false);
+  await failure('classified', 'allow');
+  await failure('rejected-resets', 'allow');
+  await failure('crash', 'allow');
+  assert.equal(messages.length, 8);
+  for (const m of messages) assert.doesNotMatch(m, /\bturns?\b/, m);
+});
+
+test('provider turns keep their own billing messages: the turn wording, and "try again" while a UI can answer', async () => {
+  const strictPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(strictPaths, [{ steps: [{ overageInUse: true, text: 'billed' }, { text: 'plan' }] }]);
+  strictSettings(strictPaths);
+  const strict = load(strictPaths);
+  const first = await turn(strict.providers[0]!, [user('Hi')]);
+  assert.equal(first.msg.errorMessage, 'Claude Code billing: this request was billed to Extra Usage (usage credits), not your Claude plan. The turn was stopped so no ' +
+    'more requests are billed (extra usage: strict). Turn Extra Usage off at claude.ai/settings/usage, or change the mode to ask or allow with /claude-settings.');
+  await strict.emit('session_shutdown');
+
+  const askPaths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(askPaths, [{ steps: [{ overageInUse: true, text: 'billed' }, { text: 'plan' }] }]);
+  const ask = load(askPaths, { confirm: [false] });
+  await ask.emit('agent_start'); // pi's context, with its UI, reaches the extension as the agent starts
+  const declined = await turn(ask.providers[0]!, [user('Hi')]);
+  assert.equal(declined.msg.errorMessage, 'Claude Code billing: this request was billed to Extra Usage (usage credits), not your Claude plan. The turn was stopped: Extra Usage was ' +
+    'not accepted for this session (extra usage: ask). To accept it for this session only, choose allow-session under Extra usage in /claude-settings and try again.');
+  const again = await turn(ask.providers[0]!, [user('Hi')]);
+  assert.equal(again.msg.errorMessage, declined.msg.errorMessage, 'the next turn stops before Claude Code with the same words');
+  await ask.emit('session_shutdown');
+});
+
 test('the sign-in code is asked as a login (blockedKind auth), so a host shows it as one; without a UI nothing is asked', async () => {
   const calls: unknown[][] = [];
   const ctx: any = { hasUI: true, ui: { input: async (...args: unknown[]) => { calls.push(args); return 'the-code'; } } };

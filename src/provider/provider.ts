@@ -212,7 +212,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       // A session that declined Extra Usage is not sent again (on any model) until it is accepted for the session.
       const sessionKey = opts.sessionId ?? `conversation:${fps[0] ?? 'empty'}`;
       const hooks = options.extraUsage ?? {};
-      if (current.extraUsage === 'ask' && hooks.declined?.has(sessionKey) && !hooks.allowed?.has(sessionKey)) throw new Error(declinedMessage());
+      if (current.extraUsage === 'ask' && hooks.declined?.has(sessionKey) && !hooks.allowed?.has(sessionKey)) throw new Error(declinedMessage('turn', hooks.interactive?.() ?? true));
       // A strict session already billed to Extra Usage is not sent again until the mode changes, allow-session or the plan window resets.
       assertNotBlocked(hooks, current, sessionKey);
       const payload = (input: unknown, history?: unknown) => opts.onPayload?.({

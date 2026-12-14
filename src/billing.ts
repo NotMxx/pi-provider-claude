@@ -25,7 +25,15 @@ export interface ExtraUsageHooks {
   blocked?: Map<string, number | undefined>;
   /** The clock for a block's end (default `Date.now`); tests replace it. */
   now?: () => number;
+  /**
+   * Whether someone can answer right now (pi has a UI). Without one (print mode, a background subagent) an error does not
+   * tell anyone to "try again". Default: yes.
+   */
+  interactive?: () => boolean;
 }
+
+/** What a request is called in its error: a conversation `turn`, or a web tool `call`. */
+export type Subject = 'turn' | 'call';
 
 /** How Claude Code names its limit windows (`rateLimitType`), as the owner reads them. */
 const WINDOWS: Record<string, string> = {
@@ -66,8 +74,8 @@ export const billedToExtraUsage = (info: RateLimitInfo) =>
 
 const BILLED = 'Claude Code billing: this request was billed to Extra Usage (usage credits), not your Claude plan.';
 export const EXTRA_USAGE_WARNING = 'Claude Code billing: this turn is billed to Extra Usage (usage credits), not your Claude plan.';
-const strictMessage = () =>
-  `${BILLED} The turn was stopped so no more requests are billed (extra usage: strict). Turn Extra Usage off at ` +
+const strictMessage = (subject: Subject) =>
+  `${BILLED} The ${subject} was stopped so no more requests are billed (extra usage: strict). Turn Extra Usage off at ` +
   'claude.ai/settings/usage, or change the mode to ask or allow with /claude-settings.';
 /**
  * What a turn or web call ends with when its session is blocked after a first request billed to Extra Usage in strict
@@ -78,9 +86,14 @@ export const blockedMessage = (until?: number) =>
   `no more requests are billed${until === undefined ? '' : `; it is released when the plan window resets at ${localTime(until)}`}. ` +
   'Turn Extra Usage off at claude.ai/settings/usage, or change the mode to ask or allow with /claude-settings, ' +
   'or choose allow-session under Extra usage in /claude-settings.';
-export const declinedMessage = () =>
-  `${BILLED} The turn was stopped: Extra Usage was not accepted for this session (extra usage: ask). To accept it for this ` +
-  'session only, choose allow-session under Extra usage in /claude-settings and try again.';
+/**
+ * What a request ends with when Extra Usage was not accepted for its session. A turn tells the owner to choose allow-session
+ * "and try again" only while someone can answer (`interactive`); a web call never does, as the model must not retry it
+ * (the owner is told instead).
+ */
+export const declinedMessage = (subject: Subject = 'turn', interactive = true) =>
+  `${BILLED} The ${subject} was stopped: Extra Usage was not accepted for this session (extra usage: ask). To accept it for this ` +
+  `session only, ${subject === 'call' ? 'the user can choose' : 'choose'} allow-session under Extra usage in /claude-settings${subject === 'turn' && interactive ? ' and try again' : ''}.`;
 export const ASK_QUESTION = `${BILLED} Continue this pi session on Extra Usage? A yes holds for this session only.`;
 
 /** Anthropic's refusal to bill a request it classified as Extra Usage. */
@@ -95,17 +108,17 @@ export const classifiedMessage = (original: string) =>
  * What the `extraUsage` setting says for a request billed to Extra Usage: go on (with a warning) or throw. Shared by
  * conversation turns and the web tools, so both answer to the same mode and the same session's yes or no.
  */
-export async function guardExtraUsage(hooks: ExtraUsageHooks, current: ClaudeSettings, session: string, signal?: AbortSignal, info?: RateLimitInfo): Promise<void> {
+export async function guardExtraUsage(hooks: ExtraUsageHooks, current: ClaudeSettings, session: string, signal?: AbortSignal, info?: RateLimitInfo, subject: Subject = 'turn'): Promise<void> {
   if (current.extraUsage === 'strict') {
     blockSession(hooks, session, info);
-    throw new Error(strictMessage());
+    throw new Error(strictMessage(subject));
   }
   if (current.extraUsage === 'ask' && !hooks.allowed?.has(session)) {
     // Claude Code keeps streaming while the owner decides; its events wait in the queue.
     const yes = await (hooks.ask?.(session, ASK_QUESTION, signal) ?? Promise.resolve(false)).catch(() => false);
     // A turn aborted while the owner decided ends aborted, and a late yes allows nothing.
     signal?.throwIfAborted();
-    if (!yes) { hooks.declined?.add(session); throw new Error(declinedMessage()); }
+    if (!yes) { hooks.declined?.add(session); throw new Error(declinedMessage(subject, hooks.interactive?.() ?? true)); }
     hooks.allowed?.add(session);
   }
   hooks.warn?.(EXTRA_USAGE_WARNING);
