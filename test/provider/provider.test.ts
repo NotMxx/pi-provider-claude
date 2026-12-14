@@ -851,6 +851,41 @@ test('strict: a billed answer that calls a tool is stopped before pi runs the to
   } finally { await env.service.close(); }
 });
 
+test('strict: a billing report that comes after the wait still stops the tool results before Claude Code sends them on', async () => {
+  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 400, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { text: 'never' }] }]);
+  try {
+    extraSettings(env, 'strict');
+    const messages: Message[] = [user('Fruit on my note?')];
+    const call = await step(env, messages);
+    assert.equal(call.msg.stopReason, 'toolUse', 'the report had not come: the call goes to pi');
+    await new Promise((r) => setTimeout(r, 600)); // pi runs the tool; the late report arrives meanwhile
+    const id = call.msg.content.find((c) => c.type === 'toolCall')!.id;
+    messages.push(call.msg as Message, result(id, 'read_note', 'a mango'));
+    const r = await step(env, messages);
+    assert.equal(r.msg.stopReason, 'error');
+    assert.match(r.msg.errorMessage!, /billed to Extra Usage.*extra usage: strict/);
+    assert.deepEqual(env.log().filter((l) => l.kind === 'mcp-result'), [], 'the result never reached Claude Code, so no further billed request went out');
+  } finally { await env.service.close(); }
+});
+
+test('ask: a late billing report is asked about before the tool results go on; a no keeps them from Claude Code', async () => {
+  const asked: string[] = [];
+  const env = setup([{ steps: [{ overageInUse: true, billingDelayMs: 400, toolCalls: [{ name: 'read_note', args: { name: 'groceries' } }] }, { overageInUse: true, text: 'never' }] }],
+    { extraUsage: { ask: async (s) => { asked.push(s); return false; }, allowed: new Set(), declined: new Set() } });
+  try {
+    extraSettings(env, 'ask');
+    const messages: Message[] = [user('Fruit on my note?')];
+    const call = await step(env, messages);
+    await new Promise((r) => setTimeout(r, 600));
+    const id = call.msg.content.find((c) => c.type === 'toolCall')!.id;
+    messages.push(call.msg as Message, result(id, 'read_note', 'a mango'));
+    const r = await step(env, messages);
+    assert.equal(r.msg.stopReason, 'error');
+    assert.deepEqual(asked, ['s1'], 'asked once');
+    assert.deepEqual(env.log().filter((l) => l.kind === 'mcp-result'), [], 'declined: the result never reached Claude Code');
+  } finally { await env.service.close(); }
+});
+
 test('allow: a process still billed to Extra Usage warns on every turn, though Claude Code reports the state once', async () => {
   const warned: string[] = [];
   const env = setup([{ steps: [{ overageInUse: true, text: 'one' }, { overageInUse: true, text: 'two' }, { overageInUse: true, text: 'three' }] }], { extraUsage: { warn: (t) => warned.push(t) } });

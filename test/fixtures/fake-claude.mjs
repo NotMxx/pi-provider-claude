@@ -5,7 +5,7 @@
 // The extension passes only a few variables through, so the fake finds its files in CLAUDE_CONFIG_DIR, which it always gets.
 // `script.json` there: an array of { match?: string, steps: Step[] }. The first entry whose `match` appears in the
 // system prompt is used; its position is kept in `script.json.<entry>.pos`, so it continues across processes.
-// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse? }
+// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs? }
 // `overage` marks the response as drawn from usage credits (Extra Usage) with `isUsingOverage` (a plan window used up);
 // `overageInUse` marks it the way Anthropic reports third-party Extra Usage billing (`overageInUse`, `rateLimitType: overage`).
 // The billing state goes out as a `rate_limit_event` after the message ends, and only when it changed, as Claude Code does.
@@ -100,7 +100,12 @@ async function respond() {
   out({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: stop }, usage: { output_tokens: usage.output_tokens } } });
   out({ type: 'stream_event', event: { type: 'message_stop' } });
   // As Claude Code 2.1.346 does: the billing state after the message has ended, and only when it changed.
-  if (JSON.stringify(info) !== lastInfo) { out({ type: 'rate_limit_event', rate_limit_info: info }); lastInfo = JSON.stringify(info); }
+  if (JSON.stringify(info) !== lastInfo) {
+    lastInfo = JSON.stringify(info);
+    // `billingDelayMs`: the report comes late (a loaded machine), after the extension stopped waiting for it.
+    if (step.billingDelayMs) setTimeout(() => out({ type: 'rate_limit_event', rate_limit_info: info }), step.billingDelayMs);
+    else out({ type: 'rate_limit_event', rate_limit_info: info });
+  }
   if (!calls.length) { out({ type: 'result', subtype: 'success', is_error: false, result: step.text ?? '' }); return; }
   // Like Claude Code: one MCP call at a time, in order, then the model continues on its own.
   for (const c of calls) {

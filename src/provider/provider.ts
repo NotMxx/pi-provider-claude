@@ -116,11 +116,8 @@ const isAlive = (pid: number) => {
 /**
  * A pooled process: its settings, the pi session it serves, whether it started with no tools (a one-shot call), the
  * system messages it has been given (its prompt, then those sent as reminders; `systemKey` each) and the characters of
- * reminders sent to it.
- */
-/**
- * A warm process. `overage` is the billing state it last reported: Claude Code reports the state only when it changes,
- * so a process billed to Extra Usage stays so for the next responses until it reports otherwise.
+ * reminders sent to it. `overage` is the billing state it last reported: Claude Code reports the state only when it
+ * changes, so a process billed to Extra Usage stays so for the next responses until it reports otherwise.
  */
 type Pooled = ClaudeProcess & {
   configKey: string; session?: string; oneShot: boolean; system: string[]; reminded: number; overage?: boolean;
@@ -219,7 +216,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, effort, maxTokens, tools, ...(history ? { history } : {}), input,
       }, model);
 
-      proc = await continueWarm(configKey, want, system, conversation, fps, payload, opts?.sessionId, tools.length === 0);
+      proc = await continueWarm(configKey, want, system, conversation, fps, payload, opts?.sessionId, tools.length === 0, { current, sessionKey, signal });
       if (!proc) {
         const claudePath = await options.binary();
         if (closed) throw new Error(`${PROVIDER_ID} provider is closed`);
@@ -305,7 +302,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
    * which reach Claude Code as answers to its calls, they wait for that input).
    */
   async function continueWarm(configKey: string, want: Want, system: SystemState, conversation: Message[], fps: string[], payload: (input: unknown) => unknown,
-    session: string | undefined, oneShot: boolean) {
+    session: string | undefined, oneShot: boolean, billing: { current: ClaudeSettings; sessionKey: string; signal?: AbortSignal }) {
     for (const p of pool) {
       if (!p.alive) { pool.delete(p); continue; }
       if (p.busy || p.seen.length >= fps.length) continue;
@@ -320,6 +317,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       if (fits && p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) {
         const results = new Map<string, ToolResult>(rest.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
         if (p.awaiting.every((a) => results.has(a.id))) {
+          await guardLateBilling(p, billing);
           p.busy = true;
           await updateOrRetire(p, want);
           await payload(rest.map((m: any) => ({ type: 'tool_result', tool_use_id: toolId(m.toolCallId) })));
@@ -347,6 +345,26 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       void p.stop();
     }
     return undefined;
+  }
+
+  /**
+   * Tool results are what makes Claude Code send its next request. A billing report that came after the answer was
+   * handed to pi (later than the turn waits for it) is still in the queue here, so an answer billed to Extra Usage is
+   * stopped (strict) or asked about (ask) before its results go on and another billed request is made. The turn that
+   * reads the report warns as usual; a process that is stopped here is retired.
+   */
+  async function guardLateBilling(p: Pooled, billing: { current: ClaudeSettings; sessionKey: string; signal?: AbortSignal }) {
+    const mode = billing.current.extraUsage;
+    if (mode !== 'strict' && mode !== 'ask') return;
+    const reports = p.queued().filter((e) => e?.type === 'rate_limit_event');
+    if (!reports.length || !billedToExtraUsage(reports.at(-1).rate_limit_info ?? {})) return;
+    try {
+      await guardExtraUsage({ ...(options.extraUsage ?? {}), warn: undefined }, billing.current, billing.sessionKey, billing.signal);
+    } catch (e) {
+      pool.delete(p);
+      void p.stop();
+      throw e;
+    }
   }
 
   /** A refused hot change (a model not on the plan, a dead process) retires the process instead of leaving it busy. */
@@ -399,7 +417,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         try {
           e = await proc.next(signal ? AbortSignal.any([signal, wait]) : wait);
         } catch (error) {
-          if (signal?.aborted) throw error;
+          // Only the end of the wait ends it quietly.
+          if (signal?.aborted || !wait.aborted) throw error;
           break;
         }
         if (e === undefined || e.type === 'exit') break;
