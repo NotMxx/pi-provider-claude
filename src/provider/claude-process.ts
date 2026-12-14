@@ -336,6 +336,11 @@ export class ClaudeProcess {
     return this.events;
   }
 
+  /** Puts back an event `next` returned that the caller turned out not to be the one to read: it is the next one `next` returns. */
+  unread(event: unknown) {
+    this.events.unshift(event);
+  }
+
   async next(signal?: AbortSignal): Promise<any> {
     for (;;) {
       if (this.events.length) return this.events.shift();
