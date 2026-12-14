@@ -159,8 +159,9 @@ test('turn-end records the API\'s cache miss reason as a bounded enumerated stri
   } finally { await env.service.close(); }
 });
 
-test('user messages after tool results start a new process, and the reason and the old process end are recorded', async () => {
-  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Done.' }] }], { settings: () => settings() });
+test('user messages after only some of the awaited tool results start a new process, and the reason and the old process end are recorded', async () => {
+  const calls = { toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'get_weather', args: { city: 'x' } }] };
+  const env = setup([{ steps: [calls, { text: 'Done.' }] }], { settings: () => settings() });
   try {
     const first = await step(env, [user('Fruit?')]);
     const second = await step(env, [user('Fruit?'), first.msg, result('toolu_fake_1_0', 'read_note', 'eggs'), user('A note from pi')]);
@@ -173,6 +174,20 @@ test('user messages after tool results start a new process, and the reason and t
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'not-continuable');
     assert.equal(skip.process, named(env.trace(), 'process-end')[0].process);
     assert.notEqual(skip.process, named(env.trace(), 'decision')[1].process);
+  } finally { await env.service.close(); }
+});
+
+test('S2: tool results followed by user messages are recorded as continued-tool-results with the number of user messages, and no skip', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Done.' }] }], { settings: () => settings() });
+  try {
+    const first = await step(env, [user('Fruit?')]);
+    await step(env, [user('Fruit?'), first.msg, result('toolu_fake_1_0', 'read_note', 'eggs'), user('A note from pi'), user('Another')]);
+    assert.deepEqual(decisions(env), ['new-process', 'continued-tool-results']);
+    assert.deepEqual(named(env.trace(), 'skip'), []);
+    const { process: id, results, userMessages } = named(env.trace(), 'decision')[1];
+    assert.deepEqual([results, userMessages], [1, 2]);
+    assert.equal(id, named(env.trace(), 'decision')[0].process, 'the same process');
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1);
   } finally { await env.service.close(); }
 });
 

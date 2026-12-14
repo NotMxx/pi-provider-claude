@@ -375,16 +375,32 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       await guardLateBilling(p, billing);
       const rest = conversation.slice(p.seen.length);
       const fits = p.configKey === configKey && p.system.length <= system.keys.length && p.system.every((k, i) => k === system.keys[i]);
-      if (fits && p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) {
-        const results = new Map<string, ToolResult>(rest.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
-        if (p.awaiting.every((a) => results.has(a.id))) {
-          p.busy = true;
-          await updateOrRetire(p, want, skip);
-          await payload(rest.map((m: any) => ({ type: 'tool_result', tool_use_id: toolId(m.toolCallId) })));
-          tr('decision', { decision: 'continued-tool-results', process: idOf(p), results: results.size });
-          p.deliver(results);
-          return p;
+      // The tool results the process awaits, which may be followed by user messages (a note pi or an extension adds, a
+      // steering message): the results answer Claude's calls and the messages, as one input in order, go to the same
+      // request. Without all the results, or past the reminder cap, it is a new process.
+      const lead = rest.findIndex((m) => m?.role !== 'toolResult');
+      const answers = lead < 0 ? rest : rest.slice(0, lead);
+      const following = lead < 0 ? [] : rest.slice(lead);
+      const results = new Map<string, ToolResult>(answers.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
+      const answered = p.awaiting.length > 0 && p.awaiting.every((a) => results.has(a.id));
+      const toolReminder = fits && following.length ? systemReminder(system.messages.slice(p.system.length)) : '';
+      const capped = following.length > 0 && p.reminded + toolReminder.length > maxReminderChars;
+      if (fits && answered && following.every((m) => m?.role === 'user') && !capped) {
+        p.busy = true;
+        await updateOrRetire(p, want, skip);
+        const input = following.length ? [...(toolReminder ? [{ type: 'text', text: toolReminder }] : []), ...(toAnthropic(following)[0]?.content ?? [])] : [];
+        await payload([...answers.map((m: any) => ({ type: 'tool_result', tool_use_id: toolId(m.toolCallId) })), ...input]);
+        tr('decision', { decision: 'continued-tool-results', process: idOf(p), results: results.size, ...(following.length ? { userMessages: following.length } : {}) });
+        // The messages go in first, while Claude Code waits for its tool: it takes a message that arrives during a turn
+        // into the next request, beside the tool results (2.1.346), where one sent after the results would be a turn of
+        // its own, with an answer pi never reads.
+        if (input.length) {
+          p.send(input);
+          p.system = system.keys;
+          p.reminded += toolReminder.length;
         }
+        p.deliver(results);
+        return p;
       }
       // New user messages, one or several at once (pi can add a note or a background agent's wake beside the prompt):
       // they go in as one input, in order, as the history conversion merges consecutive user messages.
@@ -407,6 +423,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       else if (!fits) skip(p, p.system[0] !== system.keys[0] ? 'system-prompt-changed' : 'system-messages-changed');
       else if (p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) skip(p, 'tool-results-missing');
       else if (!p.awaiting.length && rest.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached');
+      else if (answered && following.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached');
       else skip(p, 'new-input-not-continuable', { roles: rest.map((m) => m?.role) });
       retire(p, 'not-continuable');
     }

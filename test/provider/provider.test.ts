@@ -296,8 +296,8 @@ test('a history that ends in tool results (a restart mid-tool) continues with an
   } finally { await env.service.close(); }
 });
 
-test('a message pi adds after the tool results (steering) resumes in a new process and retires the old one', async () => {
-  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Steered.' }] }]);
+test('a message pi adds after only some of the awaited tool results resumes in a new process and retires the old one', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'get_weather', args: { city: 'x' } }] }, { text: 'Steered.' }] }]);
   try {
     const messages: Message[] = [user('Go')];
     const first = await step(env, messages);
@@ -309,6 +309,86 @@ test('a message pi adds after the tool results (steering) resumes in a new proce
     assert.match(spawns[1].resume, /tool_result/);
     await new Promise((r) => setTimeout(r, 300));
     assert.throws(() => process.kill(spawns[0].pid, 0), 'the superseded process was stopped');
+  } finally { await env.service.close(); }
+});
+
+// What a warm process is sent when it is continued: the host's answers to Claude's tool calls and the user messages, in the
+// order the fake received them. The messages go in first, while Claude waits for its tool, so that Claude Code takes them
+// into the request that carries the results (`injected-user`); sent after the answers they would be a turn of their own
+// (`late-user`), answered with a response pi never reads.
+const wireOrder = (env: Env) => env.log().filter((l) => l.kind === 'tool-answer' || (l.kind === 'stdin' && l.msg.type === 'user'))
+  .map((l) => l.kind === 'tool-answer' ? `answer ${l.name}: ${JSON.stringify(l.result.content[0].text)}` : `user ${JSON.stringify(l.msg.message.content)}`);
+const text = (t: string) => ({ type: 'text', text: t });
+
+test('S2: tool results followed by user messages continue the same process: the messages go in, in order, while it waits, and the results answer the awaited calls', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'get_weather', args: { city: 'x' } }] }, { text: 'Steered.' }] }]);
+  try {
+    const messages: Message[] = [user('Go')];
+    const first = await step(env, messages);
+    const process0 = env.log().find((l) => l.kind === 'spawn').pid;
+    messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'), result('toolu_fake_1_1', 'get_weather', 'sunny'), user('Actually, stop.'), user('And say why.'));
+    const r = await step(env, messages);
+    assert.equal(r.msg.stopReason, 'stop', r.msg.errorMessage);
+    assert.deepEqual(r.msg.content, [text('Steered.')]);
+    const log = env.log();
+    assert.deepEqual(log.filter((l) => l.kind === 'spawn').map((l) => l.pid), [process0], 'no new process');
+    assert.deepEqual(log.filter((l) => l.kind === 'synthetic'), [], 'no resumed history, so no junction');
+    assert.deepEqual(wireOrder(env), [
+      `user ${JSON.stringify([text('Go')])}`,
+      `user ${JSON.stringify([text('Actually, stop.'), text('And say why.')])}`,
+      'answer read_note: "A"',
+      'answer get_weather: "sunny"',
+    ]);
+    assert.deepEqual(log.filter((l) => l.kind === 'injected-user').map((l) => l.count), [1], 'the messages went into the request that carries the results');
+    assert.deepEqual(log.filter((l) => l.kind === 'late-user'), [], 'and not into a turn of their own');
+    assert.doesNotThrow(() => process.kill(process0, 0), 'the process is still the conversation\'s');
+    // And it goes on: the next message is a plain continuation of that process.
+    messages.push(r.msg, user('Thanks'));
+    await step(env, messages);
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1);
+  } finally { await env.service.close(); }
+});
+
+test('S2: a system change made with the tool results and the user message goes in as one reminder, before the user content', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Steered.' }] }]);
+  try {
+    const messages: Message[] = [user('Go')];
+    const first = await step(env, messages);
+    messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'), sys('Be brief.'), user('Actually, stop.'));
+    assert.deepEqual((await step(env, messages)).msg.content, [text('Steered.')]);
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1);
+    assert.deepEqual(wireOrder(env).slice(1), [`user ${JSON.stringify([reminder('Be brief.'), text('Actually, stop.')])}`, 'answer read_note: "A"']);
+  } finally { await env.service.close(); }
+});
+
+test('S2: tool results and a user message still start a new process when a setting, the leading prompt or the reminder cap says so', async () => {
+  const cases: Array<[string, (env: Env) => Extra, Options]> = [
+    ['a changed reasoning level', () => ({ reasoning: 'high' }), {}],
+    ['a changed leading prompt', () => ({ systemPrompt: 'You are another pi.' }), {}],
+    ['reminders past the cap', () => ({}), { maxReminderChars: 5 }],
+  ];
+  for (const [name, change, options] of cases) {
+    const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Fresh.' }] }], options);
+    try {
+      const messages: Message[] = [user('Go')];
+      const first = await step(env, messages);
+      messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'), ...(name === 'reminders past the cap' ? [sys('A long enough reminder.')] : []), user('Actually, stop.'));
+      assert.deepEqual((await step(env, messages, change(env))).msg.content, [text('Fresh.')], name);
+      assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 2, `${name}: a new process`);
+    } finally { await env.service.close(); }
+  }
+});
+
+test('PRESERVE: tool results alone continue the warm process with no user input sent', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Read.' }] }]);
+  try {
+    const messages: Message[] = [user('Go')];
+    const first = await step(env, messages);
+    messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'));
+    assert.deepEqual((await step(env, messages)).msg.content, [text('Read.')]);
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1);
+    assert.deepEqual(wireOrder(env), [`user ${JSON.stringify([text('Go')])}`, 'answer read_note: "A"']);
+    assert.equal(env.log().filter((l) => l.kind === 'queued-user').length, 0, 'no user input goes in with tool results alone');
   } finally { await env.service.close(); }
 });
 
