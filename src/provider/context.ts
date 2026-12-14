@@ -15,7 +15,7 @@ import { TEMP } from './claude-process.ts';
 /** How long kept notes are used: the prompt cache's lifetime (Claude Code asks for one hour), after which they serve nothing. */
 export const CONTEXT_TTL_MS = 60 * 60_000;
 
-type Kept = { model: string; day: string; messages: number; prefix: string; entries: Array<Record<string, unknown>> };
+type Kept = { model: string; claudeCodeContext: boolean; day: string; messages: number; prefix: string; entries: Array<Record<string, unknown>> };
 
 /** The local day, as Claude Code dates its note. */
 const dayOf = (time: number) => { const d = new Date(time); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
@@ -77,30 +77,33 @@ export function notesOf(transcript: string): Array<Record<string, unknown>> {
 
 /**
  * Keeps `entries`, the notes a process running `model` added after the conversation `fingerprints` (one per pi message),
- * for `key`.
+ * for `key`, with the Claude Code context setting it ran with: the notes hold what that context added (the account's
+ * email among it), so they are not put back once the setting is switched.
  */
-export function keepContext(dir: string, key: string, model: string, fingerprints: string[], entries: Array<Record<string, unknown>>, now = Date.now()) {
+export function keepContext(dir: string, key: string, model: string, claudeCodeContext: boolean, fingerprints: string[], entries: Array<Record<string, unknown>>, now = Date.now()) {
   if (!entries.length) return;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const kept: Kept = { model, day: dayOf(now), messages: fingerprints.length, prefix: digest(fingerprints), entries };
+  const kept: Kept = { model, claudeCodeContext, day: dayOf(now), messages: fingerprints.length, prefix: digest(fingerprints), entries };
   writePrivate(fileOf(dir, key), JSON.stringify(kept));
 }
 
 /**
  * The notes kept for `key`, if they are recent, from today (one of them says the date), name `model` (one says which
- * model answers; another model's process starts a new cache anyway) and follow a leading part of the conversation `fingerprints` other than all of it,
- * with how many pi messages they follow.
+ * model answers; another model's process starts a new cache anyway), were saved with the same Claude Code context setting
+ * (`claudeCodeContext`: with it on they hold the account's email, which must not reach a model that was not meant to see
+ * it; notes saved before the setting was stored count as another one) and follow a leading part of the conversation
+ * `fingerprints` other than all of it, with how many pi messages they follow.
  */
-export function keptContext(dir: string, key: string, model: string, fingerprints: string[], now = Date.now()): { messages: number; entries: SessionContext['entries'] } | undefined {
-  const found = inspectContext(dir, key, model, fingerprints, now);
+export function keptContext(dir: string, key: string, model: string, claudeCodeContext: boolean, fingerprints: string[], now = Date.now()): { messages: number; entries: SessionContext['entries'] } | undefined {
+  const found = inspectContext(dir, key, model, claudeCodeContext, fingerprints, now);
   return 'miss' in found ? undefined : found;
 }
 
 /** Why `keptContext` found nothing (the diagnostic trace records it). */
-export type ContextMiss = 'none-kept' | 'unreadable' | 'older-than-1h' | 'other-model' | 'other-day' | 'invalid-count' | 'ahead-of-conversation' | 'prefix-differs';
+export type ContextMiss = 'none-kept' | 'unreadable' | 'older-than-1h' | 'other-model' | 'context-changed' | 'other-day' | 'invalid-count' | 'ahead-of-conversation' | 'prefix-differs';
 
 /** What `keptContext` returns, or the first condition that failed. */
-export function inspectContext(dir: string, key: string, model: string, fingerprints: string[], now = Date.now()):
+export function inspectContext(dir: string, key: string, model: string, claudeCodeContext: boolean, fingerprints: string[], now = Date.now()):
   { messages: number; entries: SessionContext['entries'] } | { miss: ContextMiss } {
   const file = fileOf(dir, key);
   let mtime: number;
@@ -118,6 +121,7 @@ export function inspectContext(dir: string, key: string, model: string, fingerpr
     return { miss: 'unreadable' };
   }
   if (kept.model !== model) return { miss: 'other-model' };
+  if (kept.claudeCodeContext !== claudeCodeContext) return { miss: 'context-changed' };
   if (kept.day !== dayOf(now)) return { miss: 'other-day' };
   if (!Number.isInteger(kept.messages) || kept.messages < 1) return { miss: 'invalid-count' };
   if (kept.messages >= fingerprints.length) return { miss: 'ahead-of-conversation' };

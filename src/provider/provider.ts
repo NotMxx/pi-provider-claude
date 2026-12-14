@@ -359,7 +359,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           // Claude Code's context notes go back where the process that added them had them; a process that has none to
           // put back records the ones Claude Code adds after its live message, for the processes after it. Not for
           // one-shot calls, whose conversation is their own.
-          const found = tools.length ? inspectContext(paths.contextDir, conversationKey, model.id, fps) : undefined;
+          const found = tools.length ? inspectContext(paths.contextDir, conversationKey, model.id, current.claudeCodeContext, fps) : undefined;
           const kept = found && !('miss' in found) ? found : undefined;
           const after = kept ? toAnthropic(conversation.slice(0, kept.messages)).length : 0;
           const context = kept && after <= history.length ? { after, entries: kept.entries } : undefined;
@@ -408,7 +408,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         proc.marks.push(markOf(proc.seen, reported.entry, output.content.flatMap((c) => c.type === 'toolCall' ? [toolId(c.id)] : [])));
       }
       if (proc.contextKey !== undefined) {
-        if (proc.capture) { if (!loggedOutSince(paths.data, proc.born)) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.capture, notesOf(proc.transcript())); }
+        if (proc.capture) { if (!loggedOutSince(paths.data, proc.born)) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.config.claudeCodeContext, proc.capture, notesOf(proc.transcript())); }
         else touchContext(paths.contextDir, proc.contextKey);
         proc.capture = undefined;
       }

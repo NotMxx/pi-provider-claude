@@ -64,6 +64,15 @@ test('a new process says whether it resumed natively or was rebuilt, and why not
   assert.ok(!formatTraceSummary(s, 'f').includes('Secret'));
 });
 
+test('a rebuilt process whose kept context notes were saved with the other Claude Code context setting shows context-changed', () => {
+  const s = summarizeTrace([
+    turn('2026-12-14T06:00:00.000Z'),
+    line('2026-12-14T06:00:00.100Z', 'decision', { decision: 'new-process', process: 'aaaaaaaa', resume: 'rebuilt', nativeMiss: 'context-changed', contextReused: false, contextMiss: 'context-changed' }),
+  ].join('\n') + '\n');
+  assert.deepEqual(s.newProcesses.map((p) => p.reasons), [['no warm process (rebuilt: context-changed) (context notes: context-changed)']]);
+  assert.match(formatTraceSummary(s, 'f'), /aaaaaaaa {2}no warm process \(rebuilt: context-changed\) \(context notes: context-changed\)/);
+});
+
 test('malformed lines are ignored and counted, and counters that are not numbers count as zero', () => {
   const s = summarizeTrace([
     'not json', '', '[1,2]', '{"event":3}', '{"t":"x"}', 'null',

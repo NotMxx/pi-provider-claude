@@ -455,15 +455,15 @@ test('R3-004: inspectContext tells a missing notes file from a damaged or unread
   const dir = join(root, 'context');
   const now = Date.now();
   const fps = ['a', 'b', 'c'];
-  assert.deepEqual(inspectContext(dir, 'k', 'm', fps, now), { miss: 'none-kept' }, 'no folder');
-  keepContext(dir, 'k', 'm', ['a'], [{ type: 'attachment' }], now);
-  assert.deepEqual(inspectContext(dir, 'other', 'm', fps, now), { miss: 'none-kept' }, 'no file for this key');
-  assert.deepEqual(inspectContext(dir, 'k', 'm', fps, now), { messages: 1, entries: [{ type: 'attachment' }] });
-  assert.deepEqual(inspectContext(dir, 'k', 'm', ['a'], now), { miss: 'ahead-of-conversation' });
+  assert.deepEqual(inspectContext(dir, 'k', 'm', false, fps, now), { miss: 'none-kept' }, 'no folder');
+  keepContext(dir, 'k', 'm', false, ['a'], [{ type: 'attachment' }], now);
+  assert.deepEqual(inspectContext(dir, 'other', 'm', false, fps, now), { miss: 'none-kept' }, 'no file for this key');
+  assert.deepEqual(inspectContext(dir, 'k', 'm', false, fps, now), { messages: 1, entries: [{ type: 'attachment' }] });
+  assert.deepEqual(inspectContext(dir, 'k', 'm', false, ['a'], now), { miss: 'ahead-of-conversation' });
   const [name] = readdirSync(dir);
   rmSync(join(dir, name!));
   mkdirSync(join(dir, name!));
-  assert.deepEqual(inspectContext(dir, 'k', 'm', fps, now), { miss: 'unreadable' }, 'a folder where the file should be');
+  assert.deepEqual(inspectContext(dir, 'k', 'm', false, fps, now), { miss: 'unreadable' }, 'a folder where the file should be');
 });
 
 test('R3-006: the end of a turn reports only counters that are numbers, whatever the usage is, and an error turn still ends with an error event', async () => {
@@ -479,3 +479,56 @@ test('R3-006: the end of a turn reports only counters that are numbers, whatever
     assert.deepEqual([end.input, end.output, end.cacheRead, end.stopReason], [null, null, 5, 'error']);
   } finally { await env.service.close(); }
 });
+
+// T5c: kept context notes belong to the Claude Code context setting they were saved with (they hold the account's email when it was on).
+// A new process after the first one, rebuilt (nothing kept to resume natively), the setting `first` for the first and `second` for the second.
+async function contextSwitch(first: boolean, second: boolean, tamper: (file: string) => void = () => {}) {
+  let on = first;
+  const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings({ claudeCodeContext: on }) });
+  writeFileSync(env.paths.transcriptDir, '');
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages, { maxTokens: 1000 })).msg, user('two'));
+    const [name] = readdirSync(env.paths.contextDir);
+    assert.ok(name, 'the first process kept its notes');
+    tamper(join(env.paths.contextDir, name!));
+    on = second;
+    await step(env, messages, { maxTokens: 2000 });
+    return { decision: named(env.trace(), 'decision').at(-1), kept: JSON.parse(readFileSync(join(env.paths.contextDir, name!), 'utf8')) };
+  } finally { await env.service.close(); }
+}
+
+test('T5c: notes saved with Claude Code context on are not put back with it off, and the decision says context-changed', async () => {
+  const { decision } = await contextSwitch(true, false);
+  assert.deepEqual([decision.decision, decision.contextReused, decision.contextMiss], ['new-process', false, 'context-changed']);
+});
+
+test('T5c: notes saved with Claude Code context off are not put back with it on either', async () => {
+  const { decision } = await contextSwitch(false, true);
+  assert.deepEqual([decision.contextReused, decision.contextMiss], [false, 'context-changed']);
+});
+
+test('T5c (preserve): with the same setting the kept notes are still reused, on or off', async () => {
+  for (const on of [true, false]) {
+    const { decision, kept } = await contextSwitch(on, on);
+    assert.deepEqual([decision.contextReused, decision.contextMiss], [true, undefined], `context ${on}`);
+    assert.equal(kept.claudeCodeContext, on, 'the setting is stored with the notes');
+  }
+});
+
+test('T5c: notes saved before the setting was stored are not put back, and are replaced by the new process\'s own', async () => {
+  const { decision, kept } = await contextSwitch(false, false, edit((k) => { delete k.claudeCodeContext; }));
+  assert.deepEqual([decision.contextReused, decision.contextMiss], [false, 'context-changed']);
+  assert.equal(kept.claudeCodeContext, false, 'dropped once: the new process kept its own notes');
+});
+
+test('T5c: inspectContext names context-changed, and keeps its other reasons', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ppc-ctx-'));
+  roots.push(dir);
+  const now = Date.now();
+  keepContext(dir, 'k', 'm', false, ['a'], [{ type: 'attachment' }], now);
+  assert.deepEqual(inspectContext(dir, 'k', 'm', false, ['a', 'b'], now), { messages: 1, entries: [{ type: 'attachment' }] });
+  assert.deepEqual(inspectContext(dir, 'k', 'm', true, ['a', 'b'], now), { miss: 'context-changed' });
+  assert.deepEqual(inspectContext(dir, 'k', 'other', true, ['a', 'b'], now), { miss: 'other-model' }, 'the model is checked first');
+});
+
