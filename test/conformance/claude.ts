@@ -29,6 +29,9 @@ const ORG = '00000000-0000-4000-8000-000000000002';
  * give the service: a script that points the real binary at the mock, since the extension passes no `ANTHROPIC_*`
  * variable through.
  */
+/** The made-up sign-in's account email, which Claude Code puts in front of the conversation unless the extension hides it. */
+export const EMAIL = 'conformance@example.invalid';
+
 export function fakeInstall(binary: string, apiUrl: string): { paths: DataPaths; binary: string; root: string } {
   const root = mkdtempSync(join(tmpdir(), 'ppc-conformance-'));
   const paths = dataPaths(join(root, 'data'));
@@ -42,7 +45,7 @@ export function fakeInstall(binary: string, apiUrl: string): { paths: DataPaths;
     },
   }), { mode: 0o600 });
   writeFileSync(join(paths.configDir, '.claude.json'), JSON.stringify({
-    oauthAccount: { accountUuid: ACCOUNT, organizationUuid: ORG, emailAddress: 'conformance@example.invalid', billingType: 'stripe_subscription', organizationRole: 'admin', hasExtraUsageEnabled: true },
+    oauthAccount: { accountUuid: ACCOUNT, organizationUuid: ORG, emailAddress: EMAIL, billingType: 'stripe_subscription', organizationRole: 'admin', hasExtraUsageEnabled: true },
     userID: '0'.repeat(64),
   }), { mode: 0o600 });
   const wrapper = join(root, 'claude');

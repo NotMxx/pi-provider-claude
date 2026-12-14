@@ -1,7 +1,7 @@
 // One Claude Code run for the web tools, from sottile-plugin-claude's `src/web/run.ts`: the pinned binary, signed in with
 // the owner's subscription in the extension's own config folder, answers one prompt with only the tools named
 // (`WebSearch`, `WebFetch`, or none), in a private throwaway folder under `tmpDir`, and is stopped at the time cap.
-// Nothing else of Claude Code is on: no settings, MCP servers, memory, skills or session file.
+// Nothing else of Claude Code is on: no settings, MCP servers, memory, skills, session file or account email.
 //
 // Unlike Sottile's, it reads Claude Code's events as they come, so a request billed to Extra Usage reaches the same
 // usage-credit guard as a conversation turn (see billing.ts) while it runs, and a refusal stops it at once.
@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { billedToExtraUsage, classifiedMessage, EXTRA_USAGE_REJECTION, limitMessage, type RateLimitInfo } from '../billing.ts';
 import type { Usage } from '@earendil-works/pi-ai';
 import { claudeEnv, type DataPaths } from '../env.ts';
+import { hideAccountEmail } from '../privacy.ts';
 
 export interface ClaudeRun {
   prompt: string;
@@ -76,6 +77,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>): R
       '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--no-chrome',
       '--model', run.model, '--system-prompt', run.system];
     const env = claudeEnv(paths);
+    hideAccountEmail(paths.configDir);
     await mkdir(paths.tmpDir, { recursive: true, mode: 0o700 });
     const cwd = await mkdtemp(join(paths.tmpDir, 'web-')); // mode 0700
     const events: Event[] = [];

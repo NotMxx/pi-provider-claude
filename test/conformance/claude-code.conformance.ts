@@ -13,7 +13,7 @@ import { openClaudeService, type ClaudeService } from '../../src/provider/provid
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { claudeRunner } from '../../src/web/run.ts';
 import { webRequests } from '../../src/web/web.ts';
-import { fakeInstall, pinnedBinary, sealNetwork } from './claude.ts';
+import { EMAIL, fakeInstall, pinnedBinary, sealNetwork } from './claude.ts';
 import { sharedPrefix, startMockApi, type Captured, type MockApi } from './mock-api.ts';
 
 /**
@@ -90,6 +90,18 @@ test('a turn: pi\'s system prompt and model reach the API, and only pi\'s tools,
   // Claude Code's own tools would reach the model beside pi's: the extension promises pi's tools only.
   assert.deepEqual((req.body.tools ?? []).map((t: any) => t.name), ['mcp__pi__read_note']);
   assert.match(String(req.headers.authorization), /^Bearer sk-ant-oat01-conformance/, 'the subscription sign-in is not what authenticates the request');
+});
+
+// Claude Code puts the account's email in front of the first message (for commit authorship). With its context off the
+// extension removes the email from Claude Code's config, so the model never sees it; with it on, Claude Code keeps it.
+test('the account email reaches the model only with Claude Code context on', async () => {
+  for (const claudeCodeContext of [false, true]) {
+    const s = service({ claudeCodeContext });
+    const from = api.requests.length;
+    api.reply = () => ({ blocks: [{ type: 'text', text: 'ok' }] });
+    await turn(s, [user('Hello')]);
+    assert.equal(JSON.stringify(since(from)[0]!.body).includes(EMAIL), claudeCodeContext, `context ${claudeCodeContext ? 'on' : 'off'}`);
+  }
 });
 
 // pi offers "off" only where Claude Code turns thinking off: the extension marks it unsupported on the models where it
@@ -295,6 +307,7 @@ test('a web search runs Claude Code\'s WebSearch and its results come back', asy
   const first = since(from)[0]!.body;
   assert.equal(first.model, 'claude-haiku-5-5');
   assert.deepEqual((first.tools ?? []).map((t: any) => t.name), ['WebSearch'], 'the search run sees tools besides WebSearch');
+  assert.ok(!since(from).some((r) => JSON.stringify(r.body).includes(EMAIL)), 'the search run sent the account email');
 });
 
 test('nothing but the Messages API was asked for', () => {
