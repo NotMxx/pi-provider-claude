@@ -45,11 +45,18 @@ test('kept notes are used for the conversation they follow while it goes on, and
   assert.deepEqual(keptContext(d, 'k', 'm', conversation), { messages: 1, entries: [note('date', 'x')] });
   assert.equal(keptContext(d, 'other', 'm', conversation), undefined, 'another conversation');
   assert.equal(keptContext(d, 'k', 'another model', conversation), undefined, 'they name the model that answered');
+  // The notes say the date: after midnight a new process gets today's, not yesterday's.
+  const late = new Date(); late.setHours(23, 59, 0, 0);
+  keepContext(d, 'late', 'm', ['a'], [note('date', 'today')], late.getTime());
+  touchContext(d, 'late', late.getTime());
+  assert.ok(keptContext(d, 'late', 'm', conversation, late.getTime() + 30_000), 'the same day');
+  assert.equal(keptContext(d, 'late', 'm', conversation, late.getTime() + 90_000), undefined, 'the next day');
   assert.equal(keptContext(d, 'k', 'm', ['z', 'b', 'c']), undefined, 'the message they follow changed');
   assert.equal(keptContext(d, 'k', 'm', ['a']), undefined, 'nothing after them to resume');
   assert.equal(keptContext(d, 'k', 'm', conversation, Date.now() + CONTEXT_TTL_MS + 1000), undefined, 'their prompt cache expired');
   touchContext(d, 'k', Date.now() + CONTEXT_TTL_MS);
   assert.ok(keptContext(d, 'k', 'm', conversation, Date.now() + CONTEXT_TTL_MS + 1000), 'a turn that read the cache keeps them');
+  rmSync(join(d, readdirSync(d).find((n) => statSync(join(d, n)).mtimeMs === late.getTime())!));
   pruneContext(d, Date.now() + 3 * CONTEXT_TTL_MS);
   assert.deepEqual(readdirSync(d), [], 'expired notes are removed');
   keepContext(d, 'k', 'm', ['a'], []);

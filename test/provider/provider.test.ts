@@ -3,7 +3,7 @@
 // (a normalized TranscriptContext), and each answer is pi's own final AssistantMessage, which the next request's
 // transcript carries, as pi's agent loop does.
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -220,6 +220,22 @@ test('what Claude Code recorded for a pi that died is removed when the next pi s
   try {
     await step(env, [user('Hello')]);
     assert.deepEqual(readdirSync(projects).sort(), [liveId, `${liveId}.jsonl`], 'the dead pi\'s record is gone, the live one\'s stays');
+  } finally { await env.service.close(); }
+});
+
+test('a record no process has touched for longer than a process lives is removed, even if its pi seems alive', async () => {
+  const env = setup([{ steps: [{ text: 'Hi.' }] }]);
+  const projects = join(env.paths.configDir, 'projects', '-somewhere');
+  mkdirSync(projects, { recursive: true });
+  // The pid of a pi that died, taken by another process: its mark is never swept.
+  const stale = join(projects, '00000000-0000-4000-8000-0000000000d1.jsonl'), recent = join(projects, '00000000-0000-4000-8000-0000000000e0.jsonl');
+  writeFileSync(stale, '{}\n');
+  writeFileSync(recent, '{}\n');
+  const old = (Date.now() - 26 * 3600_000) / 1000;
+  utimesSync(stale, old, old);
+  try {
+    await step(env, [user('Hello')]);
+    assert.deepEqual(readdirSync(projects), ['00000000-0000-4000-8000-0000000000e0.jsonl']);
   } finally { await env.service.close(); }
 });
 

@@ -8,7 +8,7 @@
 // socket, proxy or secret.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { canonical, userBlocks, type ImagePart, type TextPart } from './history.ts';
@@ -46,6 +46,32 @@ function recordFiles(configDir: string, sessionId: string): string[] {
   let folders: string[];
   try { folders = readdirSync(projects); } catch { return []; }
   return folders.flatMap((f) => [join(projects, f, `${sessionId}.jsonl`), join(projects, f, sessionId)]);
+}
+
+/**
+ * How long a record can go untouched while its process lives: a process waiting for one of pi's tools is kept a day
+ * (see the provider's pool), and one that runs writes to its record.
+ */
+export const RECORD_MAX_AGE_MS = 25 * 3600_000;
+
+/**
+ * Removes records untouched for longer than a process lives: those of a pi that died whose pid another process took,
+ * so its run folder was never swept.
+ */
+export function removeStaleRecords(configDir: string, now = Date.now()) {
+  const projects = join(configDir, 'projects');
+  let folders: string[];
+  try { folders = readdirSync(projects); } catch { return; }
+  for (const folder of folders) {
+    let names: string[];
+    try { names = readdirSync(join(projects, folder)); } catch { continue; }
+    for (const name of names) {
+      const id = name.replace(/\.jsonl$/, '');
+      try {
+        if (name.endsWith('.jsonl') && now - statSync(join(projects, folder, name)).mtimeMs > RECORD_MAX_AGE_MS) removeRecords(configDir, id);
+      } catch { /* gone */ }
+    }
+  }
 }
 
 /** Removes what Claude Code recorded for a session: the conversation, with the account's context notes. */

@@ -183,10 +183,13 @@ test('logout signs out and removes the config folder', async () => {
   signIn(paths);
   const owner = fakeOwner();
   const fake = fakeDeps();
+  mkdirSync(paths.contextDir, { recursive: true });
+  writeFileSync(join(paths.contextDir, 'notes.json'), '{"entries":["the account\'s email"]}');
   assert.equal(await runCommand('claude-logout', '', owner, paths, fake.deps), 0);
   assert.deepEqual(fake.spawned.map((s) => s.args), [['auth', 'logout']]);
   assert.equal(fake.spawned[0]!.options.stdio, 'pipe');
   assert.ok(!existsSync(paths.configDir));
+  assert.ok(!existsSync(paths.contextDir), 'the kept context notes name the account: they go with the sign-in');
   assert.deepEqual(owner.printed, ['Successfully logged out from your Anthropic account.', 'Signed out; the Claude Code login is removed.']);
 });
 

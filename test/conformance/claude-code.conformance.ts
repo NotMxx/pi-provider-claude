@@ -4,7 +4,8 @@
 // Claude Code stops doing it: none compares Claude Code's own prompt text, which changes with every release.
 // `npm run conformance` downloads the pinned binary once (the extension's own checked download) and runs these.
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { normalizeContext, type AssistantMessage, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { claudeModel } from '../../src/models.ts';
@@ -186,6 +187,10 @@ test('a new process (pi restarted, or the warm one went idle) carries the whole 
   const result = resumedRequest!.body.messages.flatMap((m: any) => (Array.isArray(m.content) ? m.content : [])).find((c: any) => c.type === 'tool_result');
   assert.equal(result?.tool_use_id, 'toolu_conformance_1', 'the resumed request lost the tool result');
   assert.match(JSON.stringify(result.content), /mango/, 'the resumed request lost the tool result\'s content');
+  // Each process's record of the conversation (a new one, and a resumed one under --fork-session) is removed with it.
+  await resumed.close();
+  const records = (dir: string): string[] => { try { return readdirSync(dir, { recursive: true }).map(String).filter((n) => n.endsWith('.jsonl')); } catch { return []; } };
+  assert.deepEqual(records(join(made.paths.configDir, 'projects')), [], 'a record of the conversation was left behind');
 });
 
 // Claude Code adds its account and environment context to the first message of a process. A process that resumes a
