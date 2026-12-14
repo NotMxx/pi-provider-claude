@@ -2,12 +2,13 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
+import { CLAUDE_CODE_VERSION } from '../../src/env.ts';
 
 export const FAKE_CLAUDE = new URL('./fake-claude-bin.mjs', import.meta.url);
 
-/** The fake binary's source, reporting `version`. */
-export function fakeClaudeSource(version = '2.1.346'): string {
-  return readFileSync(FAKE_CLAUDE, 'utf8').replace("const VERSION = '2.1.346'", `const VERSION = '${version}'`);
+/** The fake binary's source, reporting `version` (default: the pin). */
+export function fakeClaudeSource(version = CLAUDE_CODE_VERSION): string {
+  return readFileSync(FAKE_CLAUDE, 'utf8').replace("const VERSION = 'FAKE_VERSION'", `const VERSION = '${version}'`);
 }
 
 export interface Entry { name: string; body: string | Buffer; type?: string; prefix?: string }

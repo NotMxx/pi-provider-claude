@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// A fake `claude` for the extension's tests, never the real one. `--version` reports VERSION (tarball.ts rewrites it);
+// A fake `claude` for the extension's tests, never the real one. `--version` reports VERSION, which tarball.ts sets;
 // `auth login` prints Claude Code's real prompts and writes a credentials file for the code "good-code";
 // `auth logout` removes it. FAKE_CLAUDE_LOGIN=hang makes the login wait for its code without ever finishing.
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const VERSION = '2.1.346';
+const VERSION = 'FAKE_VERSION';
 const args = process.argv.slice(2);
 const config = process.env.CLAUDE_CONFIG_DIR;
 if (config && process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ args, config }) + '\n');
