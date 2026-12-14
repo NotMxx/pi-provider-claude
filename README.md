@@ -72,6 +72,8 @@ Turning Web tools off in `/claude-settings` hides both tools from the model at o
 
 Off (the default), pi's system prompt replaces Claude Code's. On (in `/claude-settings`), Claude Code keeps its own system prompt and pi's is added after it.
 
+Claude Code also puts your account's email in front of each conversation, for commit authorship. Off, the extension removes it from its Claude Code config before Claude Code starts, so the model does not see it (signing in again writes it back, and the next start removes it). On, Claude Code keeps it. The web tools never send it.
+
 ## The context window
 
 The models accept 1M tokens. pi compacts the conversation when it nears the window the models declare (by `compaction.reserveTokens`, 16,384 tokens by default), and Claude Code's own compaction is off, so pi owns it.
