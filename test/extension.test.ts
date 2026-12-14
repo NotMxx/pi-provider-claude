@@ -8,6 +8,7 @@ import { normalizeContext, type AssistantMessageEvent, type Message, type Provid
 import { binaryPath, claudePlatform, DownloadDeclined, PINNED } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';
 import { createExtension, ownerOf, type ExtensionOptions } from '../src/extension.ts';
+import { createLimiter, WEB_CONCURRENCY, type Limiter } from '../src/web/limit.ts';
 import { EXTRA_USAGE_WARNING } from '../src/provider/provider.ts';
 import { scratch } from './fixtures/scratch.ts';
 
@@ -18,7 +19,7 @@ const FAKE_RUN = join(import.meta.dirname, 'fixtures', 'fake-claude-run.mjs');
 const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'];
 
 /** A fake pi API recording registrations, and a UI context recording what the extension shows and asks. */
-function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary'], gentleConfigHome: string | null = null, now?: () => number) {
+function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary'], gentleConfigHome: string | null = null, now?: () => number, limiter?: Limiter) {
   const providers: Provider[] = [];
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
@@ -54,7 +55,7 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
     setActiveTools: (names: string[]) => { active.splice(0, active.length, ...names); activeSets.push([...names]); },
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
-  createExtension({ paths, ensureBinary, gentleConfigHome, ...(now ? { now } : {}) })(pi);
+  createExtension({ paths, ensureBinary, gentleConfigHome, ...(now ? { now } : {}), ...(limiter ? { limiter } : {}) })(pi);
   const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   /** Runs a registered tool as pi's agent loop would. */
   const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
@@ -375,20 +376,72 @@ test('web calls: 10 parallel calls of both tools queue behind the cap (see web.t
   const pi = load(paths);
   const results = await Promise.all(Array.from({ length: 10 }, (_, n) => (n % 2 ? pi.callTool('claude_web_search', { query: `q${n}` }) : pi.callTool('claude_web_fetch', { url: `https://example.com/${n}` }))));
   assert.equal(results.length, 10);
+  for (const result of results) {
+    assert.equal(result.isError, undefined, 'every call succeeds');
+    assert.equal(result.content.length, 1);
+    assert.equal(result.content[0].type, 'text');
+    assert.match(result.content[0].text, /Node\.js 24|nodejs\.org/);
+  }
   assert.equal(fake.starts(), 10);
+});
+
+test('web calls: both tools run on the limiter the extension is given', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'search-results');
+  let runs = 0;
+  const counting: Limiter = { run: (task, options) => { runs++; return createLimiter(WEB_CONCURRENCY).run(task, options); } };
+  const pi = load(paths, {}, [], undefined, null, undefined, counting);
+  await pi.callTool('claude_web_search', { query: 'q' });
+  await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  assert.equal(runs, 2);
 });
 
 test('extra usage, strict: calls waiting in the queue when the session gets blocked fail with the block without starting Claude Code', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const fake = installWeb(paths, 'billed');
   strictSettings(paths);
-  const pi = load(paths);
+  const pi = load(paths, {}, [], undefined, null, undefined, createLimiter(WEB_CONCURRENCY));
   // The first four start together and are billed; the other three wait, and by the time a slot frees the session is blocked.
   const calls = Array.from({ length: 7 }, (_, n) => pi.callTool('claude_web_fetch', { url: `https://example.com/${n}` }).then(() => 'ok', (e: Error) => e.message));
   const messages = await Promise.all(calls);
   assert.equal(fake.starts(), 4, 'only the calls that had a slot started Claude Code');
   for (const message of messages.slice(0, 4)) assert.match(message, /extra usage: strict/);
   for (const message of messages.slice(4)) assert.match(message, BLOCKED);
+});
+
+// A call that waited in the queue is guarded by the settings read when it leaves it (not those of when it queued). One slot, a
+// call of another session holding it while the setting changes: session-2 runs first, session-1 waits.
+test('extra usage: a web call queued under strict and then switched to allow is not treated as strict', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'billed');
+  strictSettings(paths);
+  const pi = load(paths, {}, [], undefined, null, undefined, createLimiter(1));
+  pi.setSession('session-2');
+  const holder = pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }).then(() => 'ok', (e: Error) => e.message);
+  pi.setSession('session-1');
+  const queued = pi.callTool('claude_web_fetch', { url: 'https://example.com/b' });
+  writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ extraUsage: 'allow' }));
+  assert.match(await holder, /extra usage: strict/, 'the call that started under strict is stopped by strict');
+  const out = await queued;
+  assert.deepEqual(out.content, [{ type: 'text', text: 'the answer' }], 'the queued call runs under the mode in force when it started');
+  assert.deepEqual(pi.shown.notify.at(-1), [EXTRA_USAGE_WARNING, 'warning']);
+});
+
+test('extra usage: a web call queued under allow and then switched to strict is stopped, and blocks its session, when it is billed', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const fake = installWeb(paths, 'billed');
+  writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ extraUsage: 'allow' }));
+  const pi = load(paths, {}, [], undefined, null, undefined, createLimiter(1));
+  pi.setSession('session-2');
+  const holder = pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  pi.setSession('session-1');
+  const queued = pi.callTool('claude_web_fetch', { url: 'https://example.com/b' }).then(() => 'ok', (e: Error) => e.message);
+  strictSettings(paths);
+  assert.deepEqual((await holder).content, [{ type: 'text', text: 'the answer' }]);
+  assert.match(await queued, /extra usage: strict/);
+  fake.reset();
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/c' }), BLOCKED);
+  assert.equal(fake.ran(), false, 'its session is blocked now');
 });
 
 test('extra usage, strict: the first billed turn blocks the session\'s web calls before Claude Code starts', async () => {
@@ -410,13 +463,18 @@ test('extra usage, strict: changing the mode in /claude-settings releases the bl
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const fake = installWeb(paths, 'billed');
   strictSettings(paths);
-  const pi = load(paths, { selects: ['Extra usage', 'strict', 'Done'] });
+  const pi = load(paths, { selects: ['Extra usage', 'strict', 'Done', 'Extra usage', 'allow', 'Done'] });
   await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
   fake.reset();
   await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), BLOCKED);
   assert.equal(fake.ran(), false);
+  // Choosing the mode it already has changes nothing: the block holds.
   await pi.commands.get('claude-settings').handler('', pi.ctx);
-  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), BLOCKED);
+  assert.equal(fake.ran(), false, 're-selecting strict does not release it');
+  // An actual change does.
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.deepEqual((await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' })).content, [{ type: 'text', text: 'the answer' }]);
   assert.equal(fake.ran(), true, 'released: Claude Code started again');
 });
 
