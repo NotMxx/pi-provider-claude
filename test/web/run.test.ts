@@ -105,9 +105,9 @@ test('the time cap ends the run even when a helper of Claude Code holds its outp
 test('a binary that cannot be had or started is a failure, not a crash', async () => {
   const fake = await fakeClaude('ok');
   const missing = claudeRunner(fake.paths, async () => { throw new Error('download failed'); });
-  await assert.rejects(missing({ prompt: 'p', system: 's', model: 'm' }), kind('failed', /Claude Code is not available \(download failed\)/));
+  await assert.rejects(missing({ prompt: 'p', system: 's', model: 'm' }), kind('unavailable', /Claude Code is not available \(download failed\)/));
   const absent = claudeRunner(fake.paths, async () => join(fake.dir, 'nothing-here'));
-  await assert.rejects(absent({ prompt: 'p', system: 's', model: 'm' }), kind('failed', /could not start \(ENOENT\)/));
+  await assert.rejects(absent({ prompt: 'p', system: 's', model: 'm' }), kind('unavailable', /could not start \(ENOENT\)/));
   assert.deepEqual(await leftIn(fake.paths.tmpDir), []);
 });
 

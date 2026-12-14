@@ -1053,6 +1053,78 @@ test('a declined session is not sent again on another model (a fallback), until 
   } finally { await env.service.close(); }
 });
 
+const BLOCKED = /Claude Code billing: .*Nothing was sent: this session stays stopped after its first request billed to Extra Usage \(extra usage: strict\)/;
+
+test('strict: after the first billed turn the session\'s next turns stop before Claude Code starts; another session is not affected', async () => {
+  const blocked = new Map<string, number | undefined>();
+  const env = setup([{ steps: [{ overageInUse: true, text: 'billed' }, { text: 'plan' }] }], { extraUsage: { blocked } });
+  try {
+    extraSettings(env, 'strict');
+    const first = await step(env, [user('Hi')]);
+    assert.match(first.msg.errorMessage!, /extra usage: strict/);
+    assert.doesNotMatch(first.msg.errorMessage!, /Nothing was sent/);
+    assert.deepEqual([...blocked], [['s1', undefined]], 'no reset time was reported: held until released');
+    const spawned = env.log().length;
+    for (const model of ['claude-haiku-5-5', 'claude-sonnet-5-5']) {
+      const again = await step(env, [user('Hi again')], { model });
+      assert.equal(again.msg.stopReason, 'error');
+      assert.match(again.msg.errorMessage!, BLOCKED);
+      assert.deepEqual(again.msg.content, []);
+    }
+    assert.equal(env.log().length, spawned, 'nothing reached Claude Code for the blocked session');
+    assert.deepEqual((await step(env, [user('Hi')], { sessionId: 's2' })).msg.content, [{ type: 'text', text: 'plan' }], 'another session goes on');
+    // Releasing the block (allow-session, a mode change) removes the entry; the mode decides after that.
+    blocked.delete('s1');
+    assert.equal((await step(env, [user('Hi')])).msg.stopReason, 'stop');
+  } finally { await env.service.close(); }
+});
+
+test('strict: a block only holds in strict mode, so a changed mode is not held back by an old one', async () => {
+  const env = setup([{ steps: [{ text: 'plan' }] }], { extraUsage: { blocked: new Map([['s1', undefined]]) } });
+  try {
+    extraSettings(env, 'ask');
+    assert.equal((await step(env, [user('Hi')])).msg.stopReason, 'stop');
+  } finally { await env.service.close(); }
+});
+
+test('strict: the block ends at the plan window reset Claude Code reported; a reset already past or none holds', async () => {
+  let clock = Math.floor(Date.now() / 1000) * 1000;
+  const blocked = new Map<string, number | undefined>();
+  const inAnHour = Math.floor(clock / 1000) + 3600;
+  const env = setup([{ steps: [{ overageInUse: true, resetsAt: inAnHour, text: 'billed' }, { text: 'plan' }, { overageInUse: true, resetsAt: Math.floor(clock / 1000) - 60, text: 'billed 2' }] }], { extraUsage: { blocked, now: () => clock } });
+  try {
+    extraSettings(env, 'strict');
+    await step(env, [user('Hi')]);
+    assert.deepEqual([...blocked], [['s1', inAnHour * 1000]]);
+    const spawned = env.log().length;
+    const held = await step(env, [user('Hi')]);
+    assert.match(held.msg.errorMessage!, BLOCKED);
+    assert.match(held.msg.errorMessage!, /released when the plan window resets at \d{4}-\d\d-\d\d \d\d:\d\d/);
+    assert.equal(env.log().length, spawned);
+    clock += 3600_000 - 1;
+    assert.match((await step(env, [user('Hi')])).msg.errorMessage!, BLOCKED, 'one millisecond before the reset');
+    clock += 1;
+    assert.equal((await step(env, [user('Hi')])).msg.stopReason, 'stop', 'at the reset the session is released');
+    assert.equal(blocked.size, 0);
+    // A reset time that already passed releases nothing the block could wait for: it holds until released.
+    await step(env, [user('Hi')]);
+    assert.deepEqual([...blocked], [['s1', undefined]]);
+  } finally { await env.service.close(); }
+});
+
+test('ask: a declined session is only declined, never blocked; strict first billed turn keeps its own message', async () => {
+  const blocked = new Map<string, number | undefined>();
+  const declined = new Set<string>();
+  const env = setup([{ steps: [{ overageInUse: true, text: 'billed' }] }], { extraUsage: { ask: async () => false, declined, allowed: new Set(), blocked } });
+  try {
+    extraSettings(env, 'ask');
+    const first = await step(env, [user('Hi')]);
+    assert.match(first.msg.errorMessage!, /not accepted for this session/);
+    assert.deepEqual([[...declined], [...blocked]], [['s1'], []]);
+    assert.match((await step(env, [user('Hi')])).msg.errorMessage!, /not accepted for this session/);
+  } finally { await env.service.close(); }
+});
+
 test('allow: the turn goes on, with a warning every time it is billed to Extra Usage', async () => {
   const warned: string[] = [];
   const env = setup([{ steps: [{ overageInUse: true, text: 'billed' }, { text: 'plan' }, { overage: true, text: 'billed again' }] }], { extraUsage: { warn: (t) => warned.push(t) } });

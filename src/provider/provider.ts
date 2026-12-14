@@ -26,7 +26,7 @@ import {
 } from '@earendil-works/pi-ai';
 import { claudeEnv, PROVIDER_ID, type DataPaths } from '../env.ts';
 import {
-  classifiedMessage, declinedMessage, EXTRA_USAGE_REJECTION, guardExtraUsage, limitMessage, billedToExtraUsage,
+  assertNotBlocked, classifiedMessage, declinedMessage, EXTRA_USAGE_REJECTION, guardExtraUsage, limitMessage, billedToExtraUsage,
   type ExtraUsageHooks, type RateLimitInfo,
 } from '../billing.ts';
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
@@ -212,7 +212,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       // A session that declined Extra Usage is not sent again (on any model) until it is accepted for the session.
       const sessionKey = opts.sessionId ?? `conversation:${fps[0] ?? 'empty'}`;
       const hooks = options.extraUsage ?? {};
-      if (current.extraUsage === 'ask' && hooks.declined?.has(sessionKey) && !hooks.allowed?.has(sessionKey)) throw new Error(declinedMessage());
+      if (current.extraUsage === 'ask' && hooks.declined?.has(sessionKey) && !hooks.allowed?.has(sessionKey)) throw new Error(declinedMessage('turn', hooks.interactive?.() ?? true));
+      // A strict session already billed to Extra Usage is not sent again until the mode changes, allow-session or the plan window resets.
+      assertNotBlocked(hooks, current, sessionKey);
       const payload = (input: unknown, history?: unknown) => opts.onPayload?.({
         model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, effort, maxTokens, tools, ...(history ? { history } : {}), input,
       }, model);
@@ -362,7 +364,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const reports = p.queued().filter((e) => e?.type === 'rate_limit_event');
     if (!reports.length || !billedToExtraUsage(reports.at(-1).rate_limit_info ?? {})) return;
     try {
-      await guardExtraUsage({ ...(options.extraUsage ?? {}), warn: undefined }, billing.current, billing.sessionKey, billing.signal);
+      await guardExtraUsage({ ...(options.extraUsage ?? {}), warn: undefined }, billing.current, billing.sessionKey, billing.signal, reports.at(-1).rate_limit_info);
     } catch (e) {
       pool.delete(p);
       void p.stop();
@@ -397,15 +399,15 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     };
     // Whether this response was put to the Extra Usage guard; a response is guarded once.
     let guarded = false;
-    const guard = async () => {
+    const guard = async (info?: RateLimitInfo) => {
       if (guarded) return;
       guarded = true;
-      await guardExtraUsage(options.extraUsage ?? {}, current, session, signal);
+      await guardExtraUsage(options.extraUsage ?? {}, current, session, signal, info);
       signal?.throwIfAborted();
     };
     const billing = async (info: RateLimitInfo) => {
       proc.overage = billedToExtraUsage(info);
-      if (proc.overage) await guard();
+      if (proc.overage) await guard(info);
       limit = info.status === 'rejected' ? info : undefined;
     };
     /**

@@ -28,8 +28,9 @@ process.stdin.on('end', () => {
   const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 7, server_tool_use: { web_search_requests: 1 } };
   if (mode === 'fetched') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text', usage }); }
   // Billed to Extra Usage as Claude Code reports Anthropic's third-party billing, then (after a pause) an answer.
-  if (mode === 'billed' || mode === 'billed-hang' || mode === 'billed-crash') {
-    rateLimit({ status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false });
+  if (mode === 'billed' || mode === 'billed-hang' || mode === 'billed-crash' || mode === 'billed-resets') {
+    // `billed-resets` also reports when the plan window resets: 2100-01-01T00:00:00Z, in seconds.
+    rateLimit({ status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false, ...(mode === 'billed-resets' ? { resetsAt: 4102444800 } : {}) });
     if (mode === 'billed-hang') return setTimeout(() => {}, 60_000);
     if (mode === 'billed-crash') process.exit(3);
     useTool();
@@ -42,6 +43,11 @@ process.stdin.on('end', () => {
   }
   if (mode === 'rejected') {
     rateLimit({ status: 'rejected', rateLimitType: 'five_hour' });
+    return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
+  }
+  if (mode === 'rejected-resets') {
+    // The plan limit reached, with the window's reset (2100-01-01T00:00:00Z, in seconds).
+    rateLimit({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: 4102444800 });
     return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
   }
   if (mode === 'classified') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Third-party apps now draw from your extra usage.' });

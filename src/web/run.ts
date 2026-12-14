@@ -28,16 +28,20 @@ export interface ClaudeRun {
    * Called once when Claude Code reports the request is billed to Extra Usage; it throws to stop the run. The run waits
    * for it before answering, even when Claude Code finished first.
    */
-  onBilled?: (signal?: AbortSignal) => Promise<void>;
+  onBilled?: (signal?: AbortSignal, info?: RateLimitInfo) => Promise<void>;
   /** Given the run's tokens, from Claude Code's result event, when it reports them. */
   onUsage?: (usage: Usage) => void;
 }
 
-/** `limit`: the plan's usage limit or a rate limit; `billing`: Extra Usage refused; `failed`: anything else. */
+/**
+ * `limit`: the plan's usage limit or a rate limit; `billing`: Extra Usage refused or stopped; `unavailable`: Claude Code is
+ * not installed, signed in or startable; `failed`: anything else.
+ */
+export type RunErrorKind = 'limit' | 'billing' | 'unavailable' | 'failed';
 export class ClaudeRunError extends Error {
   override name = 'ClaudeRunError';
-  readonly kind: 'limit' | 'billing' | 'failed';
-  constructor(kind: 'limit' | 'billing' | 'failed', message: string) {
+  readonly kind: RunErrorKind;
+  constructor(kind: RunErrorKind, message: string) {
     super(message);
     this.kind = kind;
   }
@@ -75,7 +79,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
     try {
       file = await binary();
     } catch (error) {
-      throw new ClaudeRunError('failed', `Claude Code is not available (${(error as Error).message})`);
+      throw new ClaudeRunError('unavailable', `Claude Code is not available (${(error as Error).message})`);
     }
     const tools = run.tools ?? '';
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--tools', tools, ...(tools ? ['--allowedTools', tools] : []),
@@ -117,7 +121,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
           if (e?.type === 'rate_limit_event' && !billed && run.onBilled && billedToExtraUsage(e.rate_limit_info ?? {})) {
             billed = true;
             // Claude Code keeps going while the guard (and the owner) decides; a refusal stops it.
-            guarded = run.onBilled(run.signal).catch((error: Error) => stop(new ClaudeRunError('billing', error.message)));
+            guarded = run.onBilled(run.signal, e.rate_limit_info).catch((error: Error) => stop(new ClaudeRunError('billing', error.message)));
           }
         };
         child.stdout.setEncoding('utf8').on('data', (d: string) => {
@@ -129,7 +133,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
         });
         child.stderr.setEncoding('utf8').on('data', (d: string) => { stderr = (stderr + d).slice(-2000); });
         child.stdin.on('error', () => { /* reported through the exit */ });
-        child.on('error', (error) => finish(new ClaudeRunError('failed', `Claude Code could not start (${(error as NodeJS.ErrnoException).code ?? error.name})`)));
+        child.on('error', (error) => finish(new ClaudeRunError('unavailable', `Claude Code could not start (${(error as NodeJS.ErrnoException).code ?? error.name})`)));
         child.on('close', (code) => {
           if (pending) onLine(pending);
           pending = '';

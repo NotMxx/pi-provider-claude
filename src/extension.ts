@@ -7,7 +7,7 @@ import { createProvider, type Provider, type SimpleStreamOptions, type Usage } f
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { signInState } from './account.ts';
-import { declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
+import { assertNotBlocked, declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
 import { homedir } from 'node:os';
 import { basename, dirname } from 'node:path';
 import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, PINNED, previousBinary } from './binary.ts';
@@ -18,7 +18,8 @@ import { claudeModels } from './models.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
 import { formatResults } from './web/prompts.ts';
-import { claudeRunner } from './web/run.ts';
+import { forModel } from './web/errors.ts';
+import { ClaudeRunError, claudeRunner } from './web/run.ts';
 import { webRequests, type WebOptions } from './web/web.ts';
 
 export interface ExtensionOptions {
@@ -31,6 +32,8 @@ export interface ExtensionOptions {
    * gentle-pi looks, from the environment; `null` writes none). Tests pass a scratch folder or `null`.
    */
   gentleConfigHome?: string | null;
+  /** The clock for the end of a strict session block (default `Date.now`); tests replace it. */
+  now?: () => number;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
@@ -72,6 +75,8 @@ export function createExtension(options: ExtensionOptions = {}) {
     const allowed = new Set<string>();
     // Sessions whose owner declined it: not sent again on any model until allow-session.
     const declined = new Set<string>();
+    // Strict sessions already billed to Extra Usage: stopped before Claude Code until the mode changes, allow-session or the plan window resets.
+    const blocked = new Map<string, number | undefined>();
     // The newest context pi handed the extension, so a turn can warn and ask through pi's UI.
     let latest: ExtensionContext | undefined;
     const remember = (_event: unknown, ctx: ExtensionContext) => { latest = ctx; };
@@ -124,6 +129,10 @@ export function createExtension(options: ExtensionOptions = {}) {
     const extraUsage: ExtraUsageHooks = {
       allowed,
       declined,
+      blocked,
+      ...(options.now ? { now: options.now } : {}),
+      // Whether pi has a UI: print mode and background subagents have none, so nothing says "try again" there.
+      interactive: () => latest?.hasUI === true,
       async ask(_session, message, signal) {
         try {
           // The dialog closes when the turn is aborted.
@@ -179,8 +188,18 @@ export function createExtension(options: ExtensionOptions = {}) {
       latest = ctx;
       const session = ctx.sessionManager.getSessionId();
       const current = readClaudeSettings(paths.data);
-      if (current.extraUsage === 'ask' && declined.has(session) && !allowed.has(session)) throw new Error(declinedMessage());
-      return { signal, onBilled: (s) => guardExtraUsage(extraUsage, current, session, s) };
+      // A stop before Claude Code starts is the same kind of error as one during the run.
+      try {
+        if (current.extraUsage === 'ask' && declined.has(session) && !allowed.has(session)) throw new Error(declinedMessage('call'));
+        assertNotBlocked(extraUsage, current, session);
+      } catch (error) {
+        throw new ClaudeRunError('billing', (error as Error).message);
+      }
+      return { signal, onBilled: (s, info) => guardExtraUsage(extraUsage, current, session, s, info, 'call') };
+    };
+    // A failed call ends with what the model needs to know: permanent, waiting for a time, or worth one more try.
+    const callWeb = async <T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> => {
+      try { return await call(); } catch (error) { throw forModel(error, signal); }
     };
     pi.registerTool({
       name: 'claude_web_search',
@@ -193,7 +212,7 @@ export function createExtension(options: ExtensionOptions = {}) {
       parameters: Type.Object({ query: Type.String({ description: 'What to search for' }) }),
       async execute(_id, params, signal, _onUpdate, ctx) {
         let usage: Usage | undefined;
-        const results = await web.search(params.query, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } });
+        const results = await callWeb(signal, () => web.search(params.query, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } }));
         // `usage` is the Haiku turn the call made: pi counts it in the footer and session totals.
         return { content: [{ type: 'text', text: formatResults(results) }], details: { results }, ...(usage ? { usage } : {}) };
       },
@@ -211,7 +230,7 @@ export function createExtension(options: ExtensionOptions = {}) {
       }),
       async execute(_id, params, signal, _onUpdate, ctx) {
         let usage: Usage | undefined;
-        const text = await web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } });
+        const text = await callWeb(signal, () => web.fetch(params.url, params.question, { ...webOptions(ctx, signal), onUsage: (u) => { usage = u; } }));
         return { content: [{ type: 'text', text }], details: {}, ...(usage ? { usage } : {}) };
       },
     });
@@ -221,7 +240,7 @@ export function createExtension(options: ExtensionOptions = {}) {
         description: COMMANDS[name].text,
         handler: async (args, ctx) => {
           latest = ctx;
-          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); }, extraUsageChanged: () => declined.clear(), webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
+          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); blocked.delete(session); }, extraUsageChanged: () => { declined.clear(); blocked.clear(); }, webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
         },
       });
     }

@@ -9,6 +9,7 @@
 // `overage` marks the response as drawn from usage credits (Extra Usage) with `isUsingOverage` (a plan window used up);
 // `overageInUse` marks it the way Anthropic reports third-party Extra Usage billing (`overageInUse`, `rateLimitType: overage`).
 // The billing state goes out as a `rate_limit_event` after the message ends, and only when it changed, as Claude Code does.
+// `resetsAt` adds the plan window's reset time to the billing report.
 // `limit` is a rate_limit_info sent with status `rejected`, followed by an error result, as when the plan limit is reached.
 // An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports.
 // `log.jsonl` there: JSON lines of what happened.
@@ -68,6 +69,7 @@ async function respond() {
     // As Claude Code reports Anthropic's third-party Extra Usage billing: the header's overageInUse, isUsingOverage false.
     ? { status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false }
     : { status: 'allowed', isUsingOverage: step.overage === true };
+  if (step.resetsAt !== undefined) info.resetsAt = step.resetsAt; // when the plan window resets (seconds since the epoch)
   out({ type: 'stream_event', event: { type: 'message_start', message: { id, model, usage: { ...usage, output_tokens: 1 } } } });
   let index = 0;
   if (step.thinking) {

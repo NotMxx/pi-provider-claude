@@ -84,6 +84,12 @@ Turning Web tools off in `/claude-settings` hides both tools from the model at o
 - An answer that did not use the tool (an answer from memory) is refused.
 - Each call reports the Haiku turn's tokens on its result, so pi counts them in the footer, `/session` and session totals (pi 1.5.2 or later), at no cost, as for a turn on the plan.
 - They follow the [Extra Usage brake](#the-extra-usage-brake) like a turn: a session's yes or no holds for both.
+- A failed call tells the model what kind of failure it is, so it does not retry what cannot work (every retry is a request on your plan or Extra Usage). It says "call", not "turn", and ends with one of:
+  - **Permanent for this session** (Extra Usage stopped by `strict`, blocked, declined or classified as Extra Usage; Claude Code not installed, not signed in or not startable): "Permanent for this session. Do not retry this tool; continue without web results or tell the user."
+  - **A limit that waits** (the plan's usage or rate limit): with the window and when it resets, when Claude Code reported it, "Temporary: wait until it resets. Do not retry this tool before then; continue without web results or tell the user." Without a reset time: "Temporary, but when it clears is not known. Do not retry this tool now; …".
+  - **Transient** (it took too long, Claude Code exited, gave no result or answered without using the tool): "Temporary: this may work if retried once. If it fails again, do not retry this tool; continue without web results or tell the user."
+
+  A cancelled call and bad input (an empty query, a URL that is not `http` or `https`) say nothing about retrying.
 - Their names do not clash with other web extensions (such as `pi-web-access`'s `web_search` and `fetch_content`), so both can be installed and the model picks one.
 
 ## The Claude Code context switch
@@ -111,8 +117,10 @@ The system prompt is the start of every request, so changing it loses the prompt
 
 Anthropic can bill a request to Extra Usage (usage credits) instead of your plan: when a plan window is used up and Extra Usage is on, or when it classifies the request as third-party app usage. Claude Code reports the billing just after a response ends, and only when it changes; the extension checks it before pi sees the answer or runs its tools, and treats every later response of the same Claude Code process as billed the same way until it reports otherwise. It acts by the `extraUsage` mode:
 
-- `ask` (default): pi warns you and asks whether to continue on Extra Usage. A yes holds for that pi session only, kept in memory: a new session or a restart asks again. A no, or no way to ask (print mode), stops the turn; allow-session in `/claude-settings` then accepts it for the current session.
+- `ask` (default): pi warns you and asks whether to continue on Extra Usage. A yes holds for that pi session only, kept in memory: a new session or a restart asks again. A no, or no way to ask (print mode), stops the turn; allow-session in `/claude-settings` then accepts it for the current session. The error says to choose allow-session "and try again" only when pi has a UI; in print mode and in background subagents it does not, and a web call's error never does (it tells the model not to retry).
 - `strict`: the turn stops with an error, every time, and its tool calls are not run, so no further request goes out. If Claude Code's billing report comes late (a loaded machine), the answer may already have reached pi and its tools may have run, but nothing more is sent to Claude Code (tool results or your next message): the next turn stops instead, so still no further request goes out; `ask` asks at that point too.
+
+  The first request billed to Extra Usage also blocks that pi session (in memory, per session; other sessions are not affected): its next turns and web tool calls fail before Claude Code starts, with a message saying nothing was sent, so a model that retries, or a subagent or codemode script that fans out, cannot be billed again. The block ends when you change the Extra usage mode in `/claude-settings`, when you choose allow-session there for that session, or when the plan window's reset time that Claude Code reported with the billing passes (the message shows it). If Claude Code reported no reset time, the block holds until one of the first two, or until pi restarts.
 - `allow`: the turn goes on, with a warning notification every time.
 
 The web tools follow the same mode, and share the session's answer: a no to one stops the other's later requests too.
