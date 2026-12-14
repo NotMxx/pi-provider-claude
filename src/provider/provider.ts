@@ -45,7 +45,10 @@ export interface ServiceOptions {
   settings?: () => ClaudeSettings;
   /** At most this many warm processes; the least recently used one is closed first (default 8). */
   maxProcesses?: number;
-  /** A warm process with nothing to do is closed after this long (default 10 minutes). */
+  /**
+   * A warm process with nothing to do is closed after this long (default 55 minutes, inside the 1-hour lifetime of the
+   * prompt cache: a conversation picked up within it still reads the cache from the same process).
+   */
   idleMs?: number;
   /**
    * The same for a process started with no tools, a one-shot call such as a reviewer or a compaction (default 30
@@ -136,6 +139,8 @@ type Config = { effort: boolean; maxTokens?: number; claudeCodeContext: boolean 
  * coming (Claude Code asked for the tools before the message ended and waits for pi), so it waits this long.
  */
 const BILLING_WAIT_MS = 100;
+/** The model Claude Code names on the messages it writes itself, with no request to the API. */
+const SYNTHETIC_MODEL = '<synthetic>';
 type SystemState = { messages: Message[]; keys: string[] };
 type Want = { model: string; effort?: string; tools: McpTool[] };
 
@@ -147,7 +152,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   const madeWork = new Set<string>();
   let closed = false;
   let started = false;
-  const idleMs = options.idleMs ?? 10 * 60_000;
+  const idleMs = options.idleMs ?? 55 * 60_000;
   const oneShotIdleMs = options.oneShotIdleMs ?? 30_000;
   const maxProcesses = options.maxProcesses ?? 8;
   const maxReminderChars = options.maxReminderChars ?? 32_000;
@@ -468,6 +473,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const open = new Map<number, { index: number; json?: string }>();
     // A rejected rate-limit notice comes just before the error result that ends a turn over the plan limit.
     let limit: RateLimitInfo | undefined;
+    // Claude Code's own message (model `<synthetic>`) seen in this turn: it never is, or becomes, a response of the API.
+    let synthetic = false;
     const usage = output.usage;
     const total = () => {
       usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
@@ -531,9 +538,20 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           await billing(e.rate_limit_info ?? {});
           continue;
         }
+        // A message of Claude Code's own ("No response requested.", an answer to a command such as /help, a notice) is not
+        // an answer of the API: nothing of it goes into the turn.
+        if (e.type === 'assistant' && e.message?.model === SYNTHETIC_MODEL) synthetic = true;
+        // A successful result here is not the end of a response (those end at message_stop, and their result is read
+        // after it): Claude Code answered with a message of its own and made no request, so nothing else is coming. A
+        // result that is late for the turn before has no synthetic message and a turn behind it.
+        if (e.type === 'result' && (synthetic || e.num_turns === 0)) {
+          const text = typeof e.result === 'string' ? e.result.slice(0, 200) : '';
+          throw new Error(`claude answered ${text ? `"${text}" ` : ''}itself, without calling the model, so there is no response to show (a message that starts with "/" can be read as a Claude Code command)`);
+        }
         if (e.type !== 'stream_event') continue;
         const ev = e.event ?? {};
         if (ev.type === 'message_start') {
+          if (ev.message?.model === SYNTHETIC_MODEL) throw new Error('claude sent a message of its own (model <synthetic>), not a response from the API');
           if (ev.message?.id) output.responseId = String(ev.message.id);
           if (ev.message?.model && ev.message.model !== model.id) output.responseModel = String(ev.message.model);
           reported.cacheMissReason = cacheMissReason(ev.message?.diagnostics) ?? reported.cacheMissReason;

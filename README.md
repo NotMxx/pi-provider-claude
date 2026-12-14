@@ -2,7 +2,7 @@
 
 A [pi](https://github.com/earendil-works/pi) extension that serves your own Claude subscription to pi as a model provider, `claude-subscription`, through the unmodified Claude Code binary.
 
-- It runs one warm Claude Code process per conversation, kept across tool rounds and prompts, so the prompt cache keeps working. A new process for the conversation (pi started again, or the warm one went idle) starts it the same way, so it reads the cache too, up to the points where Claude Code itself changes what it sends (see [Where the cache is not read](#where-the-cache-is-not-read)). Tool results that arrive with a message pi adds (a note, a steering message) continue the same process. A reviewer or compaction call that resends the conversation, or another session with the same opening, never takes or closes it.
+- It runs one warm Claude Code process per conversation, kept across tool rounds and prompts, so the prompt cache keeps working. A new process for the conversation (pi started again, or the warm one went idle for 55 minutes) starts it the same way, so it reads the cache too, up to the points where Claude Code itself changes what it sends (see [Where the cache is not read](#where-the-cache-is-not-read)). Tool results that arrive with a message pi adds (a note, a steering message) continue the same process. A reviewer or compaction call that resends the conversation, or another session with the same opening, never takes or closes it.
 - pi runs every tool: Claude Code's own tools are off, and pi's tools reach Claude through an in-process MCP bridge. pi's approvals, extensions and subagents apply. Parallel tool calls, images both ways, thinking, abort and several conversations at once work.
 - Two web tools, `claude_web_search` and `claude_web_fetch`, search the web and read pages with Claude Code's own `WebSearch` and `WebFetch`, on the same sign-in (see [Web tools](#web-tools)).
 - It uses a pinned Claude Code release (2.1.346) from the npm registry, checked against a pinned hash. It downloads it only when you run `/claude-login` and say yes.
@@ -121,6 +121,12 @@ A warm process reads the cache all along. A new process that resumes the convers
 
 - A history that ends in a user message (tool results, then a note from pi) gets an assistant message of Claude Code's own, "No response requested.", after it when a process resumes it, whatever follows. pi's messages have no such reply, so the next new process shares the cache with the process before only up to that message. This is a known gap; keeping the rebuilt history equal to what that process sent is not done yet.
 - A user message that comes with tool results is sent to the warm process while it waits for its tool, and Claude Code puts it into the request that carries the results, wrapped in a sentence of its own ("The user sent a new message while you were working: ..."). The warm process keeps its cache; a later new process shares the cache only up to that message. Before, such a message started a new process at once (`new-input-not-continuable`), and the whole conversation was written to the cache again.
+
+A warm process with nothing to do is closed after 55 minutes by default (it was 10), inside the 1-hour lifetime of the prompt cache: a conversation picked up within that time goes on in the same process and reads the cache. A process waiting for one of pi's tools is kept as long as the tool may take, and one started for a one-shot call (a reviewer, a compaction: no tools) is closed after 30 seconds.
+
+## Messages Claude Code answers itself
+
+Claude Code reads a message that starts with `/` and names one of its own commands (`/help`, `/context`, `/clear`, `/compact`...) as a command, and answers it itself with a message of its own, in the model `<synthetic>`, such as "/help isn't available in this environment.", without any request to the API (2.1.346). It has the same kind of message of its own where it keeps a conversation in order, for example "No response requested.". pi never gets such a message as the model's answer: the turn ends with an error that says Claude Code answered itself and quotes its text, the process is closed, and the next turn starts a new one. Rephrase the message (not starting with `/` and a command's name) to send it to the model.
 
 ## The Extra Usage brake
 

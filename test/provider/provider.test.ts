@@ -7,7 +7,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test as nodeTest } from 'node:test';
+import { after, mock, test as nodeTest } from 'node:test';
 import { isRetryableAssistantError, normalizeContext, renderSystemMessageUpdate, type AssistantMessageEvent, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
@@ -677,6 +677,99 @@ test('an idle process is stopped after idleMs; one awaiting a tool result is kep
     await new Promise((r) => setTimeout(r, 600));
     assert.throws(() => process.kill(idle, 0), 'the idle process was stopped');
     assert.doesNotThrow(() => process.kill(awaiting, 0), 'the process awaiting a tool stays');
+  } finally { await env.service.close(); }
+});
+
+/** Runs a warm process through `minutes` of fake time, in one-minute steps, and says whether it is still running after each. */
+async function aliveAfter(env: Env, pid: number, minutes: number[]) {
+  const alive: boolean[] = [];
+  let at = 0;
+  for (const m of minutes) {
+    mock.timers.tick((m - at) * 60_000);
+    at = m;
+    await new Promise((r) => setTimeout(r, 400)); // the real process exits on its own clock
+    try { process.kill(pid, 0); alive.push(true); } catch { alive.push(false); }
+  }
+  return alive;
+}
+
+test('a warm process is kept 55 minutes by default, inside the 1-hour cache lifetime, and closed after it', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+  const env = setup([{ steps: [{ text: 'a' }] }]);
+  try {
+    await step(env, [user('hello')]);
+    const pid = env.log().find((l) => l.kind === 'spawn').pid;
+    assert.deepEqual(await aliveAfter(env, pid, [10, 54, 56]), [true, true, false], 'alive at 10 and 54 minutes, closed by 56');
+  } finally { mock.timers.reset(); await env.service.close(); }
+});
+
+test('an explicit idleMs still decides when a warm process is closed', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+  const env = setup([{ steps: [{ text: 'a' }] }], { idleMs: 5 * 60_000 });
+  try {
+    await step(env, [user('hello')]);
+    const pid = env.log().find((l) => l.kind === 'spawn').pid;
+    assert.deepEqual(await aliveAfter(env, pid, [4, 6]), [true, false]);
+  } finally { mock.timers.reset(); await env.service.close(); }
+});
+
+// Claude Code reads a message that looks like one of its own commands (`/help`, `/context`...) itself: it answers with a
+// synthetic assistant message (model `<synthetic>`) and a successful result, with no request to the API (2.1.346). pi must
+// not be given that text as the model's answer, and the turn must end: there is no API response to wait for.
+test('a turn Claude Code answers itself, with no request to the API, ends in an error and never hands pi the synthetic text', async () => {
+  const synthetic = 'No response requested.';
+  const env = setup([{ steps: [{ text: 'a' }, { local: synthetic }, { text: 'c' }] }]);
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages)).msg, user('/context'));
+    const local = await step(env, messages);
+    assert.equal(local.msg.stopReason, 'error');
+    assert.deepEqual(local.kinds, ['start', 'error']);
+    assert.deepEqual(local.msg.content, [], 'no content reaches pi');
+    assert.equal(local.msg.errorMessage, `claude answered "${synthetic}" itself, without calling the model, so there is no response to show (a message that starts with "/" can be read as a Claude Code command)`);
+    assert.equal(isRetryableAssistantError(local.msg), false, 'pi must not send it again');
+    // The process ended with Claude Code's own turn in its conversation: it is not kept, and the next turn starts a new one.
+    messages.push(user('and now?'));
+    const next = await step(env, messages);
+    assert.equal(next.msg.stopReason, 'stop');
+    assert.deepEqual(next.msg.content, [{ type: 'text', text: 'c' }]);
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 2, 'a new process after the local answer');
+  } finally { await env.service.close(); }
+});
+
+test('a first turn that Claude Code answers itself ends in an error too', async () => {
+  const env = setup([{ steps: [{ local: '/help isn\'t available in this environment.' }] }]);
+  try {
+    const r = await step(env, [user('/help')]);
+    assert.equal(r.msg.stopReason, 'error');
+    assert.deepEqual(r.msg.content, []);
+    assert.match(r.msg.errorMessage ?? '', /^claude answered "\/help isn't available in this environment\." itself, without calling the model/);
+  } finally { await env.service.close(); }
+});
+
+test('a synthetic assistant message beside a real answer is not part of it; one that names itself as the API\'s message is an error', async () => {
+  const env = setup([{ steps: [{ text: 'Real answer.', syntheticNote: 'No response requested.' }, { text: 'x', responseModel: '<synthetic>' }] }]);
+  try {
+    const messages: Message[] = [user('one')];
+    const first = await step(env, messages);
+    assert.equal(first.msg.stopReason, 'stop');
+    assert.deepEqual(first.msg.content, [{ type: 'text', text: 'Real answer.' }]);
+    messages.push(first.msg, user('two'));
+    const second = await step(env, messages);
+    assert.equal(second.msg.stopReason, 'error');
+    assert.deepEqual(second.msg.content, []);
+    assert.equal(second.msg.errorMessage, 'claude sent a message of its own (model <synthetic>), not a response from the API');
+  } finally { await env.service.close(); }
+});
+
+test('a result that comes late for the answer before is not taken for a turn without a response', async () => {
+  const env = setup([{ steps: [{ text: 'a', resultDelayMs: 400 }, { text: 'b' }] }]);
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages)).msg, user('two'));
+    const second = await step(env, messages);
+    assert.equal(second.msg.stopReason, 'stop', second.msg.errorMessage);
+    assert.deepEqual(second.msg.content, [{ type: 'text', text: 'b' }]);
   } finally { await env.service.close(); }
 });
 
