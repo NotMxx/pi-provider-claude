@@ -5,7 +5,10 @@
 // The extension passes only a few variables through, so the fake finds its files in CLAUDE_CONFIG_DIR, which it always gets.
 // `script.json` there: an array of { match?: string, steps: Step[] }. The first entry whose `match` appears in the
 // system prompt is used; its position is kept in `script.json.<entry>.pos`, so it continues across processes.
-// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs?, diagnostics?, local?, syntheticNote?, responseModel?, resultDelayMs? }
+// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args, callAs?}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs?, diagnostics?, local?, syntheticNote?, responseModel?, resultDelayMs? }
+// A tool call to a name the host's tool list does not have is answered by the fake itself, as Claude Code does ("No such tool
+// available"): it never reaches the host (log `mcp-skipped`). `callAs: { name?, args? }` makes the call to the host with another
+// name or arguments than the answer's tool_use block has (a call that matches nothing the host waits for).
 // `local` is a turn Claude Code answers itself, with no request to the API (a message it reads as one of its own commands, such
 // as `/help`): as in 2.1.346, a synthetic assistant message (model `<synthetic>`) and a successful `result` with `num_turns: 0`,
 // and no stream event at all. `syntheticNote` puts such a synthetic assistant message before a real answer; `responseModel` is the
@@ -144,7 +147,6 @@ async function respond() {
   }
   const calls = (step.toolCalls ?? []).map((c, i) => ({ ...c, id: `toolu_fake_${msgN}_${i}` }));
   for (const c of calls) {
-    if (!tools.some((t) => t.name === c.name)) { log({ kind: 'unknown-tool', name: c.name }); }
     out({ type: 'stream_event', event: { type: 'content_block_start', index, content_block: { type: 'tool_use', id: c.id, name: `mcp__pi__${c.name}`, input: {} } } });
     const json = JSON.stringify(c.args);
     out({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: json.slice(0, 5) } } });
@@ -170,8 +172,14 @@ async function respond() {
   }
   // Like Claude Code: one MCP call at a time, in order, then the model continues on its own.
   for (const c of calls) {
-    const reply = await mcp('tools/call', { name: c.name, arguments: c.args });
-    log({ kind: 'mcp-result', name: c.name, args: c.args, result: reply.result });
+    if (!tools.some((t) => t.name === c.name)) {
+      // Claude Code answers a call to a tool it does not have by itself, without asking the host.
+      log({ kind: 'mcp-skipped', name: c.name, args: c.args });
+      append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, is_error: true, content: `<tool_use_error>Error: No such tool available: mcp__pi__${c.name}</tool_use_error>` }] } });
+      continue;
+    }
+    const reply = await mcp('tools/call', { name: c.callAs?.name ?? c.name, arguments: c.callAs?.args ?? c.args });
+    log({ kind: 'mcp-result', name: c.callAs?.name ?? c.name, args: c.callAs?.args ?? c.args, result: reply.result });
     append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, content: (reply.result?.content ?? []).map((b) => b.type === 'image' ? { type: 'image', source: { type: 'base64', media_type: b.mimeType, data: b.data } } : b) }] } });
   }
   await respond();

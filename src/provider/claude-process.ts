@@ -214,6 +214,9 @@ export class ClaudeProcess {
       } else if (e?.type === 'control_request') {
         this.answerControl(e);
       } else {
+        // Claude Code starts a new response only once it has an answer to every call of the last one, so what pi was still
+        // awaited to be asked for (a call Claude Code answered itself, such as one to a tool pi does not have) will never be.
+        if (e?.type === 'stream_event' && e.event?.type === 'message_start' && !e.parent_tool_use_id) this.forgetAwaited();
         this.events.push(e);
         this.wake?.();
       }
@@ -283,6 +286,15 @@ export class ClaudeProcess {
       const r = await this.request({ subtype: 'mcp_message', server_name: SERVER, message: { jsonrpc: '2.0', method: 'notifications/tools/list_changed' } });
       if (r.subtype !== 'success') throw new Error(`could not update tools: ${r.error}`);
     }
+  }
+
+  /**
+   * Drops the calls of the last response that Claude Code did not make, and the results pi has for them. Left in `awaiting`
+   * they would make every later call look like one pi has no pending call for, and be refused for as long as the process lives.
+   */
+  private forgetAwaited() {
+    for (const a of this.awaiting) this.results.delete(a.id);
+    this.awaiting = [];
   }
 
   /** pi ran the tools; their results answer the held calls in the order Claude asked for them. */
