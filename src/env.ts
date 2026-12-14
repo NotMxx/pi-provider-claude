@@ -27,6 +27,8 @@ export interface DataPaths {
   tmpDir: string;
   /** Claude Code's context notes per conversation, kept while their prompt cache lives (see provider/context.ts). */
   contextDir: string;
+  /** The diagnostic trace, one file per pi session (see trace.ts). */
+  traceDir: string;
 }
 
 const expandHome = (path: string) => (path === '~' ? homedir() : path.startsWith('~/') ? join(homedir(), path.slice(2)) : path);
@@ -51,6 +53,7 @@ export function dataPaths(data = dataDir()): DataPaths {
     runDir: join(data, 'run'),
     tmpDir: join(data, 'tmp'),
     contextDir: join(data, 'context'),
+    traceDir: join(data, 'trace'),
   };
 }
 
