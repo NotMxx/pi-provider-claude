@@ -14,21 +14,22 @@ import type { SessionContext } from './history.ts';
 /** How long kept notes are used: the prompt cache's lifetime (Claude Code asks for one hour), after which they serve nothing. */
 export const CONTEXT_TTL_MS = 60 * 60_000;
 
-type Kept = { messages: number; prefix: string; entries: Array<Record<string, unknown>> };
+type Kept = { model: string; messages: number; prefix: string; entries: Array<Record<string, unknown>> };
 
 const digest = (fingerprints: string[]) => createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex');
 const fileOf = (dir: string, key: string) => join(dir, `${createHash('sha256').update(key).digest('hex').slice(0, 32)}.json`);
 
 /**
  * The notes a process added to its first message, from the session Claude Code recorded: the entries it shows the
- * model (`rendered`), in order, without the fields that tie them to that session.
+ * model (`rendered`), in order, up to its first answer after them, without the fields that tie them to that session. A
+ * resumed process's record starts with the conversation it resumed, so the notes follow the answers before them.
  */
 export function notesOf(transcript: string): Array<Record<string, unknown>> {
   const entries: Array<Record<string, unknown>> = [];
   for (const line of transcript.split('\n')) {
     let entry: any;
     try { entry = JSON.parse(line); } catch { continue; }
-    if (entry?.type === 'assistant') break;
+    if (entry?.type === 'assistant' && entries.length) break;
     if (entry?.type !== 'attachment' || !Array.isArray(entry.rendered)) continue;
     const { parentUuid: _p, uuid: _u, sessionId: _s, cwd: _c, version: _v, isSidechain: _i, userType: _t, ...note } = entry;
     entries.push(note);
@@ -36,23 +37,28 @@ export function notesOf(transcript: string): Array<Record<string, unknown>> {
   return entries;
 }
 
-/** Keeps `entries`, the notes a process added after the conversation `fingerprints` (one per pi message), for `key`. */
-export function keepContext(dir: string, key: string, fingerprints: string[], entries: Array<Record<string, unknown>>) {
+/**
+ * Keeps `entries`, the notes a process running `model` added after the conversation `fingerprints` (one per pi message),
+ * for `key`.
+ */
+export function keepContext(dir: string, key: string, model: string, fingerprints: string[], entries: Array<Record<string, unknown>>) {
   if (!entries.length) return;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const kept: Kept = { messages: fingerprints.length, prefix: digest(fingerprints), entries };
+  const kept: Kept = { model, messages: fingerprints.length, prefix: digest(fingerprints), entries };
   writeFileSync(fileOf(dir, key), JSON.stringify(kept), { mode: 0o600 });
 }
 
 /**
- * The notes kept for `key`, if they are recent and follow a leading part of the conversation `fingerprints` other than
- * all of it, with how many pi messages they follow.
+ * The notes kept for `key`, if they are recent, name `model` (one of them says which model answers; another model's
+ * process starts a new cache anyway) and follow a leading part of the conversation `fingerprints` other than all of it,
+ * with how many pi messages they follow.
  */
-export function keptContext(dir: string, key: string, fingerprints: string[], now = Date.now()): { messages: number; entries: SessionContext['entries'] } | undefined {
+export function keptContext(dir: string, key: string, model: string, fingerprints: string[], now = Date.now()): { messages: number; entries: SessionContext['entries'] } | undefined {
   const file = fileOf(dir, key);
   try {
     if (now - statSync(file).mtimeMs > CONTEXT_TTL_MS) return undefined;
     const kept = JSON.parse(readFileSync(file, 'utf8')) as Kept;
+    if (kept.model !== model) return undefined;
     if (!Number.isInteger(kept.messages) || kept.messages < 1 || kept.messages >= fingerprints.length) return undefined;
     if (digest(fingerprints.slice(0, kept.messages)) !== kept.prefix || !Array.isArray(kept.entries)) return undefined;
     return { messages: kept.messages, entries: kept.entries };
