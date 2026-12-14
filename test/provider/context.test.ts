@@ -1,10 +1,10 @@
 // Claude Code's context notes, kept so a later process starts the conversation the same way (src/provider/context.ts).
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { CONTEXT_TTL_MS, keepContext, keptContext, notesOf, pruneContext, touchContext } from '../../src/provider/context.ts';
+import { CONTEXT_TTL_MS, inspectTranscript, keepContext, keepTranscript, keptContext, markOf, notesOf, pruneContext, restoreTranscript, touchContext } from '../../src/provider/context.ts';
 import { sessionFile, toAnthropic } from '../../src/provider/history.ts';
 
 const roots: string[] = [];
@@ -77,4 +77,43 @@ test('a session file puts the notes after the message they followed, chained wit
   assert.deepEqual(entries[1].rendered, [{ content: 'env' }]);
   const first = sessionFile(messages, '/w', 'm', { after: 0, entries: [note('date', 'date')] }).trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(first[0].type, 'attachment');
+});
+
+// Claude Code's own transcript, kept per conversation (the native resume's side of the same file).
+const SESSION = '11111111-2222-4333-8444-555555555555';
+const ENTRY = '99999999-2222-4333-8444-555555555555';
+const saved = { session: SESSION, folder: '-work', model: 'm', thinking: false, context: false, marks: [markOf(['a', 'b'], ENTRY, [])] };
+
+test('a transcript is restored where Claude Code finds it; what cannot be restored is reported, never thrown', () => {
+  const root = dir();
+  const config = join(root, '..', 'config');
+  keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
+  assert.equal(restoreTranscript(root, 'k', config, saved), undefined);
+  assert.equal(readFileSync(join(config, 'projects', '-work', `${SESSION}.jsonl`), 'utf8'), `{"uuid":"${ENTRY}"}\n`);
+  assert.equal(statSync(join(config, 'projects', '-work', `${SESSION}.jsonl`)).mode & 0o777, 0o600);
+  // The transcript went away after it was inspected: nothing saved.
+  for (const name of readdirSync(root)) if (name.endsWith('.jsonl')) rmSync(join(root, name));
+  assert.equal(restoreTranscript(root, 'k', config, saved), 'none-saved');
+  // The place for it is not writable: the resume is refused.
+  keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
+  rmSync(join(config, 'projects'), { recursive: true });
+  writeFileSync(join(config, 'projects'), 'a file where the folder goes');
+  assert.equal(restoreTranscript(root, 'k', config, saved), 'refused');
+});
+
+test('inspecting a transcript never throws, whatever the index holds', () => {
+  const root = dir();
+  keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
+  const index = join(root, readdirSync(root).find((n) => n.endsWith('.json'))!);
+  const inspect = () => inspectTranscript(root, 'k', 'm', false, false, ['a', 'b', 'c']);
+  assert.ok('mark' in inspect());
+  for (const text of ['null', '[]', '"x"', '7', '{"session":null}', '{}', JSON.stringify({ ...saved, marks: [null] }), JSON.stringify({ ...saved, marks: [{}] }),
+    JSON.stringify({ ...saved, marks: [{ ...saved.marks[0], messages: {} }] }), JSON.stringify({ ...saved, folder: 7 })]) {
+    writeFileSync(index, text);
+    assert.deepEqual(inspect(), { miss: 'none-saved' }, text);
+  }
+  writeFileSync(index, JSON.stringify(saved));
+  assert.ok('mark' in inspect());
+  assert.deepEqual(inspectTranscript(root, 'k', 'm', false, true, ['a', 'b', 'c']), { miss: 'context-changed' });
+  assert.deepEqual(inspectTranscript(root, 'k', 'other', false, true, ['a', 'b', 'c']), { miss: 'other-model' });
 });

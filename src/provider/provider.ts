@@ -39,7 +39,7 @@ import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { openTrace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
 import {
-  inspectContext, inspectTranscript, keepContext, keepTranscript, markOf, notesOf, pruneContext, pruneTranscripts, restoreTranscript, touchContext,
+  inspectContext, inspectTranscript, keepContext, keepTranscript, loggedOutSince, markOf, notesOf, pruneContext, pruneTranscripts, restoreTranscript, touchContext,
   type Mark, type NativeMiss,
 } from './context.ts';
 import { TOOL_PREFIX, fingerprint, liveInput, sessionFile, systemKey, systemReminder, toAnthropic, toAnthropicWithIds, toolId, type Message } from './history.ts';
@@ -140,6 +140,8 @@ type Pooled = ClaudeProcess & {
   marks: Mark[];
   /** Why the provider ended it, for the trace; none: it exited on its own. */
   endCause?: string;
+  /** When it was started: a `/claude-logout` after that keeps what it holds of the conversation out of the saved files. */
+  born: number;
 };
 /** What a process was started with that cannot change inside it, by name (`configKey` is their digest). */
 type Config = { effort: boolean; maxTokens?: number; claudeCodeContext: boolean };
@@ -214,6 +216,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const expired = (p: Pooled) => Date.now() - p.lastUsed > (p.awaiting.length ? 24 * 3600_000 : p.oneShot ? oneShotIdleMs : idleMs);
     reap = setInterval(() => {
       for (const p of pool) if (!p.busy && expired(p)) retire(p, 'idle-timeout');
+      // What was kept for a conversation that is not used again goes an hour after its last use, with no turn to sweep it.
+      pruneContext(paths.contextDir);
+      pruneTranscripts(paths.transcriptDir);
     }, Math.min(idleMs, oneShotIdleMs, 60_000));
     reap.unref();
   }
@@ -291,17 +296,20 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, tools, effort, cwd, runDir,
         };
         const launch = (extra: { session?: string; resume?: { id: string; at: string } }, capture?: string[]): Pooled => {
+          const born = Date.now();
           const made: Pooled = Object.assign(new ClaudeProcess({
             ...base, ...extra,
             // The transcript is kept for the next process of a conversation; a one-shot call's conversation is its own.
             onRecord: tools.length ? (text, folder) => {
-              if (latest.get(conversationKey) === made.sessionId) {
-                keepTranscript(paths.transcriptDir, conversationKey, { session: made.sessionId, folder, model: made.model, thinking: Boolean(made.effort), marks: made.marks }, text);
+              // Not after a /claude-logout: it removed what is kept, and this process (still running, or still exiting) would write it again.
+              if (latest.get(conversationKey) === made.sessionId && !loggedOutSince(paths.data, born)) {
+                keepTranscript(paths.transcriptDir, conversationKey,
+                  { session: made.sessionId, folder, model: made.model, thinking: Boolean(made.effort), context: config.claudeCodeContext, marks: made.marks }, text);
               }
             } : undefined,
           }), {
             configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: system.keys, reminded: 0, marks: [] as Mark[],
-            contextKey: tools.length ? conversationKey : undefined, capture,
+            contextKey: tools.length ? conversationKey : undefined, capture, born,
           });
           return made;
         };
@@ -310,14 +318,16 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         let nativeMiss: NativeMiss | undefined;
         let native: { proc: Pooled; input: unknown[]; messages: number } | undefined;
         if (tools.length) {
-          // A process stopped a moment ago keeps its transcript when it exits.
-          await Promise.allSettled([...retiring].map((p) => p.exited));
-          const found = inspectTranscript(paths.transcriptDir, conversationKey, model.id, Boolean(effort), fps);
+          // A process of this conversation stopped a moment ago keeps its transcript when it exits; another conversation's does not matter.
+          await Promise.allSettled([...retiring].filter((p) => p.contextKey === conversationKey).map((p) => p.exited));
+          const found = inspectTranscript(paths.transcriptDir, conversationKey, model.id, Boolean(effort), current.claudeCodeContext, fps);
           const input = 'miss' in found ? undefined : liveInput(conversation.slice(found.mark.messages), found.mark.calls);
+          // Put back where Claude Code finds it; one that cannot be (gone, or not writable) is the same as one Claude Code refuses.
+          const restoreFailed = 'miss' in found || !input ? undefined : restoreTranscript(paths.transcriptDir, conversationKey, paths.configDir, found.saved);
           if ('miss' in found) nativeMiss = found.miss;
           else if (!input) nativeMiss = 'history-mismatch';
+          else if (restoreFailed) nativeMiss = restoreFailed;
           else {
-            restoreTranscript(paths.transcriptDir, conversationKey, paths.configDir, found.saved);
             const attempt = launch({ resume: { id: found.saved.session, at: found.mark.uuid } });
             try {
               await attempt.ready;
@@ -398,7 +408,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         proc.marks.push(markOf(proc.seen, reported.entry, output.content.flatMap((c) => c.type === 'toolCall' ? [toolId(c.id)] : [])));
       }
       if (proc.contextKey !== undefined) {
-        if (proc.capture) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.capture, notesOf(proc.transcript()));
+        if (proc.capture) { if (!loggedOutSince(paths.data, proc.born)) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.capture, notesOf(proc.transcript())); }
         else touchContext(paths.contextDir, proc.contextKey);
         proc.capture = undefined;
       }

@@ -6,10 +6,11 @@
 // process before it, and the whole conversation would be written to the prompt cache again. Each process records its
 // session (in the extension's own Claude Code folder); the notes it added are read from there and kept here, with the
 // conversation they follow, until the prompt cache they serve has expired.
-import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionContext } from './history.ts';
+import { TEMP } from './claude-process.ts';
 
 /** How long kept notes are used: the prompt cache's lifetime (Claude Code asks for one hour), after which they serve nothing. */
 export const CONTEXT_TTL_MS = 60 * 60_000;
@@ -20,6 +21,41 @@ type Kept = { model: string; day: string; messages: number; prefix: string; entr
 const dayOf = (time: number) => { const d = new Date(time); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
 const digest = (fingerprints: string[]) => createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex');
 const fileOf = (dir: string, key: string) => join(dir, `${createHash('sha256').update(key).digest('hex').slice(0, 32)}.json`);
+
+/**
+ * Writes `data` to `file` as a new private file (0600, whatever the old file's rights were): a temporary file beside it
+ * is written whole and renamed over it, so a crash leaves the old file or the new one, never half of one, and a reader
+ * that has the old one open keeps it. `temp` names the temporary file (default: a random name).
+ */
+export function writePrivate(file: string, data: string | Buffer, temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`) {
+  try {
+    writeFileSync(temp, data, { mode: 0o600 });
+    chmodSync(temp, 0o600);
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+/** Where `/claude-logout` leaves the time it ran, in the data folder (not in a folder it removes). */
+const LOGOUT_MARK = 'logged-out';
+
+/**
+ * Records that the owner signed out now. A process that was started before it, and that is still running or still
+ * exiting, keeps nothing of its conversation afterwards (`loggedOutSince`): the folders the logout removed are not
+ * written again by those processes.
+ */
+export function markLoggedOut(data: string, now = Date.now()) {
+  try {
+    if (existsSync(data)) writePrivate(join(data, LOGOUT_MARK), String(now));
+  } catch { /* the logout goes on */ }
+}
+
+/** Whether the owner signed out at or after `since` (a process's start). */
+export function loggedOutSince(data: string, since: number): boolean {
+  try { return Number(readFileSync(join(data, LOGOUT_MARK), 'utf8')) >= since; } catch { return false; }
+}
 
 /**
  * The notes a process added to its first message, from the session Claude Code recorded: the entries it shows the
@@ -47,7 +83,7 @@ export function keepContext(dir: string, key: string, model: string, fingerprint
   if (!entries.length) return;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const kept: Kept = { model, day: dayOf(now), messages: fingerprints.length, prefix: digest(fingerprints), entries };
-  writeFileSync(fileOf(dir, key), JSON.stringify(kept), { mode: 0o600 });
+  writePrivate(fileOf(dir, key), JSON.stringify(kept));
 }
 
 /**
@@ -114,12 +150,21 @@ export function pruneContext(dir: string, now = Date.now()) {
 
 /** Where pi's conversation stood after one of the process's answers, and the answer's last transcript entry. */
 export type Mark = { messages: number; prefix: string; uuid: string; calls: string[] };
-type SavedTranscript = { session: string; folder: string; model: string; thinking: boolean; marks: Mark[] };
+/**
+ * What is saved of a process's transcript: its session and the folder Claude Code recorded it in, the model and whether
+ * thinking was on (the answers' signatures and the cache belong to them), whether Claude Code's context was on (the
+ * transcript holds what that context added, the account's email among it), and the marks.
+ */
+type SavedTranscript = { session: string; folder: string; model: string; thinking: boolean; context: boolean; marks: Mark[] };
 
 /** Why a native resume was not used (the diagnostic trace records it). */
-export type NativeMiss = 'none-saved' | 'history-mismatch' | 'refused' | 'other-model';
+export type NativeMiss = 'none-saved' | 'history-mismatch' | 'refused' | 'other-model' | 'context-changed';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** A folder name of Claude Code's record folder: letters, digits and `._-`, and not only dots (`.` and `..` leave the projects folder). */
+const FOLDER = /^(?!\.+$)[A-Za-z0-9._-]+$/;
+const isMark = (m: any): m is Mark => typeof m === 'object' && m !== null && Number.isInteger(m.messages) && m.messages >= 1 && typeof m.prefix === 'string'
+  && typeof m.uuid === 'string' && m.uuid.length > 0 && Array.isArray(m.calls) && m.calls.every((c: unknown) => typeof c === 'string');
 const baseOf = (dir: string, key: string) => join(dir, createHash('sha256').update(key).digest('hex').slice(0, 32));
 
 /** The mark of an answer: pi's conversation `fingerprints` up to and including it, its last entry's `uuid` and the tool calls (ids) it made. */
@@ -136,40 +181,61 @@ export function keepTranscript(dir: string, key: string, saved: SavedTranscript,
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const base = baseOf(dir, key);
-  writeFileSync(`${base}.jsonl`, text, { mode: 0o600 });
-  writeFileSync(`${base}.json`, JSON.stringify({ ...saved, marks }), { mode: 0o600 });
+  // The transcript first: an index that names a transcript is never written before it, and one the transcript lost an entry of is refused.
+  writePrivate(`${base}.jsonl`, text);
+  writePrivate(`${base}.json`, JSON.stringify({ ...saved, marks }));
 }
 
 /**
  * The newest answer of the transcript kept for `key` that is a leading part of the conversation `fingerprints` (with
- * something after it), or the reason there is none: nothing kept (or kept more than an hour ago), another model or
- * thinking switched on or off (the signatures and the cache belong to the model), or a history that has left it.
+ * something after it), or the reason there is none: nothing kept (or kept more than an hour ago, or an index that is not
+ * what this code writes: whatever it holds, this never throws), another model or thinking switched on or off (the
+ * signatures and the cache belong to the model), Claude Code's context switched on or off (the transcript holds what the
+ * context added, the account's email among it, which must not reach a model that was not meant to see it), or a history
+ * that has left it.
  */
-export function inspectTranscript(dir: string, key: string, model: string, thinking: boolean, fingerprints: string[], now = Date.now()):
+export function inspectTranscript(dir: string, key: string, model: string, thinking: boolean, claudeCodeContext: boolean, fingerprints: string[], now = Date.now()):
   { saved: SavedTranscript; mark: Mark } | { miss: NativeMiss } {
   const base = baseOf(dir, key);
-  let saved: SavedTranscript;
   try {
     if (now - statSync(`${base}.json`).mtimeMs > CONTEXT_TTL_MS) return { miss: 'none-saved' };
-    saved = JSON.parse(readFileSync(`${base}.json`, 'utf8')) as SavedTranscript;
+    const saved = JSON.parse(readFileSync(`${base}.json`, 'utf8')) as SavedTranscript;
     statSync(`${base}.jsonl`);
-    if (!UUID.test(saved.session) || !/^[A-Za-z0-9._-]+$/.test(saved.folder) || !Array.isArray(saved.marks)) return { miss: 'none-saved' };
+    if (typeof saved !== 'object' || saved === null || typeof saved.session !== 'string' || !UUID.test(saved.session)
+      || typeof saved.folder !== 'string' || !FOLDER.test(saved.folder) || !Array.isArray(saved.marks) || !saved.marks.every(isMark)) return { miss: 'none-saved' };
+    if (saved.model !== model || saved.thinking !== thinking) return { miss: 'other-model' };
+    if (saved.context !== claudeCodeContext) return { miss: 'context-changed' };
+    for (const mark of [...saved.marks].sort((a, b) => b.messages - a.messages)) {
+      if (mark.messages < fingerprints.length && digest(fingerprints.slice(0, mark.messages)) === mark.prefix) return { saved, mark };
+    }
+    return { miss: 'history-mismatch' };
   } catch {
     return { miss: 'none-saved' };
   }
-  if (saved.model !== model || saved.thinking !== thinking) return { miss: 'other-model' };
-  for (const mark of [...saved.marks].sort((a, b) => b.messages - a.messages)) {
-    if (Number.isInteger(mark.messages) && mark.messages >= 1 && mark.messages < fingerprints.length && Array.isArray(mark.calls) && typeof mark.uuid === 'string'
-      && digest(fingerprints.slice(0, mark.messages)) === mark.prefix) return { saved, mark };
-  }
-  return { miss: 'history-mismatch' };
 }
 
-/** Puts the kept transcript back where Claude Code finds a session to resume (its record folder, under the extension's own config). */
-export function restoreTranscript(dir: string, key: string, configDir: string, saved: Pick<SavedTranscript, 'session' | 'folder'>) {
-  const folder = join(configDir, 'projects', saved.folder);
-  mkdirSync(folder, { recursive: true, mode: 0o700 });
-  writeFileSync(join(folder, `${saved.session}.jsonl`), readFileSync(`${baseOf(dir, key)}.jsonl`), { mode: 0o600 });
+/**
+ * Puts the kept transcript back where Claude Code finds a session to resume (its record folder, under the extension's own
+ * config). It never throws: the reason it could not is returned (`none-saved`: the transcript is gone; `refused`: it could
+ * not be written there), and the turn goes on rebuilt.
+ */
+export function restoreTranscript(dir: string, key: string, configDir: string, saved: Pick<SavedTranscript, 'session' | 'folder'>): NativeMiss | undefined {
+  let text: Buffer;
+  try {
+    text = readFileSync(`${baseOf(dir, key)}.jsonl`);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'none-saved' : 'refused';
+  }
+  try {
+    const folder = join(configDir, 'projects', saved.folder);
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    // The temporary file has a name `removeRecords` knows, so a pi that dies between the write and the rename leaves nothing behind.
+    const file = join(folder, `${saved.session}.jsonl`);
+    writePrivate(file, text, `${file}${TEMP}`);
+    return undefined;
+  } catch {
+    return 'refused';
+  }
 }
 
 /** Removes transcripts not used for an hour (both files of each). */

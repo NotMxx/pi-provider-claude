@@ -9,6 +9,7 @@ import { basename, dirname, join } from 'node:path';
 import { signedIn, signInExpired } from './account.ts';
 import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary, previousBinary } from './binary.ts';
 import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
+import { markLoggedOut } from './provider/context.ts';
 import { formatTraceSummary, summarizeTrace } from './trace-summary.ts';
 import { TRACE_ENV, traceFileName } from './trace.ts';
 import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode } from './settings.ts';
@@ -195,6 +196,9 @@ async function login(paths: DataPaths, out: ReturnType<typeof speaker>, deps: Co
 export const SIGN_IN_AGAIN = 'You are already signed in to your Claude subscription. Sign in again? (y/n)';
 
 async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: CommandDeps): Promise<number> {
+  // A Claude Code process of this pi that is still running or exiting would write its transcript again after the folders
+  // below are removed: the provider keeps nothing from a process that started before this.
+  markLoggedOut(paths.data);
   const bin = binaryPath(paths);
   if (existsSync(bin)) await runClaude(bin, ['auth', 'logout'], paths, out, deps.spawn ?? nodeSpawn);
   const had = existsSync(paths.configDir);

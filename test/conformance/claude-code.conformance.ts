@@ -4,7 +4,8 @@
 // Claude Code stops doing it: none compares Claude Code's own prompt text, which changes with every release.
 // `npm run conformance` downloads the pinned binary once (the extension's own checked download) and runs these.
 import assert from 'node:assert/strict';
-import { readdirSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { getSupportedThinkingLevels, normalizeContext, type AssistantMessage, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
@@ -392,6 +393,58 @@ test('native resume: pi restarted while a tool call waits: the tool result goes 
   assert.equal(shared, asked[0]!.body.messages.length);
   assert.equal(syntheticAt(req[0]!.body), -1);
   assert.deepEqual(req[0]!.body.messages.slice(-2).map((m: any) => [m.role, m.content.map((c: any) => c.type)]), [['assistant', ['text', 'tool_use']], ['user', ['tool_result']]]);
+});
+
+test('native resume, second generation: three processes in a row, each request starts with the whole one before it', async (t) => {
+  const made = install();
+  api.reply = (req) => ({ blocks: [{ type: 'text', text: `Answer ${req.body.messages.filter((m: any) => m.role === 'user').length}` }] });
+  const messages: Message[] = [user('Hello')];
+  const from = api.requests.length;
+  const first = service({}, made);
+  await turn(first, messages);
+  messages.push(user('Second'));
+  await turn(first, messages);
+  await first.close();
+  messages.push(user('Third'));
+  const second = service({}, made);
+  await turn(second, messages);
+  await second.close(); // the second process's transcript, which resumed the first one's, is the one kept now
+  messages.push(user('Fourth'));
+  const last = await turn(service({}, made), messages);
+  assert.equal(last.stopReason, 'stop', last.errorMessage);
+  const [, two, three, four] = since(from);
+  assert.equal(since(from).length, 4, 'one request per turn: no resume sent a request of its own');
+  for (const [before, after, label] of [[two!, three!, 'the second process'], [three!, four!, 'the third process']] as const) {
+    const shared = sharedPrefix(before, after);
+    t.diagnostic(`${label}: shares ${shared} of ${before.body.messages.length} messages with the request before it`);
+    assert.equal(shared, before.body.messages.length, `${label} does not start with the request before it: the prompt cache would be written again`);
+    assert.equal(syntheticAt(after.body), -1);
+  }
+});
+
+test('native resume: an index that names an entry the transcript does not have is refused by Claude Code, and the same turn goes on rebuilt', async () => {
+  const made = install();
+  api.reply = (req) => ({ blocks: [{ type: 'text', text: `Answer ${req.body.messages.filter((m: any) => m.role === 'user').length}` }] });
+  const messages: Message[] = [user('Hello')];
+  const first = service({ trace: true }, made);
+  await turn(first, messages);
+  messages.push(user('Second'));
+  await turn(first, messages);
+  await first.close();
+  const index = join(made.paths.transcriptDir, transcriptsKept(made).find((n) => n.endsWith('.json'))!);
+  const saved = JSON.parse(readFileSync(index, 'utf8'));
+  saved.marks = saved.marks.map((m: any) => ({ ...m, uuid: randomUUID() })); // an entry the transcript never had
+  writeFileSync(index, JSON.stringify(saved));
+
+  messages.push(user('Third'));
+  const at = api.requests.length;
+  const reply = await turn(service({ trace: true }, made), messages);
+  assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+  assert.deepEqual(reply.content, [{ type: 'text', text: 'Answer 3' }]);
+  assert.equal(since(at).length, 1, 'the refused process sent no request, the rebuilt one sent one');
+  const decisions = readFileSync(join(made.paths.traceDir, 'conformance.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    .filter((e) => e.event === 'decision' && e.decision === 'new-process');
+  assert.deepEqual(decisions.map((d) => [d.resume, d.nativeMiss]), [['rebuilt', 'none-saved'], ['rebuilt', 'refused']]);
 });
 
 test('a turn billed to Extra Usage is stopped in strict mode', async () => {

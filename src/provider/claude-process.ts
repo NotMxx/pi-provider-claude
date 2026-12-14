@@ -48,12 +48,15 @@ export const SERVER = 'pi';
 /** A process's mark in its pi's run folder: `<session id>.record`. */
 export const RECORD = '.record';
 
+/** The end of the temporary file a transcript is written to before it is renamed into `<id>.jsonl`. */
+export const TEMP = '.tmp';
+
 /** Where Claude Code records a session: `<config>/projects/<folder>/<id>.jsonl`, and the folder of the same name. */
 function recordFiles(configDir: string, sessionId: string): string[] {
   const projects = join(configDir, 'projects');
   let folders: string[];
   try { folders = readdirSync(projects); } catch { return []; }
-  return folders.flatMap((f) => [join(projects, f, `${sessionId}.jsonl`), join(projects, f, sessionId)]);
+  return folders.flatMap((f) => [join(projects, f, `${sessionId}.jsonl`), join(projects, f, `${sessionId}.jsonl${TEMP}`), join(projects, f, sessionId)]);
 }
 
 /**
@@ -112,6 +115,8 @@ export class ClaudeProcess {
   private keeps = false;
   private configDir?: string;
   private mark: string;
+  /** The mark of the session this process resumes, which was put back in Claude Code's folder for it (see `RECORD`). */
+  private resumeMark?: string;
 
   private tools: McpTool[];
   private dir?: string;
@@ -152,6 +157,11 @@ export class ClaudeProcess {
     mkdirSync(launch.runDir, { recursive: true, mode: 0o700 });
     this.mark = join(launch.runDir, `${this.sessionId}${RECORD}`);
     writeFileSync(this.mark, '', { mode: 0o600 });
+    // The same for the transcript a native resume put back for this process: it is removed when the process ends, and by the next pi if this one dies.
+    if (launch.resume) {
+      this.resumeMark = join(launch.runDir, `${launch.resume.id}${RECORD}`);
+      writeFileSync(this.resumeMark, '', { mode: 0o600 });
+    }
 
     // With Claude Code's context off, the model sees only what pi sends: not the account email either.
     if (!launch.claudeCodeContext && this.configDir) hideAccountEmail(this.configDir);
@@ -183,6 +193,7 @@ export class ClaudeProcess {
             if (launch.resume) removeRecords(this.configDir, launch.resume.id);
           }
           rmSync(this.mark, { force: true });
+          if (this.resumeMark) rmSync(this.resumeMark, { force: true });
           resolve(code);
         });
       };

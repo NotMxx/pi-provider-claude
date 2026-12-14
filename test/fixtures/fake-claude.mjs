@@ -16,7 +16,8 @@
 // The billing state goes out as a `rate_limit_event` after the message ends, and only when it changed, as Claude Code does.
 // `resetsAt` adds the plan window's reset time to the billing report.
 // `limit` is a rate_limit_info sent with status `rejected`, followed by an error result, as when the plan limit is reached.
-// An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports.
+// An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports; and `exitDelayMs`, how
+// long the process takes to exit once it is told to (an interrupt, or the end of its input): a slow retiring process.
 // `log.jsonl` there: JSON lines of what happened. Besides the raw stdin, `tool-answer` is the host's answer to a tool call (in
 // stdin order, so it can be compared with a `stdin` user message). As in Claude Code (2.1.346), a user message that arrives
 // while a turn runs is queued (`queued-user`) and goes into the turn's next request (`injected-user`); one that arrives
@@ -31,7 +32,7 @@
 // session or uuid exits with code 1 and the error Claude Code prints.
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const SCRIPT = join(process.env.CLAUDE_CONFIG_DIR, 'script.json');
@@ -39,7 +40,8 @@ const LOG = join(process.env.CLAUDE_CONFIG_DIR, 'log.jsonl');
 
 const argv = process.argv.slice(2);
 const arg = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
-const log = (o) => appendFileSync(LOG, JSON.stringify({ pid: process.pid, ...o }) + '\n');
+// The log's folder is made again when it is gone (a /claude-logout while the process runs), as Claude Code makes its own.
+const log = (o) => { mkdirSync(dirname(LOG), { recursive: true }); appendFileSync(LOG, JSON.stringify({ pid: process.pid, ...o }) + '\n'); };
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -77,6 +79,7 @@ const nextStep = () => {
   return script[entry].steps[pos] ?? { text: 'script exhausted' };
 };
 const script = JSON.parse(readFileSync(SCRIPT, 'utf8'));
+const leave = () => { const ms = script[entry]?.exitDelayMs ?? 0; if (ms) setTimeout(() => process.exit(0), ms); else process.exit(0); };
 
 // Control requests to the host, answered by control responses.
 const waiting = new Map();
@@ -245,7 +248,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     }
     else if (r.subtype === 'apply_flag_settings') { ok(null); }
     else if (r.subtype === 'mcp_message' && r.message.method === 'notifications/tools/list_changed') { ok({ mcp_response: { jsonrpc: '2.0', result: {}, id: 0 } }); await listTools(); }
-    else if (r.subtype === 'interrupt') { ok(null); process.exit(0); }
+    else if (r.subtype === 'interrupt') { ok(null); leave(); }
     else out({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: 'unsupported in fake' } });
     return;
   }
@@ -259,4 +262,4 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     } finally { turnActive = false; }
   }
 });
-process.stdin.on('end', () => process.exit(0));
+process.stdin.on('end', leave);
