@@ -12,7 +12,7 @@ import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
 import { markLoggedOut } from './provider/context.ts';
 import { formatTraceSummary, summarizeTrace } from './trace-summary.ts';
 import { TRACE_ENV, traceFileName } from './trace.ts';
-import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode } from './settings.ts';
+import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, IDLE_COMPACTIONS, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode, type IdleCompaction } from './settings.ts';
 
 export interface Owner {
   print(text: string): Promise<void>;
@@ -47,7 +47,7 @@ export const COMMANDS = {
   'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription (when already signed in, it asks first)' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
-  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window and the trace' },
+  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window, the trace and idle compaction' },
   'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes and cache breaks with their reasons (needs Trace on in /claude-settings)' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
@@ -77,6 +77,15 @@ const CONTEXT_WINDOW: Record<ContextWindow, string> = {
   '400k': '400K (pi compacts the conversation near 400K tokens, Claude Code\'s default)',
   '1m': '1M (pi compacts the conversation near the models\' full 1M tokens)',
 };
+const IDLE_COMPACTION_TEXT = (label: string, tokens: string) =>
+  `${label} (${tokens === '200K' ? 'default: ' : ''}after about 50 minutes idle, a conversation over ${tokens} tokens is summarized before its prompt cache expires)`;
+const IDLE_COMPACTION: Record<IdleCompaction, string> = {
+  off: 'off (a long conversation left idle is never summarized for you)',
+  '100k': IDLE_COMPACTION_TEXT('100K', '100K'),
+  '200k': IDLE_COMPACTION_TEXT('200K', '200K'),
+  '300k': IDLE_COMPACTION_TEXT('300K', '300K'),
+};
+const IDLE_LABEL: Record<IdleCompaction, string> = { off: 'off', '100k': '100K', '200k': '200K', '300k': '300K' };
 const WINDOW_LABEL: Record<ContextWindow, string> = { '400k': '400K', '1m': '1M' };
 const ALLOW_SESSION = 'allow-session (accept Extra Usage for this pi session only; the mode is kept)';
 const DONE = 'Done';
@@ -85,7 +94,7 @@ const DONE = 'Done';
 function settingsText(settings: ClaudeSettings): string {
   return `Claude Code context: ${settings.claudeCodeContext ? CONTEXT.on : CONTEXT.off}\nExtra usage: ${EXTRA_USAGE[settings.extraUsage]}\n` +
     `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}\nContext window: ${CONTEXT_WINDOW[settings.contextWindow]}\n` +
-    `Trace: ${settings.trace ? TRACE.on : TRACE.off}`;
+    `Trace: ${settings.trace ? TRACE.on : TRACE.off}\nIdle compaction: ${IDLE_COMPACTION[settings.idleCompaction ?? '200k']}`;
 }
 
 // Terminal escape sequences (CSI, OSC, then any other ESC pair), and control or invisible characters besides new lines
@@ -244,6 +253,7 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       `Web tools: ${current.webTools ? 'on' : 'off'}`,
       `Context window: ${WINDOW_LABEL[current.contextWindow]}`,
       `Trace: ${current.trace ? 'on' : 'off'}`,
+      `Idle compaction: ${IDLE_LABEL[current.idleCompaction ?? '200k']}`,
       DONE,
     ];
     const picked = menu.indexOf((await choose('Claude settings', menu)) ?? DONE);
@@ -290,6 +300,13 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       const on = value === TRACE.on;
       await save(paths, { trace: on });
       out.say(`Trace: ${on ? TRACE.on : TRACE.off}; it applies from the next Claude turn.`);
+    } else if (picked === 5) {
+      const options = IDLE_COMPACTIONS.map((v) => IDLE_COMPACTION[v]);
+      const value = await choose('Idle compaction', options);
+      if (value === null) continue;
+      const next = IDLE_COMPACTIONS[options.indexOf(value)]!;
+      await save(paths, { idleCompaction: next });
+      out.say(`Idle compaction: ${IDLE_COMPACTION[next]}; it applies from the end of the next turn.`);
     } else {
       return 0;
     }

@@ -14,9 +14,11 @@ import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, PI
 import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
 import { gentleConfigHome, syncOverlay } from './gentle-shell.ts';
+import { registerIdleCompaction } from './idle-compaction.ts';
 import { claudeModels } from './models.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
+import { openTrace, type Trace } from './trace.ts';
 import { formatResults } from './web/prompts.ts';
 import { forModel } from './web/errors.ts';
 import { ClaudeRunError, claudeRunner } from './web/run.ts';
@@ -37,6 +39,10 @@ export interface ExtensionOptions {
   now?: () => number;
   /** The limiter of parallel web runs (default: the process's shared one); tests pass a fresh one. */
   limiter?: Limiter;
+  /** Milliseconds from the end of a run to the idle compaction (default: the warm idle time minus five minutes); tests shorten it. */
+  idleCompactionDelayMs?: number;
+  /** Opens the diagnostic trace (default `openTrace`), once for the whole extension; tests replace it. */
+  openTrace?: typeof openTrace;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
@@ -154,11 +160,23 @@ export function createExtension(options: ExtensionOptions = {}) {
     };
 
     let service: ClaudeService | undefined;
-    const open = () => service ??= openClaudeService({ paths, binary: () => usableBinary(paths), extraUsage });
+    // One trace for the extension, opened when it first has something to record, shared by the provider and idle compaction:
+    // two writers would each count the size of a file on their own and not share its cap.
+    let sharedTrace: Trace | undefined;
+    const trace = () => sharedTrace ??= (options.openTrace ?? openTrace)(paths, () => readClaudeSettings(paths.data));
+    const open = () => service ??= openClaudeService({ paths, binary: () => usableBinary(paths), extraUsage, trace: trace() });
     pi.on('session_shutdown', async () => {
       const closing = service;
       service = undefined;
       await closing?.close();
+    });
+
+    // Idle compaction (src/idle-compaction.ts).
+    registerIdleCompaction(pi, {
+      settings: () => readClaudeSettings(paths.data),
+      service: () => service,
+      trace,
+      ...(options.idleCompactionDelayMs !== undefined ? { delayMs: options.idleCompactionDelayMs } : {}),
     });
 
     const streamSimple = (model: Parameters<ClaudeService['streamSimple']>[0], context: Parameters<ClaudeService['streamSimple']>[1], opts?: SimpleStreamOptions) =>

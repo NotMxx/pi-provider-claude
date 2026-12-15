@@ -86,6 +86,16 @@ test('A: an empty reply that Claude Code asks again by itself: pi gets the secon
   } finally { await env.service.close(); }
 });
 
+test('A: Claude Code slow to ask again after an empty reply (a loaded machine): the turn still waits for its second response', async () => {
+  const env = setup([{ steps: [{ empty: true, nudgeDelayMs: 400 }, { text: 'The real answer.' }] }]);
+  try {
+    const r = await step(env, [user('Hello')]);
+    assert.equal(r.msg.stopReason, 'stop', r.msg.errorMessage);
+    assert.deepEqual(r.msg.content, [text('The real answer.')]);
+    assert.equal(requests(env).length, 2);
+  } finally { await env.service.close(); }
+});
+
 test('A: the turn\'s usage counts both requests', async () => {
   const env = setup([{ steps: [{ empty: true, usage: { input_tokens: 7, cache_read_input_tokens: 100, cache_creation_input_tokens: 5 } },
     { text: 'The real answer.', usage: { input_tokens: 3, output_tokens: 9, cache_read_input_tokens: 200, cache_creation_input_tokens: 11 } }] }]);
@@ -233,6 +243,19 @@ test('B: an answer that is only a call to a tool pi lacks: pi gets just the foll
   } finally { await env.service.close(); }
 });
 
+test('B: Claude Code slow to make its next request after answering the calls itself (a loaded machine): the calls are still not pi\'s, and the turn goes on to the follow-up', async () => {
+  for (const delay of [250, 1200]) {
+    const env = setup([{ steps: [{ text: 'Checking.', toolCalls: [ghost, { name: 'Other', args: {} }], ghostDelayMs: delay }, { text: 'After.' }] }]);
+    try {
+      const r = await step(env, [user('Hello')]);
+      assert.equal(r.msg.stopReason, 'stop', `${delay} ms: ${r.msg.errorMessage}`);
+      assert.deepEqual(r.msg.content, [text('Checking.'), text('After.')], `${delay} ms`);
+      assert.deepEqual(r.kinds.filter((k) => k === 'start' || k === 'done'), ['start', 'done']);
+      assert.equal(requests(env).length, 2);
+    } finally { await env.service.close(); }
+  }
+});
+
 test('B: the follow-up calls a tool pi has: pi gets that call, and its result continues the same process', async () => {
   const env = setup([{ steps: [{ toolCalls: [ghost] }, { toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Done.' }] }]);
   try {
@@ -320,5 +343,56 @@ test('PRESERVE: a normal single-request turn is unchanged: events, usage and one
     assert.deepEqual([r.msg.usage.input, r.msg.usage.output, r.msg.usage.cacheRead, r.msg.usage.cacheWrite], [12, 4, 30, 2]);
     assert.equal(r.msg.responseId, 'msg_fake_1');
     assert.equal(requests(env).length, 1);
+  } finally { await env.service.close(); }
+});
+
+// The waits that have no time limit (every call answered by Claude Code itself, or a response that shows nothing) still end
+// on an abort, and a response with one of pi's calls keeps the short billing wait: none of them can hang a turn.
+async function aborted(env: Env, messages: Message[], abortMs: number) {
+  const started = Date.now();
+  const stream = env.service.streamSimple(claudeModel('claude-haiku-5-5')!, normalizeContext({ systemPrompt: 'You are pi.', messages, tools }),
+    { sessionId: 's1', signal: AbortSignal.timeout(abortMs) });
+  for await (const _ of stream) { /* drained */ }
+  return { msg: await stream.result(), ms: Date.now() - started };
+}
+
+test('settle: Claude Code silent after answering every call itself, an abort still ends the turn', async () => {
+  const env = setup([{ steps: [{ text: 'Checking.', toolCalls: [ghost], ghostDelayMs: 60_000 }, { text: 'After.' }] }]);
+  try {
+    const r = await aborted(env, [user('Hello')], 800);
+    assert.equal(r.msg.stopReason, 'aborted');
+    assert.ok(r.ms < 3_000, `ended after ${r.ms} ms`);
+  } finally { await env.service.close(); }
+});
+
+test('settle: Claude Code silent after an empty reply, an abort still ends the turn', async () => {
+  const env = setup([{ steps: [{ empty: true, nudgeDelayMs: 60_000 }, { text: 'The real answer.' }] }]);
+  try {
+    const r = await aborted(env, [user('Hello')], 800);
+    assert.equal(r.msg.stopReason, 'aborted');
+    assert.ok(r.ms < 3_000, `ended after ${r.ms} ms`);
+  } finally { await env.service.close(); }
+});
+
+for (const order of ['ghost first', 'pi first'] as const) {
+  test(`settle: a pi call beside a call Claude Code answers itself (${order}) keeps the short wait and goes to pi`, async () => {
+    const pi = { name: 'read_note', args: { name: 'a' } };
+    const env = setup([{ steps: [{ text: 'Checking.', toolCalls: order === 'ghost first' ? [ghost, pi] : [pi, ghost] }] }]);
+    try {
+      const started = Date.now();
+      const r = await step(env, [user('Hello')]);
+      assert.equal(r.msg.stopReason, 'toolUse', r.msg.errorMessage);
+      assert.ok(r.msg.content.some((c) => c.type === 'toolCall' && c.name === 'read_note'));
+      assert.ok(Date.now() - started < 3_000);
+    } finally { await env.service.close(); }
+  });
+}
+
+test('settle: a call answered by Claude Code in one response does not make the next response\'s pi call its own', async () => {
+  const env = setup([{ steps: [{ toolCalls: [ghost], ghostDelayMs: 300 }, { toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }] }]);
+  try {
+    const r = await step(env, [user('Hello')]);
+    assert.equal(r.msg.stopReason, 'toolUse', r.msg.errorMessage);
+    assert.deepEqual(r.msg.content.flatMap((c) => c.type === 'toolCall' ? [c.name] : []), ['read_note']);
   } finally { await env.service.close(); }
 });
