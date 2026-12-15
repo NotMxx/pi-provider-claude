@@ -136,6 +136,32 @@ jobs:
           # Merges itself, with a merge commit, once the checks main requires pass on the PR.
           gh pr merge "$branch" --auto --merge
           echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
+      # Older pins (claude-code/* branches of this repository) are superseded by the one just opened: close them and
+      # delete their branches. Housekeeping only: a failure here warns and never fails the run or the pin.
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.pin.outputs.version }}
+        run: |
+          branch="claude-code/$VERSION"
+          if ! current=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty') || [ -z "$current" ]; then
+            echo "::warning::Could not find the pull request of $branch; the older Claude Code pin pull requests stay open."
+            exit 0
+          fi
+          if ! open=$(gh pr list --state open --limit 100 --json number,headRefName,isCrossRepository) || ! stale=$(jq -r --arg branch "$branch" '.[] | select((.isCrossRepository | not) and (.headRefName | startswith("claude-code/")) and .headRefName != $branch) | "\(.number) \(.headRefName)"' <<< "$open"); then
+            echo "::warning::Could not list the open Claude Code pin pull requests; the older ones stay open."
+            exit 0
+          fi
+          while read -r number old; do
+            [ -n "$number" ] || continue
+            case "$old" in claude-code/[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::warning::Left #$number alone: unexpected branch $old"; continue ;; esac
+            if gh pr close "$number" --comment "Superseded by #$current (Claude Code $VERSION)."; then
+              gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$old" > /dev/null || echo "::warning::Closed #$number but could not delete its branch $old."
+            else
+              echo "::warning::Could not close #$number ($old)."
+            fi
+          done <<< "$stale"
 
   report:
     needs: pin
