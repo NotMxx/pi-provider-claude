@@ -234,7 +234,7 @@ The default `GITHUB_TOKEN` cannot start CI on a pull request it opens, so the wo
 2. Add the App's ID as the repository variable `CLAUDE_CODE_UPDATE_APP_ID` and a private key of the App as the repository secret `CLAUDE_CODE_UPDATE_APP_KEY`.
 3. In the repository settings, allow auto-merge, and add a ruleset on `main` that requires the `ci` checks (every job of `.github/workflows/ci.yml`) and blocks force pushes and deletion.
 
-Without the variable and the secret, a verified pin fails the run with a message saying so, and opens an issue; the workflow never falls back to the default token or to a push to `main`.
+Without the variable and the secret, or without that ruleset on `main` (the run reads `repos/<repo>/rules/branches/main` and needs a required status checks rule in it, because auto-merge merges at once when `main` requires no checks), a verified pin fails the run with a message saying so, and opens an issue; the workflow never falls back to the default token or to a push to `main`, and never merges without required checks.
 
 ## Tests
 

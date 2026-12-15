@@ -4,6 +4,8 @@
 # pushes the branch claude-code/<version>, opens the PR (or updates the open one for that branch) and turns on
 # auto-merge. The App's pushes start ci.yml on the PR as on any PR (the default GITHUB_TOKEN's would not), and GitHub
 # merges it only once the checks main requires (a ruleset) pass, the conformance run on the real new binary included.
+# Before any push the run checks that main has such a required-checks rule, and fails without one: auto-merge alone
+# would merge at once.
 # The PR body lists what was verified and the release's CHANGELOG.md entries, as unsigned text in a code fence.
 # Without the App credentials, or when the PR cannot be opened, the run fails and opens one issue per version and
 # reason; it never falls back to the default token or a push to main. A failed check shows on the PR itself.
@@ -111,6 +113,21 @@ jobs:
           private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write
+      # Fail closed: `gh pr merge --auto` merges at once when main requires no checks, so a pin could land before ci.yml
+      # ran if the ruleset is missing. Nothing is pushed, opened or merged unless main has a required_status_checks rule.
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! required=$(gh api "repos/$GH_REPO/rules/branches/main" --jq '[.[] | select(.type == "required_status_checks" and ((.parameters.required_status_checks // []) | length > 0))] | length'); then
+            echo "::error::Could not read the rules of branch main, so the pin is not opened: it must not merge without required checks."
+            exit 1
+          fi
+          if [ "${required:-0}" -lt 1 ]; then
+            echo "::error::Branch main has no required status checks rule: the pin is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in the README's Claude Code updates section."
+            exit 1
+          fi
       - if: steps.pin.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
