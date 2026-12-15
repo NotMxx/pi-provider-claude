@@ -1,7 +1,8 @@
 // Moves "the newest pi tested": `node scripts/pin-pi.ts [latest|<version>]` (default `latest`, the npm `latest`
-// dist-tag of @earendil-works/pi-coding-agent). The version is written to the one place of .github/workflows/ci.yml
-// that names it (the `- { role: newest, pi: 'X.Y.Z' }` line of the pi matrix) and to the one sentence of the README
-// that says it ("the newest pi it was tested with, X.Y.Z"). A wanted version that is not newer is left alone: it never
+// dist-tag of @earendil-works/pi-coding-agent). The version is written to the one place of .github/pi-versions.json
+// that names it (the `newest` key; ci.yml's pi jobs read the file, so no workflow is ever edited and the App that lands
+// the change needs no Workflows permission) and to the one sentence of the README that says it ("the newest pi it was
+// tested with, X.Y.Z"). A wanted version that is not newer is left alone: it never
 // goes backwards. Only a release (X.Y.Z) is accepted, never a pre-release or a tag name. It prints one JSON line:
 // { from, to, changed }, or { failed, message } with exit code 1.
 // pi is chosen by the user and runs the extension in-process, so nothing here pins pi for users; this only records
@@ -27,9 +28,10 @@ const SOURCES: Sources = {
 };
 
 const VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
-const CI = join('.github', 'workflows', 'ci.yml');
-/** The line of ci.yml's pi matrix for the newest tested pi: the only place it is set. */
-const CI_NEWEST = /^( +- \{ role: newest, pi: ')(\d+\.\d+\.\d+)(' \}\s*)$/m;
+const VERSIONS = join('.github', 'pi-versions.json');
+const VERSIONS_NAME = 'pi-versions.json';
+/** The `newest` line of pi-versions.json (2-space JSON, as this script writes it): the only place it is set. */
+const FILE_NEWEST = /^( {2}"newest": ")(\d+\.\d+\.\d+)(",?)$/m;
 /** The README's one statement of it. */
 const README_NEWEST = /(the newest pi it was tested with, )(\d+\.\d+\.\d+)(?!\d)/;
 
@@ -52,19 +54,34 @@ function only(name: string, text: string, pattern: RegExp): string {
   return pattern.exec(text)![2]!;
 }
 
+interface Files {
+  versions: string;
+  readme: string;
+}
+
+/** The newest tested pi of pi-versions.json: the file must be JSON and name exactly one `newest` line. */
+function fileNewest(text: string): string {
+  try {
+    JSON.parse(text);
+  } catch {
+    throw new Error(`${VERSIONS_NAME} is not valid JSON`);
+  }
+  return only(VERSIONS_NAME, text, FILE_NEWEST);
+}
+
 /** The files with `version` written as the newest tested pi; only that line and that sentence change. */
-export function rewrite(files: { ci: string; readme: string }, version: string): { ci: string; readme: string } {
-  only('ci.yml', files.ci, CI_NEWEST);
+export function rewrite(files: Files, version: string): Files {
+  fileNewest(files.versions);
   only('README.md', files.readme, README_NEWEST);
-  return { ci: files.ci.replace(CI_NEWEST, `$1${version}$3`), readme: files.readme.replace(README_NEWEST, `$1${version}`) };
+  return { versions: files.versions.replace(FILE_NEWEST, `$1${version}$3`), readme: files.readme.replace(README_NEWEST, `$1${version}`) };
 }
 
 /** The newest tested pi of each file; they must agree. */
-export function tested(files: { ci: string; readme: string }): string {
-  const ci = only('ci.yml', files.ci, CI_NEWEST);
+export function tested(files: Files): string {
+  const versions = fileNewest(files.versions);
   const readme = only('README.md', files.readme, README_NEWEST);
-  if (ci !== readme) throw new Error(`ci.yml says the newest tested pi is ${ci} but README.md says ${readme}: make them agree first`);
-  return ci;
+  if (versions !== readme) throw new Error(`${VERSIONS_NAME} says the newest tested pi is ${versions} but README.md says ${readme}: make them agree first`);
+  return versions;
 }
 
 async function latest(url: string): Promise<string> {
@@ -84,13 +101,13 @@ export async function run(argv: string[], sources: Sources = SOURCES): Promise<{
   if (asked !== 'latest' && !VERSION.test(asked)) throw new Error(`${asked} is not a release version (X.Y.Z), nor latest`);
   const to = asked === 'latest' ? await latest(sources.distTags) : asked;
   if (!VERSION.test(to)) throw new Error(`${to} is not a release version (X.Y.Z): the latest dist-tag does not name one`);
-  const paths = { ci: join(sources.root, CI), readme: join(sources.root, 'README.md') };
-  const files = { ci: readFileSync(paths.ci, 'utf8'), readme: readFileSync(paths.readme, 'utf8') };
+  const paths = { versions: join(sources.root, VERSIONS), readme: join(sources.root, 'README.md') };
+  const files = { versions: readFileSync(paths.versions, 'utf8'), readme: readFileSync(paths.readme, 'utf8') };
   const from = tested(files);
   if (!newer(to, from)) return { from, to, changed: false };
   // Both rewrites succeed before either file is written.
   const out = rewrite(files, to);
-  writeFileSync(paths.ci, out.ci);
+  writeFileSync(paths.versions, out.versions);
   writeFileSync(paths.readme, out.readme);
   return { from, to, changed: true };
 }

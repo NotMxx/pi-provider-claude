@@ -1,6 +1,6 @@
 # The daily canary of pi. pi is chosen by the user and runs the extension in-process, so it is tested, never pinned for
 # users: each day the newest pi on npm (the `latest` dist-tag of @earendil-works/pi-coding-agent) is compared with the
-# newest one CI tests (the `newest` line of ci.yml's pi matrix, and the README's sentence about it; scripts/pin-pi.ts).
+# newest one CI tests (the `newest` key of .github/pi-versions.json, and the README's sentence about it; scripts/pin-pi.ts).
 # When it is newer, a read-only job runs the typecheck, the tests and the e2e in a real pi against it. If it passes, a
 # GitHub App (the one of claude-code-update.yml: CLAUDE_CODE_UPDATE_APP_ID / CLAUDE_CODE_UPDATE_APP_KEY) pushes the
 # branch pi/<version>, opens the PR (or updates the open one for that branch) that moves "newest" to it, and turns on
@@ -10,8 +10,8 @@
 # open pi-update issues are closed by the PR's `Closes #n` when it merges. Nothing is ever pushed to main, and the
 # default token is never used to push. Run it by hand (a version, or none for the latest) to test a given release; the
 # same entry point serves anything that dispatches it later.
-# Changing ci.yml needs the App's `Workflows` permission, which claude-code-update's token does not ask for: see "pi
-# updates" in the README.
+# The pull request edits a data file and the README, never a workflow: the App's token holds only Contents and Pull
+# requests write (no `Workflows`), so a leaked key could not rewrite the security workflows. See "pi updates" in the README.
 #
 # resolve and canary hold read-only tokens, and the canary has no secret: it runs the new pi's code. The App token
 # exists only after the canary passed, and is passed through env, never into a script. The pull request body is
@@ -131,9 +131,8 @@ jobs:
           [ "$E2E" = failure ] && broken="${broken:+$broken, }e2e in a real pi"
           echo "broken=$broken" >> "$GITHUB_OUTPUT"
 
-  # The tested pi lands as the newest tested one, through a pull request. The App is what lets ci.yml run on the PR, and
-  # its `Workflows` permission what lets it change ci.yml; without them the run fails here and the report job opens the
-  # issue.
+  # The tested pi lands as the newest tested one, through a pull request. The App is what lets ci.yml run on the PR;
+  # without its credentials the run fails here and the report job opens the issue.
   pr:
     needs: [resolve, canary]
     if: needs.resolve.outputs.changed == 'true' && needs.canary.result == 'success'
@@ -184,7 +183,7 @@ jobs:
           APP_KEY: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
         run: |
           if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
-            echo "::error::The canary passed but the change cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of the README's Claude Code updates section, with the Workflows permission added: see pi updates). The workflow never pushes to main or uses the default token for this."
+            echo "::error::The canary passed but the change cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of the README's Claude Code updates section; it needs no extra permission for pi updates). The workflow never pushes to main or uses the default token for this."
             exit 1
           fi
       # The pull request body: what passed, and where to read the release notes. Only the version, checked to be X.Y.Z, and
@@ -206,7 +205,7 @@ jobs:
             echo
             echo "Release notes: https://github.com/earendil-works/pi/releases/tag/v$VERSION (not copied here)."
             echo
-            echo 'Only the `newest` line of the pi matrix in `.github/workflows/ci.yml` and the README sentence about the newest tested pi change. The checks of `ci.yml` run on this pull request, `pi (newest)` on the new pi; it merges itself only when the checks `main` requires pass.'
+            echo 'Only the `newest` version in `.github/pi-versions.json` and the README sentence about the newest tested pi change; no workflow file does. The CI checks run on this pull request, `pi (newest)` on the new pi; it merges itself only when the checks `main` requires pass.'
             if [ -n "$CLOSES" ]; then
               echo
               for n in ${CLOSES//,/ }; do echo "Closes #$n"; done
@@ -228,8 +227,6 @@ jobs:
           private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write
-          # GitHub refuses a push that changes .github/workflows/ci.yml from an App without this.
-          permission-workflows: write
       # Fail closed: `gh pr merge --auto` merges at once when main requires no checks, so the change could land before
       # ci.yml ran if the ruleset is missing. Nothing is pushed, opened or merged unless main has a required_status_checks
       # rule.
