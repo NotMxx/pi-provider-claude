@@ -1,12 +1,13 @@
 // The pin script (scripts/pin-claude-code.ts): the chain from Anthropic's signed manifest to the npm package the
 // extension downloads, and the rewrite of the pin. gpg runs for real, with a throwaway key.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Mismatch, checkPackage, FINGERPRINT, newer, rewrite, verifyManifest, type Pin } from '../scripts/pin-claude-code.ts';
+import { Mismatch, changelogBetween, checkPackage, FINGERPRINT, newer, renderBody, rewrite, run, verifyManifest, type Pin } from '../scripts/pin-claude-code.ts';
 import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
 import { scratch } from './fixtures/scratch.ts';
 
@@ -116,4 +117,216 @@ test('rewrite refuses files whose pin it cannot find', () => {
   const files = { env: read('src/env.ts'), binary: read('src/binary.ts'), readme: read('README.md') };
   assert.throws(() => rewrite({ ...files, binary: files.binary.replace("'linux-arm64'", "'linux-arm'") }, PIN), /src\/binary\.ts/);
   assert.throws(() => rewrite({ ...files, readme: '# nothing here\n' }, PIN), /README\.md/);
+});
+
+const CHANGELOG = [
+  '# Changelog',
+  '',
+  '## 2.1.348',
+  '',
+  '- Fixed a thing in 348',
+  '- Fixed another with `code` and @octocat',
+  '',
+  '## 2.1.347',
+  '',
+  '- Added a thing in 347',
+  '',
+  '## 2.1.346',
+  '',
+  '- Old entry in 346',
+  '',
+  '## 2.1.341',
+  '',
+  '- Older entry in 341',
+  '',
+].join('\n');
+
+test('changelogBetween gives the entries newer than the old pin up to the new one, as written', () => {
+  const found = changelogBetween(CHANGELOG, '2.1.346', '2.1.348');
+  assert.deepEqual(found, {
+    status: 'found',
+    truncated: false,
+    text: '## 2.1.348\n\n- Fixed a thing in 348\n- Fixed another with `code` and @octocat\n\n## 2.1.347\n\n- Added a thing in 347',
+  });
+  // The new pin is included, the old one and anything newer than the new pin are not; skipped versions are fine.
+  assert.equal((changelogBetween(CHANGELOG, '2.1.346', '2.1.347') as { text: string }).text, '## 2.1.347\n\n- Added a thing in 347');
+  assert.match((changelogBetween(CHANGELOG, '2.1.340', '2.1.346') as { text: string }).text, /^## 2\.1\.346[\s\S]*## 2\.1\.341[\s\S]*Older entry in 341$/);
+  assert.equal(changelogBetween(CHANGELOG.replace(/\n/g, '\r\n'), '2.1.346', '2.1.347').status, 'found');
+});
+
+test('changelogBetween says so when there is no entry, and never throws', () => {
+  assert.deepEqual(changelogBetween(CHANGELOG, '2.1.348', '2.1.349'), { status: 'none' });
+  assert.deepEqual(changelogBetween(CHANGELOG, '2.1.346', '2.1.346'), { status: 'none' });
+  assert.deepEqual(changelogBetween('', '2.1.346', '2.1.347'), { status: 'none' });
+  assert.deepEqual(changelogBetween('<html>not a changelog</html>\n## not a version\n## 2.1.347-beta\n', '2.1.346', '2.1.347'), { status: 'none' });
+});
+
+test('changelogBetween cuts long text at a line end and says it was cut', () => {
+  const long = `## 2.1.347\n\n${Array.from({ length: 200 }, (_, i) => `- line ${i}`).join('\n')}\n`;
+  const cut = changelogBetween(long, '2.1.346', '2.1.347', 100) as { status: string; text: string; truncated: boolean };
+  assert.equal(cut.status, 'found');
+  assert.equal(cut.truncated, true);
+  assert.ok(cut.text.length <= 100);
+  assert.ok(long.includes(cut.text) && long.startsWith(cut.text), 'a prefix of the entries');
+  assert.match(cut.text.split('\n').at(-1)!, /^- line \d+$/, 'whole lines only');
+  assert.equal((changelogBetween(long, '2.1.346', '2.1.347') as { truncated: boolean }).truncated, false);
+});
+
+const BODY_PIN: Pin = {
+  ...PIN,
+  platforms: {
+    'linux-x64': { ...PIN.platforms['linux-x64']!, sha256: 'a'.repeat(64) },
+    'linux-arm64': { ...PIN.platforms['linux-arm64']!, sha256: 'b'.repeat(64) },
+  },
+};
+
+test('renderBody lists what was verified, then the changelog as unsigned text in a fence, then the issues it closes', () => {
+  const changelog = changelogBetween(CHANGELOG, '2.1.346', '2.1.348');
+  const body = renderBody({ from: '2.1.346', to: '2.1.348', pin: BODY_PIN, changelog, closes: [12, 7] });
+  assert.match(body, /Pins Claude Code 2\.1\.346 → 2\.1\.348/);
+  assert.ok(body.includes(FINGERPRINT), 'the signature key');
+  assert.ok(body.includes(BODY_PIN.platforms['linux-x64']!.integrity) && body.includes(BODY_PIN.platforms['linux-arm64']!.integrity), 'the npm integrity');
+  assert.ok(body.includes('a'.repeat(64)) && body.includes('b'.repeat(64)), 'the binary checksum');
+  assert.ok(body.indexOf(FINGERPRINT) < body.indexOf('Unsigned text'), 'verification first');
+  assert.match(body, /\*\*not\*\* covered by the signature/);
+  assert.match(body, /^```text\n## 2\.1\.348\n[\s\S]*- Added a thing in 347\n```$/m);
+  assert.ok(body.indexOf('Unsigned text') < body.indexOf('```text'), 'labeled before the fence');
+  assert.ok(body.trimEnd().endsWith('Closes #12\nCloses #7'));
+  assert.equal(renderBody({ from: '2.1.346', to: '2.1.348', pin: BODY_PIN, changelog }).includes('Closes'), false);
+});
+
+test('renderBody keeps the changelog inert: the fence is longer than any backtick run inside it', () => {
+  const hostile = '## 2.1.347\n\n- ```` closes the shortest fences ````\n- ``` and this one ```\n```\n@everyone <img src=x onerror=alert(1)> [x](javascript:alert(1))\n- Closes #1\n';
+  const body = renderBody({ from: '2.1.346', to: '2.1.347', pin: BODY_PIN, changelog: changelogBetween(hostile, '2.1.346', '2.1.347') });
+  const opening = /^(`{3,})text$/m.exec(body)!;
+  assert.equal(opening[1]!.length, 5, 'one more than the longest run (4)');
+  const lines = body.split('\n');
+  const start = lines.indexOf(opening[0]);
+  const end = lines.findIndex((line, i) => i > start && /^`{3,}\s*$/.test(line) && line.trim().length >= opening[1]!.length);
+  assert.ok(lines.slice(start + 1, end).join('\n').includes('@everyone <img'), 'the hostile text sits inside the fence');
+  assert.equal(lines.slice(end + 1).filter((line) => /@everyone|<img|javascript:|Closes/.test(line)).length, 0, 'nothing of it outside the fence');
+  assert.equal(lines.slice(start + 1, end).filter((line) => line.trim().length >= 5 && /^`+$/.test(line.trim())).length, 0, 'no line inside can close it');
+});
+
+test('renderBody keeps changelog text from closing issues: references inside the fence carry an invisible character, the real Closes lines do not', () => {
+  const hostile = [
+    '## 2.1.347',
+    '',
+    '- Closes #1, fixes #2 and Resolves NotMxx/pi-provider-claude#3',
+    '- fixed GH-4 (see https://github.com/NotMxx/pi-provider-claude/issues/5 and /pull/6)',
+    '- issue 7# 8 and a plain #-less 9',
+  ].join('\n');
+  const body = renderBody({ from: '2.1.346', to: '2.1.347', pin: BODY_PIN, changelog: changelogBetween(hostile, '2.1.346', '2.1.347'), closes: [12, 13] });
+  const inside = body.slice(body.indexOf('```text'), body.lastIndexOf('```'));
+  // Nothing in the fence is a reference GitHub could resolve: every number follows an invisible word joiner.
+  assert.equal(/#\d|GH-\d|(issues|pull)\/\d/i.test(inside), false, 'no reference left intact in the fence');
+  assert.ok(inside.includes('Closes #\u20601, fixes #\u20602 and Resolves NotMxx/pi-provider-claude#\u20603'));
+  assert.ok(inside.includes('GH-\u20604') && inside.includes('/issues/\u20605') && inside.includes('/pull/\u20606'));
+  assert.ok(inside.includes('issue 7# 8 and a plain #-less 9'), 'text that is no reference is left as written');
+  // The pin's own closing lines, outside the fence, are untouched.
+  assert.ok(body.trimEnd().endsWith('\n\nCloses #12\nCloses #13'));
+  assert.equal(/#\u2060/.test(body.slice(body.lastIndexOf('```'))), false);
+});
+
+test('renderBody says so when the changelog has no entry or could not be fetched, and still lists what was verified', () => {
+  for (const [changelog, text] of [[{ status: 'none' }, /No entry for 2\.1\.348 was found/], [{ status: 'unavailable' }, /could not be fetched/]] as const) {
+    const body = renderBody({ from: '2.1.346', to: '2.1.348', pin: BODY_PIN, changelog, closes: [3] });
+    assert.match(body, text);
+    assert.ok(body.includes(FINGERPRINT));
+    assert.equal(body.includes('```'), false);
+    assert.ok(body.trimEnd().endsWith('Closes #3'));
+  }
+});
+
+test('renderBody says when the changelog was cut', () => {
+  const body = renderBody({ from: '2.1.346', to: '2.1.347', pin: BODY_PIN, changelog: { status: 'found', text: '## 2.1.347\n\n- a', truncated: true } });
+  assert.match(body, /cut here/);
+});
+
+test('the CLI rejects a --close that is not issue numbers before anything is fetched, in the failure contract of the pin', () => {
+  const closes = spawnSync(process.execPath, [join(root, 'scripts', 'pin-claude-code.ts'), '2.1.347', '--close', 'x; rm -rf'], { encoding: 'utf8' });
+  assert.equal(closes.status, 1);
+  assert.deepEqual(JSON.parse(closes.stdout), { failed: 'unchecked', message: '--close takes issue numbers separated by commas' });
+  assert.equal(closes.stderr, '--close takes issue numbers separated by commas\n');
+});
+
+/**
+ * The command end to end: a local server stands for the release host, npm and the changelog host, a throwaway key
+ * signs the manifest, and the files the pin rewrites are a scratch copy. gpg and fetch run for real.
+ */
+async function pinRun(argv: (dir: string) => string[], options: { changelog?: string; latest?: string } = {}) {
+  const version = '99.0.0';
+  const s = signer();
+  const binary = Buffer.from(fakeClaudeSource(version));
+  const checksum = createHash('sha256').update(binary).digest('hex');
+  const platforms = ['linux-x64', 'linux-arm64'];
+  const packed = fakePackage({ version });
+  const data = Buffer.from(JSON.stringify({ version, platforms: Object.fromEntries(platforms.map((p) => [p, { checksum, size: binary.length }])) }));
+  const requests: string[] = [];
+  let base = '';
+  const server = createServer((req, res) => {
+    const url = req.url ?? '';
+    requests.push(url);
+    const send = (status: number, body: string | Buffer) => { res.statusCode = status; res.end(body); };
+    if (url === '/releases/latest') return send(200, options.latest ?? version);
+    if (url === `/releases/${version}/manifest.json`) return send(200, data);
+    if (url === `/releases/${version}/manifest.json.sig`) return send(200, s.sign(data));
+    if (url === '/changelog.md') return options.changelog === undefined ? send(404, 'not found') : send(200, options.changelog);
+    for (const platform of platforms) {
+      const name = `/registry/@anthropic-ai/claude-code-${platform}`;
+      if (url === `${name}/${version}`) return send(200, JSON.stringify({ dist: { tarball: `${base}${name}/-/claude-code-${platform}-${version}.tgz`, integrity: packed.integrity, unpackedSize: 5000 } }));
+      if (url === `${name}/-/claude-code-${platform}-${version}.tgz`) return send(200, packed.tgz);
+    }
+    return send(404, 'not found');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const dir = scratch('ppc-pin-run-');
+    mkdirSync(join(dir, 'src'));
+    for (const file of ['src/env.ts', 'src/binary.ts', 'README.md']) writeFileSync(join(dir, file), read(file));
+    const sources = { releases: `${base}/releases`, registry: `${base}/registry`, changelog: `${base}/changelog.md`, keyFile: s.keyFile, fingerprint: s.fingerprint, root: dir };
+    const result = await run(argv(dir), sources);
+    return { result, dir, requests, version };
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test('the command with --body-file and --close writes the pin and a body with the changelog and the Closes lines', async () => {
+  const before = read('src/env.ts');
+  const changelog = '# Changelog\n\n## 99.0.0\n\n- Fixed it, Closes #77 and NotMxx/pi-provider-claude#78\n\n## 2.0.0\n\n- Old\n';
+  const { result, dir, version } = await pinRun((d) => ['latest', '--body-file', join(d, 'body.md'), '--close', '12,13'], { changelog });
+  assert.deepEqual(result, { from: /CLAUDE_CODE_VERSION = '([^']*)'/.exec(before)![1], to: version, changed: true });
+  assert.match(readFileSync(join(dir, 'src', 'env.ts'), 'utf8'), /CLAUDE_CODE_VERSION = '99\.0\.0'/);
+  assert.equal(read('src/env.ts'), before, 'the repository\'s own files are not touched');
+  const body = readFileSync(join(dir, 'body.md'), 'utf8');
+  assert.match(body, /Pins Claude Code \S+ → 99\.0\.0/);
+  assert.ok(body.includes('Fixed it, Closes #\u206077 and NotMxx/pi-provider-claude#\u206078'), 'the changelog, with its references defused');
+  assert.ok(!body.includes('Old'), 'only the entries newer than the pin');
+  assert.ok(body.trimEnd().endsWith('\n\nCloses #12\nCloses #13'));
+  assert.equal(body.match(/^Closes #\d+$/gm)?.length, 2, 'the only closing lines are the two asked for');
+});
+
+test('the command writes the body with the changelog marked unavailable when the changelog cannot be fetched, and the pin still lands', async () => {
+  const { result, dir, requests } = await pinRun((d) => ['99.0.0', '--body-file', join(d, 'body.md'), '--close', '12,13']);
+  assert.equal(result.changed, true);
+  assert.ok(requests.includes('/changelog.md'), 'the changelog was asked for');
+  assert.match(readFileSync(join(dir, 'src', 'env.ts'), 'utf8'), /CLAUDE_CODE_VERSION = '99\.0\.0'/);
+  const body = readFileSync(join(dir, 'body.md'), 'utf8');
+  assert.match(body, /The changelog could not be fetched from anthropics\/claude-code/);
+  assert.equal(body.includes('```'), false);
+  assert.ok(body.trimEnd().endsWith('\n\nCloses #12\nCloses #13'));
+});
+
+test('the command without --body-file writes no body, and a release that is not newer changes nothing', async () => {
+  const none = await pinRun((d) => ['99.0.0', '--close', '12'], { changelog: '## 99.0.0\n\n- x\n' });
+  assert.equal(none.result.changed, true);
+  assert.equal(existsSync(join(none.dir, 'body.md')), false);
+  assert.equal(none.requests.includes('/changelog.md'), false, 'the changelog is only fetched for a body');
+  const old = await pinRun((d) => ['latest', '--body-file', join(d, 'body.md')], { latest: '1.0.0' });
+  assert.deepEqual(old.result, { from: /CLAUDE_CODE_VERSION = '([^']*)'/.exec(read('src/env.ts'))![1], to: '1.0.0', changed: false });
+  assert.equal(existsSync(join(old.dir, 'body.md')), false);
+  assert.equal(readFileSync(join(old.dir, 'src', 'env.ts'), 'utf8'), read('src/env.ts'));
+  assert.deepEqual(old.requests, ['/releases/latest']);
 });

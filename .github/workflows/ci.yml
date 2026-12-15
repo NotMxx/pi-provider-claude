@@ -5,20 +5,14 @@ name: ci
 on:
   push:
     branches: [main]
+  # Also the pull requests the Claude Code update opens (claude-code-update.yml): they merge only when these checks pass.
   pull_request:
-  # The Claude Code update (claude-code-update.yml) runs the same checks on its pin before it lands.
-  workflow_call:
-    inputs:
-      ref:
-        description: The branch to check
-        type: string
-        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -30,14 +24,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
       # The npm major this repository is developed with.
-      - run: npm install -g npm@12.1.0
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
@@ -52,15 +47,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - run: npm install -g npm@12.1.0
+          package-manager-cache: false
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       - run: npm ci --no-audit --no-fund
-      - run: npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" "@earendil-works/pi-coding-agent@${{ matrix.pi }}"
+      - env:
+          PI_VERSION: ${{ matrix.pi }}
+        run: npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" "@earendil-works/pi-coding-agent@$PI_VERSION" # zizmor: ignore[adhoc-packages] the matrix pins the exact pi version under test
       - run: PI_CLI="$RUNNER_TEMP/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" node --test test/e2e/pi.test.ts
 
   # What the extension depends on in Claude Code, on the real binary of the pin (test/conformance): the extension's own
@@ -74,16 +72,46 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - run: npm install -g npm@12.1.0
+          package-manager-cache: false
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       - run: npm ci --no-audit --no-fund
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/claude-code/bin
           key: claude-code-${{ runner.arch }}-${{ hashFiles('src/binary.ts', 'src/env.ts') }}
       - run: PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE="$RUNNER_TEMP/claude-code" npm run conformance
+
+  # The workflows themselves: actionlint (checks syntax, expressions and the shell in run: steps) and zizmor (security
+  # audit: unpinned actions, template injection, excess permissions, credential persistence). Both fail the run on a
+  # finding; nothing is uploaded and the job can only read the repository.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The release binary, checked against the sha256 of actionlint_1.7.12_checksums.txt (linux amd64) before it runs.
+      - env:
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint" -color
+      # A plain failing run: no SARIF, so no security-events permission and no upload to the Security tab.
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+          # A fixed zizmor: a new audit in a later release must not turn lint red and stop every auto-merge (Dependabot
+          # does not track this input; bump it by hand).
+          version: 1.33.1
