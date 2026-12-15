@@ -8,8 +8,8 @@
 // A new process for a conversation that has tools resumes Claude Code's own transcript of it when one is kept (see
 // context.ts): `--resume <session> --fork-session --resume-session-at <last answer pi's history shares with it>`, and only
 // what comes after that answer goes in live, so its first request starts with the last request of the process before it and
-// the prompt cache is read. Without a usable transcript (none kept, a history that left it, another model, a resume Claude
-// Code refuses) the conversation goes in as a rebuilt session file, as it did before.
+// the prompt cache is read. Without a usable transcript (none kept, a history that left it, thinking switched, a resume
+// Claude Code refuses; a model switch resumes natively) the conversation goes in as a rebuilt session file, as it did before.
 //
 // One turn can hold several requests that pi did not make: Claude Code asks again by itself after an empty reply from the API
 // (a nudge it adds to the conversation), and goes on to a new response after calls it answered itself (to a tool pi does not
@@ -17,6 +17,11 @@
 // Code answered itself, with the usage of every request. Claude Code's own state keeps those requests, and a process that goes on
 // (warm, or resumed natively) sends them again as they were, so the prompt cache holds; a session file rebuilt from pi's history
 // cannot have them, so its first request differs once from the one before it.
+// A turn whose last response shows nothing (no text or tool call, thinking alone included, its retry too) ends as an error, and one
+// turn follows Claude Code going on by itself at most `MAX_FOLLOW_UPS` times.
+//
+// A process started before a `/claude-logout` is never continued after it (`logged-out`): the next turn retires it and goes
+// through the sign-in check; one that is streaming finishes.
 //
 // The system prompt is the start of every request, so a warm process keeps the one it started with. A change pi makes
 // later in the conversation (a system message adding instructions, or replacing or removing a named section) goes in
@@ -107,9 +112,10 @@ export interface ClaudeService {
  * message names the file but not its folder, whose path (a home or agent folder named like "503" or "timeout") could
  * read as such an error too.
  */
-function exitMessage(code: unknown, stderr: string, data: string): string {
+function exitMessage(code: unknown, stderr: string, data: string, born: number): string {
   const text = stderr.trim();
-  if (!text) return `claude exited with ${code}`;
+  // A process started before a /claude-logout keeps nothing afterwards, its error output included (it can quote the conversation).
+  if (!text || loggedOutSince(data, born)) return `claude exited with ${code}`;
   const file = join(data, 'claude-stderr.log');
   try {
     mkdirSync(data, { recursive: true, mode: 0o700 });
@@ -161,6 +167,11 @@ type Config = { effort: boolean; maxTokens?: number; claudeCodeContext: boolean 
 const BILLING_WAIT_MS = 100;
 /** The model Claude Code names on the messages it writes itself, with no request to the API. */
 const SYNTHETIC_MODEL = '<synthetic>';
+/**
+ * How many times one turn follows Claude Code going on by itself (it asks the API again after an empty response, or after
+ * calls it answered itself). Past it the turn ends with an error instead of waiting for a loop to stop.
+ */
+export const MAX_FOLLOW_UPS = 8;
 type SystemState = { messages: Message[]; keys: string[] };
 type Want = { model: string; effort?: string; tools: McpTool[] };
 
@@ -457,6 +468,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const firstDiff = (p: Pooled) => p.seen.findIndex((f, i) => i < fps.length && f !== fps[i]);
     for (const p of pool) {
       if (!p.alive) { skip(p, 'not-alive'); pool.delete(p); continue; }
+      // Started before a /claude-logout: it still holds the old login and answers on its account (for as long as it lives).
+      // A turn that is streaming finishes; it is retired here, and the new process goes through the sign-in check.
+      if (!p.busy && loggedOutSince(paths.data, p.born)) { skip(p, 'logged-out'); retire(p, 'logged-out'); continue; }
       // Another session's process, even with the same opening, is never continued or closed from here. It is checked
       // first so the trace says so, whatever else is true of that process (busy, a history that does not fit).
       if (session !== undefined && p.session !== undefined && p.session !== session) { skip(p, 'other-session'); continue; }
@@ -583,6 +597,11 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     };
     // The calls of the response that is streaming, which pi does not run if Claude Code answered them itself.
     let calls: ToolCall[] = [];
+    // Whether the response that is streaming shows anything: text or a tool call (thinking alone shows nothing; Claude Code
+    // 2.1.346 nudges once after it and then ends the turn with an empty successful result). One that shows nothing ends the
+    // turn as an error (see the end of the response), and `followUps` counts the times Claude Code went on by itself.
+    let shown = false;
+    let followUps = 0;
     const total = () => {
       usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
       // The models cost 0 (a subscription), so this stays 0 unless the owner gives them a price in models.json.
@@ -645,7 +664,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       for (;;) {
         const e = await proc.next(signal);
         if (e === undefined) throw new Error('the claude process ended before the response finished');
-        if (e.type === 'exit') throw new Error(exitMessage(e.code, String(e.stderr ?? ''), paths.data));
+        if (e.type === 'exit') throw new Error(exitMessage(e.code, String(e.stderr ?? ''), paths.data, proc.born));
         await opts.onProviderStreamEvent?.(e, model);
         // Claude Code keeps streaming into the queue while a hook or the guard is awaited, so an abort meanwhile must
         // end the turn here: the queued events would otherwise finish it as done.
@@ -683,6 +702,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         } else if (ev.type === 'content_block_start') {
           const b = ev.content_block ?? {};
           const index = output.content.length;
+          if (b.type === 'tool_use') shown = true;
           if (b.type === 'text') {
             output.content.push({ type: 'text', text: '' });
             open.set(ev.index, { index });
@@ -707,6 +727,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           const d = ev.delta ?? {};
           if (block.type === 'text' && d.type === 'text_delta' && typeof d.text === 'string') {
             (block as TextContent).text += d.text;
+            if (d.text) shown = true;
             stream.push({ type: 'text_delta', contentIndex: at.index, delta: d.text, partial: output });
           } else if (block.type === 'thinking' && d.type === 'thinking_delta' && typeof d.thinking === 'string') {
             (block as ThinkingContent).thinking += d.thinking;
@@ -753,6 +774,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
             throw error;
           }
           if (continues) {
+            if (++followUps > MAX_FOLLOW_UPS) throw new Error(`Claude Code went on by itself more than ${MAX_FOLLOW_UPS} times in one turn; the turn was stopped`);
             // Claude Code makes another request in this turn: this response was empty, or its calls were answered by Claude
             // Code itself, so they are not pi's to run (pi would answer a tool it does not have with an error Claude Code
             // never sees). What this response showed stays; the turn's answer is the last response, and the usage is the sum.
@@ -762,8 +784,14 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
             own = freshUsage();
             open.clear();
             delete output.rawStopReason;
+            shown = false;
             continue;
           }
+          // Nothing was said and nothing was called in the turn (text an earlier response showed before calls Claude Code
+          // answered itself stays, and is the answer): pi would show a blank answer.
+          const visible = shown || output.content.some((b) => b.type === 'text' && b.text.length > 0);
+          if (!visible && raw === 'max_tokens') throw new Error('Claude Code\'s answer reached the output limit before it showed any text or tool call (raise the max tokens, or lower the thinking effort)');
+          if (!visible) throw new Error(`Claude Code's answer was empty: no text and no tool calls${followUps ? ', even after Claude Code asked again' : ''}`);
           output.stopReason = raw === 'tool_use' ? 'toolUse' : raw === 'max_tokens' ? 'length' : 'stop';
           return;
         }

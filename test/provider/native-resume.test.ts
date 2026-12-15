@@ -181,7 +181,7 @@ test('a tool call left without its result (two calls, one result and a message) 
   } finally { await env.service.close(); }
 });
 
-test('(4) a history that no longer matches (an edit) falls back to the session file, and the trace says why; so do another model and nothing saved', async () => {
+test('(4) a history that no longer matches (an edit) falls back to the session file, and the trace says why; so does thinking switched on, and nothing saved', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages: Message[] = [user('hi')];
@@ -196,9 +196,9 @@ test('(4) a history that no longer matches (an edit) falls back to the session f
     assert.match(rebuilt.resume, /HELLO, edited/);
     assert.deepEqual(decisions(env).map((d) => [d.resume, d.nativeMiss]), [['rebuilt', 'none-saved'], ['rebuilt', 'history-mismatch']]);
 
-    // The same conversation with another model: its answers' signatures and its cache belong to the first one.
+    // The same conversation with thinking switched on: the answers' signatures belong to the setting they were made with.
     await restart(env);
-    await step(env, messages, { model: 'claude-sonnet-5-5' });
+    await step(env, messages, { reasoning: 'high' });
     assert.equal(spawns(env)[2].args.includes('--resume-session-at'), false);
     assert.equal(decisions(env).at(-1).nativeMiss, 'other-model');
   } finally { await env.service.close(); }
@@ -522,5 +522,34 @@ test('(R3-003) a second generation resumes natively too: native, restart, native
     const all = requests(env);
     assert.equal(all.length, 4);
     for (const i of [2, 3]) assert.deepEqual(all[i].slice(0, all[i - 1].length), all[i - 1], `request ${i + 1} extends request ${i}`);
+  } finally { await env.service.close(); }
+});
+
+test('(S8) a model switch and back resumes natively each time, with the model of the turn, and the return reads the first model\'s prefix', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const A = 'claude-haiku-5-5', B = 'claude-sonnet-5-5';
+    const messages: Message[] = [user('hi')];
+    // Thinking on throughout: its signatures are in the history that crosses the switch.
+    messages.push(await step(env, messages, { model: A, reasoning: 'high' }), user('second'));
+    await restart(env);
+    messages.push(await step(env, messages, { model: B, reasoning: 'high' }), user('third'));
+    await restart(env);
+    const back = await step(env, messages, { model: A, reasoning: 'high' });
+    assert.equal(back.stopReason, 'stop', back.errorMessage);
+    assert.deepEqual(back.content, [{ type: 'text', text: 'three' }]);
+
+    assert.deepEqual(decisions(env).map((d) => [d.resume, d.nativeMiss]), [['rebuilt', 'none-saved'], ['native', undefined], ['native', undefined]]);
+    const [first, second, third] = spawns(env);
+    assert.deepEqual([first, second, third].map((s) => flag(s.args, '--model')), [A, B, A]);
+    assert.equal(flag(second.args, '--resume'), flag(first.args, '--session-id'));
+    assert.equal(flag(third.args, '--resume'), flag(second.args, '--session-id'), 'the return resumes the fork the other model answered in');
+    assert.equal(second.resume, undefined, 'no session file is made');
+    assert.equal(third.resume, undefined, 'no session file is made');
+    assert.deepEqual(live(env, second.pid), [[{ type: 'text', text: 'second' }]]);
+    assert.deepEqual(live(env, third.pid), [[{ type: 'text', text: 'third' }]]);
+    const all = requests(env);
+    assert.equal(all.length, 3);
+    for (const i of [1, 2]) assert.deepEqual(all[i].slice(0, all[i - 1].length), all[i - 1], `request ${i + 1} extends request ${i}`);
   } finally { await env.service.close(); }
 });

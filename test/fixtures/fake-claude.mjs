@@ -18,6 +18,11 @@
 // a `user` event with `isSynthetic` and the text of Claude Code's nudge, and `system` status `requesting`; the next step answers the
 // request that follows, in the same turn (one `result` for the turn, with `num_turns` and cumulative `usage`). The nudge goes into
 // the next request as a `<system-reminder>` block of the user message before it, and the empty answer is not recorded.
+// Like the real binary (2.1.346, test/conformance/slash.conformance.ts), a user message whose LAST content block is a text that
+// starts with the name of one of its commands (`/help`, `/compact`, `/context`, `/clear`) is answered like a `local` step, with
+// no request and without taking a step, whatever the script says; a block after it (the extension's blank text block) keeps it
+// from being read as a command, and blank text blocks are dropped from what the process sends the API (`request` in the log),
+// though the transcript keeps them.
 // Every request starts with a `system` status `requesting`. A call to a tool the host does not have is also answered by the fake
 // with a `user` event carrying the error `tool_result`, right after the call's `assistant` event, and the turn goes on to the next step.
 // `startDelayMs` is how long the API takes to start answering: after the request (and its `system` status) and before `message_start`.
@@ -111,6 +116,21 @@ const NUDGE = '[Your previous response had no visible output. Please continue an
 let turnRequests = 0, turnUsage = {};
 const resetTurn = () => { turnRequests = 0; turnUsage = {}; };
 
+const COMMANDS = /^\/(help|compact|context|clear)(\s|$)/;
+/** Claude Code's own answer to a command, with no request to the API: a synthetic assistant message and a `result` with no turn. */
+function answerLocally(text) {
+  out({ type: 'assistant', message: { id: `synthetic_${++msgN}`, type: 'message', role: 'assistant', model: '<synthetic>', stop_reason: 'end_turn', stop_sequence: null,
+    usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }, content: [{ type: 'text', text }] },
+    parent_tool_use_id: null, local_command_source: `<local-command-stdout>${text}</local-command-stdout>`, local_command_outcome: { kind: 'unavailable_headless' } });
+  out({ type: 'result', subtype: 'success', is_error: false, result: text, stop_reason: null, num_turns: 0, duration_api_ms: 0 });
+}
+/** The text of a user message that Claude Code reads as one of its commands: its last block, when that is a text. */
+function commandOf(content) {
+  const last = typeof content === 'string' ? { type: 'text', text: content } : content?.at(-1);
+  const m = last?.type === 'text' && typeof last.text === 'string' ? COMMANDS.exec(last.text) : null;
+  return m ? `/${m[1]} isn't available in this environment.` : undefined;
+}
+
 async function respond() {
   if (queued) { log({ kind: 'injected-user', count: queued }); queued = 0; }
   const step = nextStep();
@@ -121,10 +141,7 @@ async function respond() {
     return;
   }
   if (step.local !== undefined) {
-    out({ type: 'assistant', message: { id: `synthetic_${++msgN}`, type: 'message', role: 'assistant', model: '<synthetic>', stop_reason: 'end_turn', stop_sequence: null,
-      usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }, content: [{ type: 'text', text: step.local }] },
-      parent_tool_use_id: null, local_command_source: `<local-command-stdout>${step.local}</local-command-stdout>`, local_command_outcome: { kind: 'unavailable_headless' } });
-    out({ type: 'result', subtype: 'success', is_error: false, result: step.local, stop_reason: null, num_turns: 0, duration_api_ms: 0 });
+    answerLocally(step.local);
     return;
   }
   out({ type: 'system', subtype: 'status', status: 'requesting', uuid: randomUUID(), session_id: arg('--session-id') });
@@ -246,7 +263,8 @@ function requestMessages() {
   const messages = [];
   for (const e of convo) {
     const role = e.message.role;
-    const blocks = typeof e.message.content === 'string' ? [{ type: 'text', text: e.message.content }] : e.message.content;
+    const blocks = (typeof e.message.content === 'string' ? [{ type: 'text', text: e.message.content }] : e.message.content).filter((b) => b.type !== 'text' || b.text.trim());
+    if (!blocks.length) continue;
     if (messages.at(-1)?.role === role) messages.at(-1).content.push(...blocks); else messages.push({ role, content: [...blocks] });
   }
   return messages;
@@ -289,6 +307,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   }
   if (msg.type === 'user') {
     if (turnActive) { queued++; log({ kind: 'queued-user' }); return; }
+    const local = commandOf(msg.message.content);
+    if (local !== undefined) { await started; log({ kind: 'local-command', text: local }); answerLocally(local); return; }
     turnActive = true;
     resetTurn();
     try {

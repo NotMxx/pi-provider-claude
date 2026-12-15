@@ -115,5 +115,8 @@ test('inspecting a transcript never throws, whatever the index holds', () => {
   writeFileSync(index, JSON.stringify(saved));
   assert.ok('mark' in inspect());
   assert.deepEqual(inspectTranscript(root, 'k', 'm', false, true, ['a', 'b', 'c']), { miss: 'context-changed' });
-  assert.deepEqual(inspectTranscript(root, 'k', 'other', false, true, ['a', 'b', 'c']), { miss: 'other-model' });
+  // Another model alone resumes; thinking switched on or off does not (the signatures belong to the setting).
+  assert.ok('mark' in inspectTranscript(root, 'k', 'other', false, false, ['a', 'b', 'c']));
+  assert.deepEqual(inspectTranscript(root, 'k', 'm', true, false, ['a', 'b', 'c']), { miss: 'other-model' });
+  assert.deepEqual(inspectTranscript(root, 'k', 'other', true, true, ['a', 'b', 'c']), { miss: 'other-model' }, 'thinking is checked before the context');
 });

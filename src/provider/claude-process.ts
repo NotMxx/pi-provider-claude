@@ -264,9 +264,19 @@ export class ClaudeProcess {
     }
   }
 
-  /** Writes one stream-json user message; empty content is the trigger that continues a resumed conversation. */
+  /**
+   * Writes one stream-json user message; empty content is the trigger that continues a resumed conversation.
+   *
+   * Claude Code (2.1.346) reads the last block of a message: a text that starts with "/" is taken for one of its slash commands.
+   * One that names a command of its own (/help, /compact, /context, /clear) is answered by Claude Code itself, with no request;
+   * one that does not (/foo, a path) reaches the model with a note of Claude Code's in front, or rewritten as a plain string. A
+   * blank text block after it keeps it from being read that way, and Claude Code drops a blank text block before the request, so
+   * the model reads exactly the user's text and the request is the one pi's history rebuilds (test/conformance/slash.conformance.ts).
+   */
   send(content: unknown[]) {
-    this.write({ type: 'user', message: { role: 'user', content } });
+    const last = content.at(-1) as { type?: unknown; text?: unknown } | undefined;
+    const escaped = last?.type === 'text' && typeof last.text === 'string' && last.text.startsWith('/') ? [...content, { type: 'text', text: '' }] : content;
+    this.write({ type: 'user', message: { role: 'user', content: escaped } });
   }
 
   /** Changes the model, the effort or the tool set without a new process; Claude Code keeps the conversation. */
