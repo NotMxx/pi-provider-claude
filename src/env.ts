@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 /** The Claude Code release this extension is built and tested against (the `latest` channel on 2026-12-15). */
-export const CLAUDE_CODE_VERSION = '2.1.347';
+export const CLAUDE_CODE_VERSION = '2.1.348';
 
 /** The provider id pi's model selection names. */
 export const PROVIDER_ID = 'claude-subscription';
