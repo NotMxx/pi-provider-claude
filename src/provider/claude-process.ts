@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { canonical, userBlocks, type ImagePart, type TextPart } from './history.ts';
-import { hideAccountEmail } from '../privacy.ts';
+import { disableIdleCompaction, hideAccountEmail } from '../privacy.ts';
 
 export type McpTool = { name: string; description: string; inputSchema: unknown };
 export type ToolResult = { content: string | Array<TextPart | ImagePart>; isError?: boolean };
@@ -165,6 +165,8 @@ export class ClaudeProcess {
 
     // With Claude Code's context off, the model sees only what pi sends: not the account email either.
     if (!launch.claudeCodeContext && this.configDir) hideAccountEmail(this.configDir);
+    // pi owns compaction: Claude Code's own idle compaction would leave this process with a turn pi never saw.
+    if (this.configDir) disableIdleCompaction(this.configDir);
     this.child = spawn(launch.claudePath, args, { cwd: launch.cwd, env: launch.env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderr = '';
     this.child.stderr!.on('data', (d) => { stderr = (stderr + d).slice(-2000); });

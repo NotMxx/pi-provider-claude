@@ -553,3 +553,67 @@ test('(S8) a model switch and back resumes natively each time, with the model of
     for (const i of [1, 2]) assert.deepEqual(all[i].slice(0, all[i - 1].length), all[i - 1], `request ${i + 1} extends request ${i}`);
   } finally { await env.service.close(); }
 });
+
+// A side turn: a request on the conversation that pi does not keep (idle compaction's summary asks it as a continuation of
+// the cached conversation, then pi replaces the history with the summary or goes on without it). The warm process holds
+// turns pi's history lacks, so the next real turn must resume natively at the last answer pi has, never after the side turn.
+test('(side turn) the turn after a warm side turn pi did not keep resumes natively at the last answer pi has, before the side turn', async () => {
+  const env = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { text: 'summary' }, { text: 'three' }] }]);
+  try {
+    const messages: Message[] = [user('hi')];
+    messages.push(await step(env, messages), user('second'));
+    messages.push(await step(env, messages));
+    const side = await step(env, [...messages, user('SUMMARIZE-THIS')]);
+    assert.deepEqual(side.content, [{ type: 'text', text: 'summary' }]);
+    assert.equal(spawns(env).length, 1, 'the side turn went into the warm process');
+    const [first] = spawns(env);
+
+    const reply = await step(env, [...messages, user('third')]);
+    assert.deepEqual(reply.content, [{ type: 'text', text: 'three' }]);
+    const [, second] = spawns(env);
+    assert.equal(spawns(env).length, 2);
+    assert.deepEqual(env.trace().filter((e) => e.event === 'skip').map((s) => [s.reason, s.index]), [['history-prefix-mismatch', 4]]);
+    assert.deepEqual(decisions(env).map((d) => [d.resume, d.nativeMiss]), [['rebuilt', 'none-saved'], ['native', undefined]]);
+    assert.equal(flag(second.args, '--resume'), flag(first.args, '--session-id'));
+    const kept = answers(env);
+    assert.deepEqual(kept.map((a) => a.message.content[0].text), ['one', 'two', 'summary'], 'the old process\'s transcript, side turn included');
+    assert.equal(flag(second.args, '--resume-session-at'), kept[1]!.uuid, 'the cut is the last answer pi has, not the side turn\'s');
+    assert.deepEqual(live(env, second.pid), [[{ type: 'text', text: 'third' }]]);
+    const [, previous, , next] = requests(env);
+    assert.deepEqual(next.slice(0, previous.length), previous, 'the new request starts with the one before the side turn');
+    assert.ok(!JSON.stringify(next).includes('SUMMARIZE-THIS') && !JSON.stringify(next).includes('summary'), 'the side turn is not resumed');
+    await until('the old process end', () => env.trace().some((e) => e.event === 'process-end' && e.process === first.args[first.args.indexOf('--session-id') + 1].slice(0, 8)));
+    assert.equal(alive(first.pid), false);
+  } finally { await env.service.close(); }
+});
+
+test('(side turn) another session\'s warm process is never retired by a turn that does not fit it', async () => {
+  const env = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { text: 'other' }] }]);
+  try {
+    const messages: Message[] = [user('hi')];
+    messages.push(await step(env, messages), user('second'));
+    messages.push(await step(env, messages));
+    const [first] = spawns(env);
+    // Another session whose history is shorter than the first's process has seen: a new process, the first one stays.
+    const reply = await step(env, [user('elsewhere')], { sessionId: 's2' });
+    assert.deepEqual(reply.content, [{ type: 'text', text: 'other' }]);
+    assert.equal(spawns(env).length, 2);
+    assert.equal(alive(first.pid), true, 'the other session\'s process keeps running');
+    const own = env.trace().filter((e) => e.event === 'process-end');
+    assert.deepEqual(own, [], 'no process of session s1 ended');
+    const other = readFileSync(join(env.paths.data, 'trace', 's2.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(other.filter((e) => e.event === 'skip').map((s) => s.reason), ['other-session']);
+    assert.deepEqual(other.filter((e) => e.event === 'decision').map((d) => [d.resume, d.nativeMiss]), [['rebuilt', 'none-saved']]);
+    // The first session goes on in its own process.
+    assert.equal(spawns(env).length, 2);
+  } finally { await env.service.close(); }
+});
+
+test('(side turn) Claude Code\'s own idle compaction is off in the extension\'s config, next to the settings already there', async () => {
+  const env = setup([{ steps: [{ text: 'one' }] }]);
+  writeFileSync(join(env.paths.configDir, 'settings.json'), JSON.stringify({ theme: 'dark', idleCompaction: true }), { mode: 0o600 });
+  try {
+    await step(env, [user('hi')]);
+    assert.deepEqual(JSON.parse(readFileSync(join(env.paths.configDir, 'settings.json'), 'utf8')), { theme: 'dark', idleCompaction: false });
+  } finally { await env.service.close(); }
+});
