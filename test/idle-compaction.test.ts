@@ -43,7 +43,7 @@ interface World {
   compactions: { customInstructions?: string }[];
   notices: [string, string?][];
   entries: any[];
-  state: { tokens: number | null; idle: boolean; hasUI: boolean; provider: string; model: string; abort: AbortController; beforeCompact?: () => void };
+  state: { tokens: number | null; idle: boolean; hasUI: boolean; provider: string; model: string; abort: AbortController; beforeCompact?: () => void; beforeTimer?: () => void };
   emit(event: string, data?: object): Promise<void>;
   /** One turn of the conversation, as pi's agent loop makes it, then `agent_end`. */
   turn(text: string): Promise<AssistantMessage>;
@@ -192,12 +192,23 @@ test('S1: it does not fire with the setting off, without a UI, on another provid
     ['another provider', (w) => { w.state.provider = 'anthropic'; }],
     ['unknown context size', (w) => { w.state.tokens = null; }],
     ['not idle when it fires', (w) => { w.state.idle = false; }],
+    // gentle-pi runs its subagents in RPC mode, where pi reports a UI; it marks them with this variable.
+    ['a Gentle Shell subagent', () => { process.env.GENTLE_PI_AGENTS_CHILD = '1'; }],
+    // The timer's clock stops while the machine sleeps; the cache's does not. An hour later on the wall clock, it is gone.
+    ['woken after the cache expired', (w) => { const real = Date.now; w.state.beforeTimer = () => { Date.now = () => real() + 3_600_000; }; }],
   ];
   for (const [name, change, idle] of cases) {
     const w = setup(SCRIPT, { ...(idle ? { idle } : {}) });
+    const now = Date.now;
     change(w);
-    await w.turn('hello');
-    await sleep(DELAY * 4);
+    try {
+      await w.turn('hello');
+      w.state.beforeTimer?.();
+      await sleep(DELAY * 4);
+    } finally {
+      Date.now = now;
+      delete process.env.GENTLE_PI_AGENTS_CHILD;
+    }
     assert.equal(w.compactions.length, 0, name);
     assert.equal(w.log().filter((l) => l.kind === 'spawn').length, 1, `${name}: only the turn's process`);
     assert.deepEqual(userInputs(w), [[{ type: 'text', text: 'hello' }]], `${name}: no summary request`);

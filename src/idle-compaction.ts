@@ -107,6 +107,8 @@ export function registerIdleCompaction(pi: ExtensionAPI, deps: IdleCompactionDep
   const delay = deps.delayMs ?? IDLE_COMPACTION_DELAY_MS;
   let timer: NodeJS.Timeout | undefined;
   let running: Attempt | undefined;
+  /** When the wait began, on the wall clock: a timer's clock stops while the machine sleeps, the prompt cache's does not. */
+  let waitStarted = 0;
 
   const cancel = () => {
     if (timer) clearTimeout(timer);
@@ -116,7 +118,8 @@ export function registerIdleCompaction(pi: ExtensionAPI, deps: IdleCompactionDep
   /** Whether an idle compaction applies to `ctx`'s session now, and with what context size and recorded answer. */
   const applies = (ctx: ExtensionContext): { session: string; tokens: number; end: ConversationEnd } | undefined => {
     const setting = deps.settings().idleCompaction ?? '200k';
-    if (setting === 'off' || !ctx.hasUI || ctx.model?.provider !== PROVIDER_ID) return undefined;
+    // gentle-pi runs its subagents as `pi --mode rpc`, where pi reports a UI; it marks them with GENTLE_PI_AGENTS_CHILD.
+    if (setting === 'off' || !ctx.hasUI || process.env.GENTLE_PI_AGENTS_CHILD === '1' || ctx.model?.provider !== PROVIDER_ID) return undefined;
     const tokens = ctx.getContextUsage()?.tokens;
     if (typeof tokens !== 'number' || tokens < IDLE_COMPACTION_TOKENS[setting]) return undefined;
     const session = ctx.sessionManager.getSessionId();
@@ -130,6 +133,7 @@ export function registerIdleCompaction(pi: ExtensionAPI, deps: IdleCompactionDep
     try {
       if (!applies(ctx)) return;
     } catch { return; } // a context of a session that was replaced
+    waitStarted = Date.now();
     timer = setTimeout(() => fire(ctx), delay);
     timer.unref?.();
   };
@@ -158,6 +162,8 @@ export function registerIdleCompaction(pi: ExtensionAPI, deps: IdleCompactionDep
     let found: ReturnType<typeof applies>;
     try {
       // Still idle (a run, a compaction or a retry may have started), and still the conversation that was recorded.
+      // Woken after the warm process closed and the cache expired (a machine that slept): the summary would write it all again.
+      if (Date.now() - waitStarted >= delay + IDLE_COMPACTION_LEAD_MS) return;
       found = ctx.isIdle() && !running ? applies(ctx) : undefined;
       if (!found || !endsWithAnswer(ctx.sessionManager.getBranch(), found.end)) return;
     } catch { return; }
