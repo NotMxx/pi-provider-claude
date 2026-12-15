@@ -3,7 +3,9 @@
 // close with the session, a web tool runs one Claude Code process per call, and the pinned binary is downloaded only
 // after the owner says yes: from `/claude-login`, or when a session starts after an update moved the pin (turns keep
 // running on the previous binary until then).
-import { createProvider, type Provider, type SimpleStreamOptions, type Usage } from '@earendil-works/pi-ai';
+// pi-ai is read as a namespace: a pi that lacks a value must reach the check in pi-check.ts, not fail when this module links.
+import * as piAi from '@earendil-works/pi-ai';
+import type { Provider, SimpleStreamOptions, Usage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { signInState } from './account.ts';
@@ -16,6 +18,7 @@ import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './e
 import { gentleConfigHome, syncOverlay } from './gentle-shell.ts';
 import { registerIdleCompaction } from './idle-compaction.ts';
 import { claudeModels } from './models.ts';
+import { missingPiApis, piTooOldMessage, runningPiVersion } from './pi-check.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
 import { openTrace, type Trace } from './trace.ts';
@@ -43,6 +46,10 @@ export interface ExtensionOptions {
   idleCompactionDelayMs?: number;
   /** Opens the diagnostic trace (default `openTrace`), once for the whole extension; tests replace it. */
   openTrace?: typeof openTrace;
+  /** The pi-ai namespace the load check reads (default: the one this extension calls); tests pass one that lacks a value. */
+  piAiApis?: object;
+  /** The running pi's version, asked only when the check finds something missing (default: pi-coding-agent's `VERSION`); tests replace it. */
+  piVersion?: () => Promise<string | undefined>;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
@@ -78,7 +85,17 @@ export function ownerOf(ctx: ExtensionContext): Owner {
 const WEB_TOOLS = ['claude_web_search', 'claude_web_fetch'];
 
 export function createExtension(options: ExtensionOptions = {}) {
-  return function piProviderClaude(pi: ExtensionAPI): void {
+  return function piProviderClaude(pi: ExtensionAPI): void | Promise<void> {
+    // Before anything is registered: a pi that lacks an API the extension calls fails the load, with the message below.
+    // pi reports a factory's error as a startup error of this extension in every mode and drops what the factory registered,
+    // so nothing half-working stays. The version is looked up only then, so a supported pi loads synchronously as before.
+    const missing = missingPiApis(options.piAiApis ?? piAi, pi);
+    if (missing.length) {
+      return (async () => {
+        const version = await (options.piVersion ?? runningPiVersion)().catch(() => undefined);
+        throw new Error(piTooOldMessage(missing, version));
+      })();
+    }
     const paths = options.paths ?? dataPaths();
     // Sessions whose owner accepted Extra Usage (the `ask` mode), in memory only: a new session or a restart asks again.
     const allowed = new Set<string>();
@@ -181,7 +198,7 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     const streamSimple = (model: Parameters<ClaudeService['streamSimple']>[0], context: Parameters<ClaudeService['streamSimple']>[1], opts?: SimpleStreamOptions) =>
       open().streamSimple(model, context, opts);
-    const providerFor = (window: ContextWindow): Provider => createProvider({
+    const providerFor = (window: ContextWindow): Provider => piAi.createProvider({
       id: PROVIDER_ID,
       name: 'Claude (subscription, through Claude Code)',
       // The sign-in is Claude Code's own, in its own folder; pi holds no key. Always configured, so a turn without the

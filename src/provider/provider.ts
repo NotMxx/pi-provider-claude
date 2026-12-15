@@ -39,10 +39,10 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  calculateCost, createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, parseStreamingJson,
-  type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TextContent, type ThinkingContent,
-  type ToolCall, type TranscriptContext,
+// pi-ai is read as a namespace: a pi that lacks a value must reach the check in pi-check.ts, not fail when this module links.
+import * as piAi from '@earendil-works/pi-ai';
+import type {
+  AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions, TextContent, ThinkingContent, ToolCall, TranscriptContext,
 } from '@earendil-works/pi-ai';
 import { claudeEnv, PROVIDER_ID, type DataPaths } from '../env.ts';
 import {
@@ -332,7 +332,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   }
 
   function streamSimple(model: Model<string>, context: TranscriptContext, opts: SimpleStreamOptions = {}, side?: Side): AssistantMessageEventStream {
-    const stream = createAssistantMessageEventStream();
+    const stream = piAi.createAssistantMessageEventStream();
     const output: AssistantMessage = {
       role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id,
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -358,9 +358,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       if (model.provider !== PROVIDER_ID) throw new Error(`this extension serves ${PROVIDER_ID}, not ${model.provider}`);
       signal?.throwIfAborted();
       start();
-      const systemPrompt = getCurrentSystemPrompt(context.messages);
+      const systemPrompt = piAi.getCurrentSystemPrompt(context.messages);
       // The JSON round trip drops what is not part of a tool's schema on the wire (TypeBox's symbol keys).
-      const tools: McpTool[] = getCurrentTools(context.messages).map((t) => ({ name: t.name, description: t.description, inputSchema: JSON.parse(JSON.stringify(t.parameters ?? {})) }));
+      const tools: McpTool[] = piAi.getCurrentTools(context.messages).map((t) => ({ name: t.name, description: t.description, inputSchema: JSON.parse(JSON.stringify(t.parameters ?? {})) }));
       const conversation = context.messages.filter((m) => m.role !== 'system') as unknown as Message[];
       const effort = effortOf(model, opts.reasoning);
       const maxTokens = opts.maxTokens;
@@ -726,7 +726,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const total = () => {
       usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
       // The models cost 0 (a subscription), so this stays 0 unless the owner gives them a price in models.json.
-      calculateCost(model, usage);
+      piAi.calculateCost(model, usage);
     };
     // Whether this response was put to the Extra Usage guard; a response is guarded once.
     let guarded = false;
@@ -867,7 +867,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           } else if (block.type === 'toolCall' && d.type === 'input_json_delta') {
             const piece = String(d.partial_json ?? '');
             at.json += piece;
-            (block as ToolCall).arguments = parseStreamingJson(at.json) as ToolCall['arguments'];
+            (block as ToolCall).arguments = piAi.parseStreamingJson(at.json) as ToolCall['arguments'];
             stream.push({ type: 'toolcall_delta', contentIndex: at.index, delta: piece, partial: output });
           }
         } else if (ev.type === 'content_block_stop') {

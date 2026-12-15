@@ -236,6 +236,18 @@ The default `GITHUB_TOKEN` cannot start CI on a pull request it opens, so the wo
 
 Without the variable and the secret, or without that ruleset on `main` (the run reads `repos/<repo>/rules/branches/main` and needs a required status checks rule in it, because auto-merge merges at once when `main` requires no checks), a verified pin fails the run with a message saying so, and opens an issue; the workflow never falls back to the default token or to a push to `main`, and never merges without required checks.
 
+## Troubleshooting
+
+### "pi-provider-claude needs a newer pi and was not loaded"
+
+```
+pi-provider-claude needs a newer pi and was not loaded. Your pi (version 0.50.1) lacks pi-ai createProvider and pi.registerTool; pi 0.99.1 or later is supported. Update pi with `pi update` (or `gentle-shell update`) and start it again. If pi is already the newest release, report it at https://github.com/NotMxx/pi-provider-claude/issues.
+```
+
+pi shows it at startup as an extension error, and nothing of the extension is registered: no provider, tools or commands, and the rest of pi works. When the extension loads, it checks that your pi has every API it calls (the pi-ai values and the extension API methods) and names the ones it lacks, with your pi's version when pi tells it. Update pi to 0.99.1 or later, with `pi update` or, in Gentle Shell, `gentle-shell update`, and start it again. If your pi is the newest release and the message still appears, a pi release removed an API: [open an issue](https://github.com/NotMxx/pi-provider-claude/issues) with the message.
+
+A pi that has these APIs but lacks a later one used by [idle compaction](#idle-compaction) (`ctx.isIdle`, `ctx.compact`, `ctx.getContextUsage` or `ctx.sessionManager.getBranch`) loads the extension and warns once, "idle compaction is off because this pi has no ...": only that feature is off until you update pi.
+
 ## Tests
 
 `npm test` runs the tests against fake Claude Code binaries and a fake npm registry. Nothing signs in or downloads the real binary. `npm run typecheck` checks the types.
