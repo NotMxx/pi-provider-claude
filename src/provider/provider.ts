@@ -476,6 +476,16 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const within = (reminded: number, added: number) => added === 0 || reminded + added <= maxReminderChars || reminded + added <= allowance();
     // The index of the first message the process saw that is not the conversation's, or -1.
     const firstDiff = (p: Pooled) => p.seen.findIndex((f, i) => i < fps.length && f !== fps[i]);
+    // pi's history is not what this process has seen (it holds a turn pi's history lacks, as after a side turn pi did not
+    // keep, or pi went back or branched): it is never continued. A process of this session that a new process of a
+    // conversation with tools would retire as its sibling (`retire(p, 'session-sibling')` below, same conditions) is
+    // retired now instead, so the new process waits for it to exit and resumes the transcript it keeps, cut at the last
+    // answer pi's history shares with it, not rebuilt from pi's messages. Other sessions' processes, one-shot calls and
+    // processes with a tool call pending are left as they were.
+    const leftHistory = (p: Pooled) => {
+      if (session !== undefined && p.session === session && !oneShot && !p.oneShot && p.configKey === configKey
+        && p.system[0] === system.keys[0] && !p.awaiting.length) retire(p, 'session-sibling');
+    };
     for (const p of pool) {
       if (!p.alive) { skip(p, 'not-alive'); pool.delete(p); continue; }
       // Started before a /claude-logout: it still holds the old login and answers on its account (for as long as it lives).
@@ -488,12 +498,13 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       if (p.seen.length >= fps.length) {
         const index = firstDiff(p);
         if (index >= 0) skip(p, 'history-prefix-mismatch', { index }); else skip(p, 'history-not-longer');
+        leftHistory(p);
         continue;
       }
       // A one-shot call (no tools: a reviewer, a compaction) resends the history under a prompt of its own: it never
       // goes into, or closes, a conversation that has tools; the conversation goes on in this process after it.
       if (oneShot && !p.oneShot) { skip(p, 'one-shot-mismatch'); continue; }
-      if (!p.seen.every((f, i) => f === fps[i])) { skip(p, 'history-prefix-mismatch', { index: firstDiff(p) }); continue; }
+      if (!p.seen.every((f, i) => f === fps[i])) { skip(p, 'history-prefix-mismatch', { index: firstDiff(p) }); leftHistory(p); continue; }
       // This conversation goes on now, in this process or in a new one: a billing report that came after its last answer
       // went to pi is checked before anything more is sent.
       await guardLateBilling(p, billing);
