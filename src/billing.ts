@@ -94,6 +94,13 @@ export const blockedMessage = (until?: number) =>
 export const declinedMessage = (subject: Subject = 'turn', interactive = true) =>
   `${BILLED} The ${subject} was stopped: Extra Usage was not accepted for this session (extra usage: ask). To accept it for this ` +
   `session only, ${subject === 'call' ? 'the user can choose' : 'choose'} allow-session under Extra usage in /claude-settings${subject === 'turn' && interactive ? ' and try again' : ''}.`;
+/**
+ * What a side turn (an idle compaction's summary, which the owner did not start and may not be watching) ends with when
+ * Extra Usage is not accepted for its session in `ask` mode: nothing is asked, and the session is not marked declined.
+ */
+export const sideTurnMessage = () =>
+  `${BILLED} The summary was stopped: Extra Usage is not asked about for a request you did not make (extra usage: ask). ` +
+  'To accept it for this session only, choose allow-session under Extra usage in /claude-settings.';
 export const ASK_QUESTION = `${BILLED} Continue this pi session on Extra Usage? A yes holds for this session only.`;
 
 /** Anthropic's refusal to bill a request it classified as Extra Usage. */

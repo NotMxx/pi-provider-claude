@@ -110,7 +110,7 @@ test('the extension registers the claude-subscription provider with the plugin\'
   }
   assert.deepEqual([...pi.commands.keys()], ['claude-login', 'claude-logout', 'claude-status', 'claude-settings', 'claude-trace']);
   assert.deepEqual([...pi.tools.keys()], ['claude_web_search', 'claude_web_fetch']);
-  assert.deepEqual([...pi.handlers.keys()].sort(), ['agent_start', 'session_shutdown', 'session_start']);
+  assert.deepEqual([...pi.handlers.keys()].sort(), ['agent_end', 'agent_start', 'input', 'model_select', 'session_before_compact', 'session_compact', 'session_shutdown', 'session_start']);
   assert.equal(existsSync(paths.data), false, 'loading writes nothing');
 });
 

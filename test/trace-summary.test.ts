@@ -143,3 +143,33 @@ test('each cache break shows the API\'s cache miss reason when it reported one, 
   assert.equal((text.match(/API cache miss reason/g) ?? []).length, 1);
   assert.ok(!text.includes('ignored_here') && !text.includes('free text'));
 });
+
+test('idle compactions are listed with their outcome, size, cache usage and duration; anything not enumerated is left out, and a trace with none says nothing', () => {
+  const trace = [
+    turn('2026-12-14T06:00:00.000Z'),
+    line('2026-12-14T06:50:00.000Z', 'idle-compaction', { tokensBefore: 250_000, outcome: 'compacted', cacheRead: 240_000, cacheWrite: 50, input: 3, output: 900, duration: 42_000 }),
+    line('2026-12-14T07:50:00.000Z', 'idle-compaction', { tokensBefore: 260_000, outcome: 'cancelled', reason: 'tool-call', cacheRead: null, cacheWrite: null, input: null, output: null, duration: 31_500 }),
+    line('2026-12-14T08:50:00.000Z', 'idle-compaction', { tokensBefore: 270_000, outcome: 'failed', reason: 'pi-error', cacheRead: null, cacheWrite: null, duration: 5 }),
+    line('2026-12-14T09:50:00.000Z', 'idle-compaction', { tokensBefore: 'many', outcome: 'Secret Text!', reason: 'Free text: the summary says', duration: 'long' }),
+  ].join('\n') + '\n';
+  const s = summarizeTrace(trace);
+  assert.deepEqual(s.idleCompactions, [
+    { t: '2026-12-14T06:50:00.000Z', outcome: 'compacted', tokensBefore: 250_000, cacheRead: 240_000, cacheWrite: 50, ms: 42_000 },
+    { t: '2026-12-14T07:50:00.000Z', outcome: 'cancelled', reason: 'tool-call', tokensBefore: 260_000, ms: 31_500 },
+    { t: '2026-12-14T08:50:00.000Z', outcome: 'failed', reason: 'pi-error', tokensBefore: 270_000, ms: 5 },
+    { t: '2026-12-14T09:50:00.000Z', outcome: '?', tokensBefore: 0, ms: 0 },
+  ]);
+  const text = formatTraceSummary(s, 'f');
+  assert.match(text, new RegExp([
+    '^Process ends: none',
+    'Idle compactions: 4',
+    '  2026-12-14T06:50:00\\.000Z  compacted  250,000 tokens  cache 240,000 read, 50 written  42\\.0 s',
+    '  2026-12-14T07:50:00\\.000Z  cancelled \\(tool-call\\)  260,000 tokens  31\\.5 s',
+    '  2026-12-14T08:50:00\\.000Z  failed \\(pi-error\\)  270,000 tokens  0\\.0 s',
+    '  2026-12-14T09:50:00\\.000Z  \\?  0 tokens  0\\.0 s$',
+  ].join('\n'), 'm'));
+  assert.ok(!text.includes('Secret') && !text.includes('Free text'));
+  const none = formatTraceSummary(summarizeTrace(`${turn('2026-12-14T06:00:00.000Z')}\n`), 'f');
+  assert.ok(!none.includes('Idle compactions'));
+  assert.deepEqual(summarizeTrace(`${turn('2026-12-14T06:00:00.000Z')}\n`).idleCompactions, []);
+});
