@@ -1,0 +1,14 @@
+# Keeps the pinned actions of .github/workflows current: one weekly pull request for all of them, which runs ci.yml
+# like any other. github-actions only; npm dependencies are not updated by Dependabot.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A release has to be a week old before it is proposed, so a hijacked release is likelier to be pulled first.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ['*']

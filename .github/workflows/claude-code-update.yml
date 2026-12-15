@@ -45,14 +45,15 @@ jobs:
       version: ${{ steps.pin.outputs.version }}
       failed: ${{ steps.pin.outputs.failed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - run: npm install -g npm@12.1.0
+          package-manager-cache: false
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       - run: npm ci --no-audit --no-fund --ignore-scripts
       - id: issues
         env:
