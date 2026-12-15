@@ -30,36 +30,3 @@ export function hideAccountEmail(configDir: string) {
     rmSync(next, { force: true });
   }
 }
-
-/**
- * Turns Claude Code's own idle compaction off (`idleCompaction: false` in the config folder's `settings.json`, the
- * extension's own, never `~/.claude`): pi owns compaction, and Claude Code summarising a conversation by itself once its
- * prompt cache has expired would leave a turn pi never saw in the process. Other settings are kept; the file is written
- * only when the setting is not already false, replaced whole. A missing config folder, or a missing, linked,
- * unreadable, unwritable or not-an-object file, is left as it is, and the turn still runs.
- */
-export function disableIdleCompaction(configDir: string) {
-  const file = join(configDir, 'settings.json');
-  let settings: Record<string, unknown> = {};
-  try {
-    if (!lstatSync(configDir).isDirectory()) return;
-    try {
-      if (!lstatSync(file).isFile()) return;
-      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return;
-      settings = parsed as Record<string, unknown>;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
-    }
-  } catch {
-    return;
-  }
-  if (settings.idleCompaction === false) return;
-  const next = `${file}.${process.pid}.tmp`;
-  try {
-    writeFileSync(next, JSON.stringify({ ...settings, idleCompaction: false }, null, 2), { mode: 0o600 });
-    renameSync(next, file);
-  } catch {
-    rmSync(next, { force: true });
-  }
-}

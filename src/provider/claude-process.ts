@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { canonical, userBlocks, type ImagePart, type TextPart } from './history.ts';
-import { disableIdleCompaction, hideAccountEmail } from '../privacy.ts';
+import { hideAccountEmail } from '../privacy.ts';
 
 export type McpTool = { name: string; description: string; inputSchema: unknown };
 export type ToolResult = { content: string | Array<TextPart | ImagePart>; isError?: boolean };
@@ -133,7 +133,11 @@ export class ClaudeProcess {
     this.model = launch.model;
     this.effort = launch.effort;
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-      '--tools', '', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
+      '--tools', '', '--setting-sources', '',
+      // pi owns compaction: Claude Code's own idle compaction would leave this process with a turn pi never saw. The flag
+      // settings are read whatever the setting sources are (checked on the pinned binary: `--settings` applies with
+      // `--setting-sources ''`); DISABLE_AUTO_COMPACT (env.ts) turns it off too.
+      '--settings', '{"idleCompaction":false}', '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
       '--mcp-config', JSON.stringify({ mcpServers: { [SERVER]: { type: 'sdk', name: SERVER } } }),
       // Every tool of pi's server, including ones added later in the conversation.
       '--allowedTools', `mcp__${SERVER}`,
@@ -165,8 +169,6 @@ export class ClaudeProcess {
 
     // With Claude Code's context off, the model sees only what pi sends: not the account email either.
     if (!launch.claudeCodeContext && this.configDir) hideAccountEmail(this.configDir);
-    // pi owns compaction: Claude Code's own idle compaction would leave this process with a turn pi never saw.
-    if (this.configDir) disableIdleCompaction(this.configDir);
     this.child = spawn(launch.claudePath, args, { cwd: launch.cwd, env: launch.env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderr = '';
     this.child.stderr!.on('data', (d) => { stderr = (stderr + d).slice(-2000); });

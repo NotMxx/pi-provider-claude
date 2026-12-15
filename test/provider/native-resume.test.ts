@@ -609,11 +609,13 @@ test('(side turn) another session\'s warm process is never retired by a turn tha
   } finally { await env.service.close(); }
 });
 
-test('(side turn) Claude Code\'s own idle compaction is off in the extension\'s config, next to the settings already there', async () => {
+test('(side turn) Claude Code\'s own idle compaction is turned off on its command line, with its setting sources empty, and nothing is written to its config', async () => {
   const env = setup([{ steps: [{ text: 'one' }] }]);
-  writeFileSync(join(env.paths.configDir, 'settings.json'), JSON.stringify({ theme: 'dark', idleCompaction: true }), { mode: 0o600 });
   try {
     await step(env, [user('hi')]);
-    assert.deepEqual(JSON.parse(readFileSync(join(env.paths.configDir, 'settings.json'), 'utf8')), { theme: 'dark', idleCompaction: false });
+    const args: string[] = spawns(env)[0].args;
+    assert.equal(flag(args, '--settings'), '{"idleCompaction":false}', 'the flag settings are read whatever the setting sources are');
+    assert.equal(flag(args, '--setting-sources'), '');
+    assert.equal(existsSync(join(env.paths.configDir, 'settings.json')), false, 'no settings.json is written in the config folder');
   } finally { await env.service.close(); }
 });

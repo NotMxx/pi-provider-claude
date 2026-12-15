@@ -25,12 +25,24 @@ export interface ClaudeSettings {
    * (default false; absent reads as off). `PI_PROVIDER_CLAUDE_TRACE=1` turns it on whatever this says.
    */
   trace?: boolean;
+  /**
+   * Whether, and from how many tokens, a long conversation left idle on this provider is summarized shortly before its
+   * 1-hour prompt cache expires, asked as a continuation of the cached conversation (default `200k`, as Claude Code's
+   * `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`; absent reads as the default). See `src/idle-compaction.ts`.
+   */
+  idleCompaction?: IdleCompaction;
 }
 
 export const CONTEXT_WINDOWS = ['400k', '1m'] as const;
 export type ContextWindow = (typeof CONTEXT_WINDOWS)[number];
 export const CONTEXT_WINDOW_TOKENS: Record<ContextWindow, number> = { '400k': 400_000, '1m': 1_000_000 };
 const contextWindow = (value: unknown): ContextWindow => value === '1m' ? '1m' : '400k';
+
+export const IDLE_COMPACTIONS = ['off', '100k', '200k', '300k'] as const;
+export type IdleCompaction = (typeof IDLE_COMPACTIONS)[number];
+/** The context size from which each value compacts an idle conversation. */
+export const IDLE_COMPACTION_TOKENS: Record<Exclude<IdleCompaction, 'off'>, number> = { '100k': 100_000, '200k': 200_000, '300k': 300_000 };
+const idleCompaction = (value: unknown): IdleCompaction => (IDLE_COMPACTIONS as readonly unknown[]).includes(value) ? value as IdleCompaction : '200k';
 
 export const EXTRA_USAGE_MODES = ['strict', 'ask', 'allow'] as const;
 export type ExtraUsageMode = (typeof EXTRA_USAGE_MODES)[number];
@@ -43,15 +55,15 @@ const FILE = 'settings.json';
 export function readClaudeSettings(dataDir: string): ClaudeSettings {
   try {
     const saved = JSON.parse(readFileSync(join(dataDir, FILE), 'utf8'));
-    return { claudeCodeContext: saved?.claudeCodeContext === true, extraUsage: mode(saved?.extraUsage), webTools: saved?.webTools !== false, contextWindow: contextWindow(saved?.contextWindow), trace: saved?.trace === true };
+    return { claudeCodeContext: saved?.claudeCodeContext === true, extraUsage: mode(saved?.extraUsage), webTools: saved?.webTools !== false, contextWindow: contextWindow(saved?.contextWindow), trace: saved?.trace === true, idleCompaction: idleCompaction(saved?.idleCompaction) };
   } catch {
-    return { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: false };
+    return { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: false, idleCompaction: '200k' };
   }
 }
 
 /** Saves the settings in `dataDir` (which must exist), readable by the owner only. */
-export function writeClaudeSettings(dataDir: string, settings: Pick<ClaudeSettings, 'claudeCodeContext' | 'extraUsage'> & Partial<Pick<ClaudeSettings, 'webTools' | 'contextWindow' | 'trace'>>): void {
+export function writeClaudeSettings(dataDir: string, settings: Pick<ClaudeSettings, 'claudeCodeContext' | 'extraUsage'> & Partial<Pick<ClaudeSettings, 'webTools' | 'contextWindow' | 'trace' | 'idleCompaction'>>): void {
   const temp = join(dataDir, `.${FILE}.${process.pid}`);
-  writeFileSync(temp, JSON.stringify({ claudeCodeContext: settings.claudeCodeContext, extraUsage: settings.extraUsage, webTools: settings.webTools !== false, contextWindow: contextWindow(settings.contextWindow), trace: settings.trace === true }) + '\n', { mode: 0o600 });
+  writeFileSync(temp, JSON.stringify({ claudeCodeContext: settings.claudeCodeContext, extraUsage: settings.extraUsage, webTools: settings.webTools !== false, contextWindow: contextWindow(settings.contextWindow), trace: settings.trace === true, idleCompaction: idleCompaction(settings.idleCompaction) }) + '\n', { mode: 0o600 });
   renameSync(temp, join(dataDir, FILE));
 }

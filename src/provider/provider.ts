@@ -60,6 +60,12 @@ import { TOOL_PREFIX, fingerprint, liveInput, sessionFile, systemKey, systemRemi
 
 export { ASK_QUESTION, EXTRA_USAGE_WARNING, type ExtraUsageHooks } from '../billing.ts';
 
+/**
+ * How long a warm process with nothing to do lives by default: 55 minutes, inside the 1-hour lifetime of the prompt cache.
+ * Idle compaction (src/idle-compaction.ts) fires a few minutes before it, while the process and the cache are still there.
+ */
+export const WARM_IDLE_MS = 55 * 60_000;
+
 export interface ServiceOptions {
   paths: DataPaths;
   /** The pinned binary's path; it throws, with what the owner should do, when the binary cannot be used. */
@@ -69,8 +75,8 @@ export interface ServiceOptions {
   /** At most this many warm processes; the least recently used one is closed first (default 8). */
   maxProcesses?: number;
   /**
-   * A warm process with nothing to do is closed after this long (default 55 minutes, inside the 1-hour lifetime of the
-   * prompt cache: a conversation picked up within it still reads the cache from the same process).
+   * A warm process with nothing to do is closed after this long (default `WARM_IDLE_MS`, 55 minutes, inside the 1-hour
+   * lifetime of the prompt cache: a conversation picked up within it still reads the cache from the same process).
    */
   idleMs?: number;
   /**
@@ -103,8 +109,46 @@ export function toolArguments(json: string | undefined): { arguments: ToolCall['
   }
 }
 
+/** The last answer the service served to a pi session's conversation (with tools), as pi keeps it: its model and identity. */
+export interface ConversationEnd {
+  model: { provider: string; id: string };
+  /** The `timestamp` and `responseId` of the answer, which pi stores as they are. */
+  timestamp: number;
+  responseId?: string;
+}
+
+/** Why `continueConversation` gave no summary. */
+export type ContinuationFailure = 'no-context' | 'model-changed' | 'tool-call' | 'error' | 'empty' | 'aborted';
+
+export class ContinuationError extends Error {
+  readonly reason: ContinuationFailure;
+  constructor(reason: ContinuationFailure, message: string = reason) {
+    super(message);
+    this.name = 'ContinuationError';
+    this.reason = reason;
+  }
+}
+
+export interface Continuation {
+  /** What the model answered: the text of its message. */
+  text: string;
+  /** The whole answer, with its usage. */
+  message: AssistantMessage;
+}
+
 export interface ClaudeService {
   streamSimple(model: Model<string>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream;
+  /** The last answer served to `session`'s conversation, when it ended the turn (no tool call, no error); none otherwise. */
+  lastEnd(session: string): ConversationEnd | undefined;
+  /**
+   * Asks `text` as one more user message of `session`'s conversation, as the request of the last turn plus that message: same
+   * model, system prompt, tools, messages, session and options (the output limit and reasoning of that turn: another would
+   * start a new process, and its prompt cache), through the normal path, so the warm process continues it, or a new one
+   * resumes Claude Code's transcript natively. Nothing of it is recorded as the conversation's last answer. `model`, when
+   * given, must be the conversation's. It throws `ContinuationError`: with no recorded conversation, another model, a
+   * message that calls a tool (its process, which waits for the result, is closed), an error, an empty or aborted answer.
+   */
+  continueConversation(session: string, text: string, options?: { model?: { provider: string; id: string }; signal?: AbortSignal }): Promise<Continuation>;
   close(): Promise<void>;
 }
 
@@ -175,6 +219,10 @@ const SYNTHETIC_MODEL = '<synthetic>';
  * calls it answered itself). Past it the turn ends with an error instead of waiting for a loop to stop.
  */
 export const MAX_FOLLOW_UPS = 8;
+/** A side turn (`continueConversation`): not recorded as the conversation's last one; `proc` is the process it ran in. */
+type Side = { proc?: Pooled };
+/** How many sessions' last turns are kept at once; the oldest is forgotten first. */
+const MAX_RECORDED = 16;
 type SystemState = { messages: Message[]; keys: string[] };
 type Want = { model: string; effort?: string; tools: McpTool[] };
 
@@ -186,7 +234,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   const madeWork = new Set<string>();
   let closed = false;
   let started = false;
-  const idleMs = options.idleMs ?? 55 * 60_000;
+  const idleMs = options.idleMs ?? WARM_IDLE_MS;
   const oneShotIdleMs = options.oneShotIdleMs ?? 30_000;
   const maxProcesses = options.maxProcesses ?? 8;
   const maxReminderChars = options.maxReminderChars ?? 32_000;
@@ -196,9 +244,29 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   // The newest process of each conversation: the only one whose transcript is kept, so an older branch's does not replace it.
   const latest = new Map<string, string>();
   let reap: NodeJS.Timeout | undefined;
+  // Per pi session: the context of the last answer served with tools (its messages, that answer included, and the options of
+  // its turn), for `continueConversation`. Oldest forgotten first past `MAX_RECORDED`.
+  const lastTurns = new Map<string, { model: Model<string>; messages: Message[]; opts: SimpleStreamOptions; end: ConversationEnd }>();
   const trace = openTrace(paths, settings);
   const noTrace: TraceFn = () => {};
   const idOf = (p: Pooled) => p.sessionId.slice(0, 8);
+
+  /**
+   * The turn that just ended is the session's last one when it ended with an answer (no tool call, nothing cut short); its
+   * messages and the options it ran with are what a continuation sends again, with the answer itself in them.
+   */
+  function record(model: Model<string>, context: TranscriptContext, opts: SimpleStreamOptions, output: AssistantMessage) {
+    const session = opts.sessionId!;
+    lastTurns.delete(session);
+    if (output.stopReason !== 'stop') return;
+    const { reasoning, maxTokens, env } = opts;
+    lastTurns.set(session, {
+      model, messages: [...context.messages, output as Message],
+      opts: { sessionId: session, ...(reasoning !== undefined ? { reasoning } : {}), ...(maxTokens !== undefined ? { maxTokens } : {}), ...(env !== undefined ? { env } : {}) },
+      end: { model: { provider: model.provider, id: model.id }, timestamp: output.timestamp, ...(output.responseId !== undefined ? { responseId: output.responseId } : {}) },
+    });
+    for (const old of lastTurns.keys()) { if (lastTurns.size <= MAX_RECORDED) break; lastTurns.delete(old); }
+  }
 
   /** Removes a process from the pool and stops it, noting why for the trace (its end is recorded when it exits). */
   function retire(p: Pooled, cause: string) {
@@ -244,20 +312,22 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     reap.unref();
   }
 
-  function streamSimple(model: Model<string>, context: TranscriptContext, opts: SimpleStreamOptions = {}): AssistantMessageEventStream {
+  function streamSimple(model: Model<string>, context: TranscriptContext, opts: SimpleStreamOptions = {}, side?: Side): AssistantMessageEventStream {
     const stream = createAssistantMessageEventStream();
     const output: AssistantMessage = {
       role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id,
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
       stopReason: 'pending', timestamp: Date.now(),
     };
-    void run(model, context, opts, stream, output);
+    void run(model, context, opts, stream, output, side);
     return stream;
   }
 
-  async function run(model: Model<string>, context: TranscriptContext, opts: SimpleStreamOptions, stream: AssistantMessageEventStream, output: AssistantMessage) {
+  async function run(model: Model<string>, context: TranscriptContext, opts: SimpleStreamOptions, stream: AssistantMessageEventStream, output: AssistantMessage, side?: Side) {
     const signal = opts.signal;
     let proc: Pooled | undefined;
+    // Whether this turn's context may become the session's last one (a conversation with tools, not a side turn).
+    let recordable = false;
     let tr = noTrace;
     const startedAt = Date.now();
     // What the API reported about the response that the trace records (see `cacheMissReason`).
@@ -275,6 +345,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       const conversation = context.messages.filter((m) => m.role !== 'system') as unknown as Message[];
       const effort = effortOf(model, opts.reasoning);
       const maxTokens = opts.maxTokens;
+      recordable = !side && opts.sessionId !== undefined && tools.length > 0;
       const want: Want = { model: model.id, effort, tools };
       const current = settings();
       // The system prompt is not part of it: a warm process takes later system messages as reminders.
@@ -419,6 +490,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         proc.send(live);
       }
       proc.seen = fps;
+      if (side) side.proc = proc;
       // The request is set up: Claude Code has the input.
       stream.push({ type: 'start', partial: output });
       await consume(proc, model, output, stream, opts, current, sessionKey, reported);
@@ -437,10 +509,13 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         ? output.content.flatMap((c) => c.type === 'toolCall' ? [{ id: toolId(c.id), name: c.name, args: c.arguments }] : []) : [];
       proc.busy = false;
       proc.lastUsed = Date.now();
+      if (recordable) record(model, context, opts, output);
       traceEnd();
       stream.push({ type: 'done', reason: output.stopReason as 'stop' | 'length' | 'toolUse', message: output });
       stream.end();
     } catch (e) {
+      // The conversation's last turn did not end: there is no answer to continue from.
+      if (recordable) lastTurns.delete(opts.sessionId!);
       // An abort lets Claude Code exit on its own; anything else is not trusted to.
       if (proc) {
         // A process that has already exited ended itself: the exit is its cause.
@@ -822,10 +897,37 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     }
   }
 
+  async function continueConversation(session: string, text: string, given: { model?: { provider: string; id: string }; signal?: AbortSignal } = {}): Promise<Continuation> {
+    const last = lastTurns.get(session);
+    if (!last) throw new ContinuationError('no-context', 'there is no recorded conversation to continue');
+    if (given.model && (given.model.provider !== last.end.model.provider || given.model.id !== last.end.model.id)) {
+      throw new ContinuationError('model-changed', `the conversation's model is ${last.end.model.provider}/${last.end.model.id}, not ${given.model.provider}/${given.model.id}`);
+    }
+    const ask = { role: 'user' as const, content: text, timestamp: Date.now() };
+    const side: Side = {};
+    const stream = streamSimple(last.model, { messages: [...last.messages, ask] } as unknown as TranscriptContext,
+      { ...last.opts, ...(given.signal ? { signal: given.signal } : {}) }, side);
+    for await (const _ of stream) { /* the answer is read from the result */ }
+    const message = await stream.result();
+    if (message.stopReason === 'aborted') throw new ContinuationError('aborted', 'the summary was aborted');
+    if (message.stopReason === 'toolUse' || message.content.some((c) => c.type === 'toolCall')) {
+      // The process waits for the result of a call pi will never answer: it is closed, not left in the pool for hours.
+      if (side.proc && side.proc.alive) retire(side.proc, 'side-turn-tool-call');
+      throw new ContinuationError('tool-call', 'the model called a tool instead of writing the summary');
+    }
+    if (message.stopReason !== 'stop') throw new ContinuationError('error', message.errorMessage ?? `the answer ended with ${message.stopReason}`);
+    const answer = message.content.flatMap((c) => c.type === 'text' ? [c.text] : []).join('\n').trim();
+    if (!answer) throw new ContinuationError('empty', 'the summary was empty');
+    return { text: answer, message };
+  }
+
   return {
     streamSimple,
+    lastEnd: (session) => lastTurns.get(session)?.end,
+    continueConversation,
     async close() {
       closed = true;
+      lastTurns.clear();
       if (reap) clearInterval(reap);
       await Promise.all([...pool].map((p) => { p.endCause ??= 'service-closed'; return p.stop(); }));
       pool.clear();
