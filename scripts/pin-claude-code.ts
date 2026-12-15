@@ -6,11 +6,15 @@
 //   3. the binary inside each package must be the one the signed manifest names (sha256 and size).
 // Then the version, the integrities and the sizes are written into src/env.ts, src/binary.ts and README.md. A version
 // that is not newer than the pin is left alone. It prints one JSON line: { from, to, changed }.
+// `--body-file <path>` also writes the text of the pull request that lands the pin when it changed: what was verified,
+// then the release's CHANGELOG.md entries (unsigned text from anthropics/claude-code, in a code fence, bounded, and
+// never a reason for the pin to fail) and a `Closes #n` line for each number of `--close 1,2`.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { extract } from '../src/binary.ts';
 
@@ -35,7 +39,7 @@ export interface Pin {
   date: string;
   /** Where the version came from: a release channel, or a version asked for by name. */
   source: string;
-  platforms: Record<string, { integrity: string; bytes: number; unpacked: number }>;
+  platforms: Record<string, { integrity: string; bytes: number; unpacked: number; /** The sha256 of the binary, from the signed manifest. */ sha256?: string }>;
 }
 
 const VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
@@ -157,13 +161,103 @@ export async function pinOf(version: string, date: string, source: string): Prom
     if (meta.dist.tarball !== tarball) throw new Mismatch(`npm names ${meta.dist.tarball} for ${name}@${version}, not ${tarball}`);
     const signed = manifest.platforms?.[platform];
     if (!signed?.checksum || !signed?.size) throw new Error(`The signed manifest has no ${platform} yet`);
-    platforms[platform] = checkPackage(await get(tarball, MAX_TGZ), meta.dist, signed);
+    platforms[platform] = { ...checkPackage(await get(tarball, MAX_TGZ), meta.dist, signed), sha256: signed.checksum };
   }
   return { version, date, source, platforms };
 }
 
+const CHANGELOG = 'https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md';
+/** The most characters of changelog put in a pull request body (GitHub's limit is 65,536 for the whole body). */
+export const CHANGELOG_MAX = 20_000;
+
+/** The changelog entries of a pin: found (maybe cut short), none for these versions, or not fetched at all. */
+export type Changelog = { status: 'found'; text: string; truncated: boolean } | { status: 'none' } | { status: 'unavailable' };
+
+/**
+ * The entries of anthropics/claude-code's CHANGELOG.md (`## <version>` headings, newest first) for the versions newer
+ * than `from` up to and including `to`, as they are written. Never throws: text with no such entry is `none`. The
+ * text is cut at a line end to `max` characters.
+ */
+export function changelogBetween(changelog: string, from: string, to: string, max = CHANGELOG_MAX): Changelog {
+  const entries: string[][] = [];
+  let current: string[] | undefined;
+  for (const line of changelog.replace(/\r\n?/g, '\n').split('\n')) {
+    if (/^## /.test(line)) {
+      current = undefined;
+      const version = /^## (\d+\.\d+\.\d+)\s*$/.exec(line)?.[1];
+      if (version && newer(version, from) && !newer(version, to)) entries.push((current = [line]));
+    } else current?.push(line);
+  }
+  const text = entries.map((entry) => entry.join('\n').trim()).join('\n\n');
+  if (!text) return { status: 'none' };
+  if (text.length <= max) return { status: 'found', text, truncated: false };
+  const cut = text.slice(0, max);
+  const lineEnd = cut.lastIndexOf('\n');
+  return { status: 'found', text: (lineEnd > 0 ? cut.slice(0, lineEnd) : cut).trimEnd(), truncated: true };
+}
+
+/** A code fence longer than any run of backticks in `text`, so nothing in `text` can close it. */
+function fenced(text: string): string {
+  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((run) => run[0].length));
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+  return `${fence}text\n${text}\n${fence}`;
+}
+
+/**
+ * The body of the pull request that lands a pin: what was verified, then the changelog as unsigned text from
+ * anthropics/claude-code in a code fence (so mentions, links and HTML in it stay inert), then a `Closes #n` line per
+ * issue number.
+ */
+export function renderBody(args: { from: string; to: string; pin: Pin; changelog: Changelog; closes?: number[] }): string {
+  const { from, to, pin, changelog } = args;
+  const lines = [
+    `Pins Claude Code ${from} → ${to}, written by the claude-code-update workflow after these checks:`,
+    '',
+    `- The release manifest is signed by Anthropic's release key \`${FINGERPRINT}\` (the key kept in \`scripts/claude-code-release-key.asc\`).`,
+    '- Each npm package matches the integrity npm publishes, and its `package/claude` is the binary the signed manifest names.',
+    '',
+    '| Platform | npm integrity | Binary sha256 (signed manifest) |',
+    '| --- | --- | --- |',
+    ...Object.entries(pin.platforms).map(([platform, p]) => `| \`${platform}\` | \`${p.integrity}\` | ${p.sha256 ? `\`${p.sha256}\`` : 'n/a'} |`),
+    '',
+    'The checks of `ci.yml` run on this pull request, the conformance run on the real new binary included; it merges itself only when they all pass.',
+    '',
+    `## Changelog ${from} → ${to}`,
+    '',
+  ];
+  if (changelog.status === 'found') {
+    lines.push(
+      `Unsigned text copied from [anthropics/claude-code's CHANGELOG.md](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md). It is **not** covered by the signature or the hashes above; it is shown as plain text only:`,
+      '',
+      fenced(changelog.text),
+    );
+    if (changelog.truncated) lines.push('', `_The changelog is cut here to keep this description short; read the rest in the CHANGELOG.md linked above._`);
+  } else if (changelog.status === 'none') {
+    lines.push(`No entry for ${to} was found in anthropics/claude-code's CHANGELOG.md (it can lag a release). The pin does not depend on it.`);
+  } else {
+    lines.push("The changelog could not be fetched from anthropics/claude-code (network or GitHub). The pin does not depend on it.");
+  }
+  const closes = (args.closes ?? []).filter((n) => Number.isSafeInteger(n) && n > 0);
+  if (closes.length) lines.push('', ...closes.map((n) => `Closes #${n}`));
+  return `${lines.join('\n')}\n`;
+}
+
+/** The changelog entries for a pin; a failure to fetch is a result, never a throw. */
+async function fetchChangelog(from: string, to: string): Promise<Changelog> {
+  try {
+    return changelogBetween((await get(CHANGELOG)).toString('utf8'), from, to);
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
 async function main() {
-  const wanted = process.argv[2] ?? 'latest';
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: { 'body-file': { type: 'string' }, close: { type: 'string', default: '' } },
+  });
+  if (!/^(\d+(,\d+)*)?$/.test(values.close)) throw new Error('--close takes issue numbers separated by commas');
+  const wanted = positionals[0] ?? 'latest';
   const version = VERSION.test(wanted) ? wanted : (await get(`${RELEASES}/${wanted}`)).toString('utf8').trim();
   const files = { env: join(ROOT, 'src', 'env.ts'), binary: join(ROOT, 'src', 'binary.ts'), readme: join(ROOT, 'README.md') };
   const current = /export const CLAUDE_CODE_VERSION = '([^']*)';/.exec(readFileSync(files.env, 'utf8'))?.[1];
@@ -178,6 +272,10 @@ async function main() {
   writeFileSync(files.env, out.env);
   writeFileSync(files.binary, out.binary);
   writeFileSync(files.readme, out.readme);
+  if (values['body-file']) {
+    const closes = values.close ? values.close.split(',').map(Number) : [];
+    writeFileSync(values['body-file'], renderBody({ from: current, to: version, pin, changelog: await fetchChangelog(current, version), closes }));
+  }
   process.stdout.write(`${JSON.stringify({ from: current, to: version, changed: true })}\n`);
 }
 

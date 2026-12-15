@@ -1,12 +1,12 @@
 // The pin script (scripts/pin-claude-code.ts): the chain from Anthropic's signed manifest to the npm package the
 // extension downloads, and the rewrite of the pin. gpg runs for real, with a throwaway key.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Mismatch, checkPackage, FINGERPRINT, newer, rewrite, verifyManifest, type Pin } from '../scripts/pin-claude-code.ts';
+import { Mismatch, changelogBetween, checkPackage, FINGERPRINT, newer, renderBody, rewrite, verifyManifest, type Pin } from '../scripts/pin-claude-code.ts';
 import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
 import { scratch } from './fixtures/scratch.ts';
 
@@ -116,4 +116,115 @@ test('rewrite refuses files whose pin it cannot find', () => {
   const files = { env: read('src/env.ts'), binary: read('src/binary.ts'), readme: read('README.md') };
   assert.throws(() => rewrite({ ...files, binary: files.binary.replace("'linux-arm64'", "'linux-arm'") }, PIN), /src\/binary\.ts/);
   assert.throws(() => rewrite({ ...files, readme: '# nothing here\n' }, PIN), /README\.md/);
+});
+
+const CHANGELOG = [
+  '# Changelog',
+  '',
+  '## 2.1.348',
+  '',
+  '- Fixed a thing in 348',
+  '- Fixed another with `code` and @octocat',
+  '',
+  '## 2.1.347',
+  '',
+  '- Added a thing in 347',
+  '',
+  '## 2.1.346',
+  '',
+  '- Old entry in 346',
+  '',
+  '## 2.1.341',
+  '',
+  '- Older entry in 341',
+  '',
+].join('\n');
+
+test('changelogBetween gives the entries newer than the old pin up to the new one, as written', () => {
+  const found = changelogBetween(CHANGELOG, '2.1.346', '2.1.348');
+  assert.deepEqual(found, {
+    status: 'found',
+    truncated: false,
+    text: '## 2.1.348\n\n- Fixed a thing in 348\n- Fixed another with `code` and @octocat\n\n## 2.1.347\n\n- Added a thing in 347',
+  });
+  // The new pin is included, the old one and anything newer than the new pin are not; skipped versions are fine.
+  assert.equal((changelogBetween(CHANGELOG, '2.1.346', '2.1.347') as { text: string }).text, '## 2.1.347\n\n- Added a thing in 347');
+  assert.match((changelogBetween(CHANGELOG, '2.1.340', '2.1.346') as { text: string }).text, /^## 2\.1\.346[\s\S]*## 2\.1\.341[\s\S]*Older entry in 341$/);
+  assert.equal(changelogBetween(CHANGELOG.replace(/\n/g, '\r\n'), '2.1.346', '2.1.347').status, 'found');
+});
+
+test('changelogBetween says so when there is no entry, and never throws', () => {
+  assert.deepEqual(changelogBetween(CHANGELOG, '2.1.348', '2.1.349'), { status: 'none' });
+  assert.deepEqual(changelogBetween(CHANGELOG, '2.1.346', '2.1.346'), { status: 'none' });
+  assert.deepEqual(changelogBetween('', '2.1.346', '2.1.347'), { status: 'none' });
+  assert.deepEqual(changelogBetween('<html>not a changelog</html>\n## not a version\n## 2.1.347-beta\n', '2.1.346', '2.1.347'), { status: 'none' });
+});
+
+test('changelogBetween cuts long text at a line end and says it was cut', () => {
+  const long = `## 2.1.347\n\n${Array.from({ length: 200 }, (_, i) => `- line ${i}`).join('\n')}\n`;
+  const cut = changelogBetween(long, '2.1.346', '2.1.347', 100) as { status: string; text: string; truncated: boolean };
+  assert.equal(cut.status, 'found');
+  assert.equal(cut.truncated, true);
+  assert.ok(cut.text.length <= 100);
+  assert.ok(long.includes(cut.text) && long.startsWith(cut.text), 'a prefix of the entries');
+  assert.match(cut.text.split('\n').at(-1)!, /^- line \d+$/, 'whole lines only');
+  assert.equal((changelogBetween(long, '2.1.346', '2.1.347') as { truncated: boolean }).truncated, false);
+});
+
+const BODY_PIN: Pin = {
+  ...PIN,
+  platforms: {
+    'linux-x64': { ...PIN.platforms['linux-x64']!, sha256: 'a'.repeat(64) },
+    'linux-arm64': { ...PIN.platforms['linux-arm64']!, sha256: 'b'.repeat(64) },
+  },
+};
+
+test('renderBody lists what was verified, then the changelog as unsigned text in a fence, then the issues it closes', () => {
+  const changelog = changelogBetween(CHANGELOG, '2.1.346', '2.1.348');
+  const body = renderBody({ from: '2.1.346', to: '2.1.348', pin: BODY_PIN, changelog, closes: [12, 7] });
+  assert.match(body, /Pins Claude Code 2\.1\.346 → 2\.1\.348/);
+  assert.ok(body.includes(FINGERPRINT), 'the signature key');
+  assert.ok(body.includes(BODY_PIN.platforms['linux-x64']!.integrity) && body.includes(BODY_PIN.platforms['linux-arm64']!.integrity), 'the npm integrity');
+  assert.ok(body.includes('a'.repeat(64)) && body.includes('b'.repeat(64)), 'the binary checksum');
+  assert.ok(body.indexOf(FINGERPRINT) < body.indexOf('Unsigned text'), 'verification first');
+  assert.match(body, /\*\*not\*\* covered by the signature/);
+  assert.match(body, /^```text\n## 2\.1\.348\n[\s\S]*- Added a thing in 347\n```$/m);
+  assert.ok(body.indexOf('Unsigned text') < body.indexOf('```text'), 'labeled before the fence');
+  assert.ok(body.trimEnd().endsWith('Closes #12\nCloses #7'));
+  assert.equal(renderBody({ from: '2.1.346', to: '2.1.348', pin: BODY_PIN, changelog }).includes('Closes'), false);
+});
+
+test('renderBody keeps the changelog inert: the fence is longer than any backtick run inside it', () => {
+  const hostile = '## 2.1.347\n\n- ```` closes the shortest fences ````\n- ``` and this one ```\n```\n@everyone <img src=x onerror=alert(1)> [x](javascript:alert(1))\n- Closes #1\n';
+  const body = renderBody({ from: '2.1.346', to: '2.1.347', pin: BODY_PIN, changelog: changelogBetween(hostile, '2.1.346', '2.1.347') });
+  const opening = /^(`{3,})text$/m.exec(body)!;
+  assert.equal(opening[1]!.length, 5, 'one more than the longest run (4)');
+  const lines = body.split('\n');
+  const start = lines.indexOf(opening[0]);
+  const end = lines.findIndex((line, i) => i > start && /^`{3,}\s*$/.test(line) && line.trim().length >= opening[1]!.length);
+  assert.ok(lines.slice(start + 1, end).join('\n').includes('@everyone <img'), 'the hostile text sits inside the fence');
+  assert.equal(lines.slice(end + 1).filter((line) => /@everyone|<img|javascript:|Closes/.test(line)).length, 0, 'nothing of it outside the fence');
+  assert.equal(lines.slice(start + 1, end).filter((line) => line.trim().length >= 5 && /^`+$/.test(line.trim())).length, 0, 'no line inside can close it');
+});
+
+test('renderBody says so when the changelog has no entry or could not be fetched, and still lists what was verified', () => {
+  for (const [changelog, text] of [[{ status: 'none' }, /No entry for 2\.1\.348 was found/], [{ status: 'unavailable' }, /could not be fetched/]] as const) {
+    const body = renderBody({ from: '2.1.346', to: '2.1.348', pin: BODY_PIN, changelog, closes: [3] });
+    assert.match(body, text);
+    assert.ok(body.includes(FINGERPRINT));
+    assert.equal(body.includes('```'), false);
+    assert.ok(body.trimEnd().endsWith('Closes #3'));
+  }
+});
+
+test('renderBody says when the changelog was cut', () => {
+  const body = renderBody({ from: '2.1.346', to: '2.1.347', pin: BODY_PIN, changelog: { status: 'found', text: '## 2.1.347\n\n- a', truncated: true } });
+  assert.match(body, /cut here/);
+});
+
+test('the CLI rejects a --close that is not issue numbers before anything is fetched, in the failure contract of the pin', () => {
+  const closes = spawnSync(process.execPath, [join(root, 'scripts', 'pin-claude-code.ts'), '2.1.347', '--close', 'x; rm -rf'], { encoding: 'utf8' });
+  assert.equal(closes.status, 1);
+  assert.deepEqual(JSON.parse(closes.stdout), { failed: 'unchecked', message: '--close takes issue numbers separated by commas' });
+  assert.equal(closes.stderr, '--close takes issue numbers separated by commas\n');
 });

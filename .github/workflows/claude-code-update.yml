@@ -1,9 +1,18 @@
 # Follows Claude Code's `latest` channel (its own default): a new release is pinned only once its manifest carries
-# Anthropic's signature and the npm packages hold the signed binary (scripts/pin-claude-code.ts), and it lands on main
-# only once every check of ci.yml passed on that exact tree, the conformance run on the real new binary included. A
-# failure opens one issue (per version and reason) and nothing lands. Run it by hand to pin a given version.
+# Anthropic's signature and the npm packages hold the signed binary (scripts/pin-claude-code.ts). The pin then lands
+# through a pull request, never a push to main: a GitHub App (CLAUDE_CODE_UPDATE_APP_ID / CLAUDE_CODE_UPDATE_APP_KEY)
+# pushes the branch claude-code/<version>, opens the PR (or updates the open one for that branch) and turns on
+# auto-merge. The App's pushes start ci.yml on the PR as on any PR (the default GITHUB_TOKEN's would not), and GitHub
+# merges it only once the checks main requires (a ruleset) pass, the conformance run on the real new binary included.
+# The PR body lists what was verified and the release's CHANGELOG.md entries, as unsigned text in a code fence.
+# Without the App credentials, or when the PR cannot be opened, the run fails and opens one issue per version and
+# reason; it never falls back to the default token or a push to main. A failed check shows on the PR itself.
+# The open claude-code-update issues are closed by the PR's `Closes #n` when it merges. Run it by hand to pin a given
+# version. One-time setup: see "Claude Code updates" in the README.
 #
-# The new binary runs only in ci.yml's read-only jobs; the jobs that can write never run it.
+# The pin job keeps the default token read-only and never runs the Claude Code binary; the new binary runs only in
+# ci.yml's read-only jobs. The App token exists only after the pin is verified and written, and is passed through
+# env, never into a script. Text from the changelog only reaches the PR body as a file.
 name: claude-code-update
 
 on:
@@ -28,27 +37,40 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+      # Read only: the numbers of the open claude-code-update issues, which the PR closes when it merges.
+      issues: read
     outputs:
       changed: ${{ steps.pin.outputs.changed }}
       version: ${{ steps.pin.outputs.version }}
-      branch: ${{ steps.pin.outputs.branch }}
       failed: ${{ steps.pin.outputs.failed }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: npm install -g npm@12.1.0
       - run: npm ci --no-audit --no-fund --ignore-scripts
+      - id: issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if closes=$(gh issue list --label claude-code-update --state open --limit 100 --json number --jq '[.[].number] | join(",")'); then
+            echo "closes=$closes" >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Could not list the open claude-code-update issues; the PR will not close them.'
+          fi
       - id: pin
         env:
           WANTED: ${{ inputs.version || 'latest' }}
+          CLOSES: ${{ steps.issues.outputs.closes }}
         run: |
           # A failure is told apart: the release does not match (mismatch) or could not be checked (unchecked).
-          if ! result=$(node scripts/pin-claude-code.ts "$WANTED"); then
+          if ! result=$(node scripts/pin-claude-code.ts "$WANTED" --body-file "$RUNNER_TEMP/pr-body.md" --close "$CLOSES"); then
             echo "failed=$(node -p "JSON.parse(process.argv[1]).failed" "$result" 2>/dev/null || echo unchecked)" >> "$GITHUB_OUTPUT"
             exit 1
           fi
@@ -57,59 +79,67 @@ jobs:
           version=$(node -p "JSON.parse(process.argv[1]).to" "$result")
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "branch=claude-code/$version" >> "$GITHUB_OUTPUT"
           if [ "$changed" = true ]; then
             echo "Claude Code $(node -p "JSON.parse(process.argv[1]).from" "$result") → $version: signature and hashes checked." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Nothing to pin: $version is not newer than the pin." >> "$GITHUB_STEP_SUMMARY"
           fi
+      # The App is what lets ci.yml run on the PR; without it the run fails here, and the report job opens the issue.
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          APP_ID: ${{ vars.CLAUDE_CODE_UPDATE_APP_ID }}
+          APP_KEY: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
+        run: |
+          if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
+            echo "::error::The pin is verified but cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of the README's Claude Code updates section). The workflow never pushes to main or uses the default token for this."
+            exit 1
+          fi
       - if: steps.pin.outputs.changed == 'true'
         env:
           VERSION: ${{ steps.pin.outputs.version }}
-          BRANCH: ${{ steps.pin.outputs.branch }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git switch -c "$BRANCH"
+          git switch -c "claude-code/$VERSION"
           git commit -am "chore: pin Claude Code $VERSION" -m "Pinned by the claude-code-update workflow: the release manifest carries Anthropic's signature (key 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE), each npm package matches npm's integrity, and its binary is the one the manifest names."
-          git push --force origin "$BRANCH"
-
-  check:
-    needs: pin
-    if: needs.pin.outputs.changed == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ needs.pin.outputs.branch }}
-
-  land:
-    needs: [pin, check]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
+      - if: steps.pin.outputs.changed == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          ref: ${{ needs.pin.outputs.branch }}
-          fetch-depth: 0
-      # Only a fast-forward: when main moved meanwhile this fails, and the next run pins again on the new main.
-      - run: git push origin "HEAD:main"
-      - run: git push origin --delete "${{ needs.pin.outputs.branch }}"
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.pin.outputs.version }}
+          app-id: ${{ vars.CLAUDE_CODE_UPDATE_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+          VERSION: ${{ steps.pin.outputs.version }}
         run: |
-          for n in $(gh issue list --label claude-code-update --state open --json number --jq '.[].number'); do
-            gh issue close "$n" --comment "Claude Code $VERSION passed every check and is pinned on main."
-          done
-          echo "Claude Code $VERSION is pinned on main." >> "$GITHUB_STEP_SUMMARY"
+          branch="claude-code/$VERSION"
+          case "$branch" in claude-code/[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Unexpected branch $branch"; exit 1 ;; esac
+          # The token reaches git through its environment (not the command line or the remote URL), and stays masked.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$SERVER/.extraheader" GIT_CONFIG_VALUE_0="Authorization: basic $auth"
+          # The branch belongs to this workflow: a retry replaces it. Only this branch is ever pushed, never main.
+          git push --force origin "refs/heads/$branch:refs/heads/$branch"
+          title="chore: pin Claude Code $VERSION"
+          number=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            # The branch was just pushed; the open PR for it only gets the new description.
+            gh pr edit "$number" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
+          # Merges itself, with a merge commit, once the checks main requires pass on the PR.
+          gh pr merge "$branch" --auto --merge
+          echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
 
   report:
-    needs: [pin, check, land]
-    if: always() && (needs.pin.result == 'failure' || needs.check.result == 'failure' || needs.land.result == 'failure')
+    needs: pin
+    if: always() && needs.pin.result == 'failure'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -120,8 +150,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.pin.outputs.version }}
           # A release that does not match Anthropic's signature or npm's hashes is a security signal; an outage, or a
-          # failure before the check (setup, npm ci), is not.
-          STAGE: ${{ needs.pin.outputs.failed == 'mismatch' && 'it does not match Anthropic''s signature or npm''s hashes' || needs.pin.result == 'failure' && 'it could not be checked (network or setup)' || needs.check.result == 'failure' && 'it fails the checks' || 'it could not land on main' }}
+          # failure before the check (setup, npm ci), is not. A verified pin (changed) that failed afterwards could not
+          # reach a pull request: no App credentials, or GitHub refused the push, the PR or the auto-merge.
+          STAGE: ${{ needs.pin.outputs.failed == 'mismatch' && 'it does not match Anthropic''s signature or npm''s hashes' || needs.pin.outputs.changed == 'true' && 'it could not be opened as a pull request (the GitHub App credentials, or GitHub)' || 'it could not be checked (network or setup)' }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh label create claude-code-update --color D93F0B --description 'A Claude Code release the update workflow could not pin' 2>/dev/null || true

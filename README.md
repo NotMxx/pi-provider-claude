@@ -223,9 +223,18 @@ The pin follows Claude Code's `latest` channel, its own default. Every 6 hours t
 
 1. Its release manifest carries Anthropic's signature, made with the Claude Code release key kept in this repository (`scripts/claude-code-release-key.asc`, fingerprint `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, as Anthropic's setup docs give it).
 2. Each npm package matches the integrity npm publishes, and the binary inside is the one the signed manifest names.
-3. Every check of CI passes on the new pin, `npm run conformance` on the real new binary included.
 
-Then the pin lands on main, and `gentle-shell update` (or `pi update`) brings it to you. Your turns keep running on the Claude Code you have until you accept the new one: the next session asks once (in pi's UI) whether to download it, keeping your sign-in, and `/claude-login` downloads it too. The previous binary is removed once the new one is in place. When a release fails a step, nothing lands and the workflow opens an issue. `npm run pin-claude-code [latest|stable|<version>]` runs steps 1 and 2 locally and writes the pin; it never pins a release older than the current one.
+Then a GitHub App opens a pull request with the pin (branch `claude-code/<version>`) and turns on auto-merge. Its body says what was verified and quotes the release's entries from the `CHANGELOG.md` of `anthropics/claude-code` in a code fence, marked as unsigned text that no check covers (cut when long; if the entry is missing or cannot be fetched, it says so and the pin goes on). CI runs on the pull request like on any other, `npm run conformance` on the real new binary included, and GitHub merges it only when the checks `main` requires pass; the `Closes #n` lines of the body close the open `claude-code-update` issues then. Nothing pushes to `main`, and a failed check shows on the pull request. Then `gentle-shell update` (or `pi update`) brings the pin to you. Your turns keep running on the Claude Code you have until you accept the new one: the next session asks once (in pi's UI) whether to download it, keeping your sign-in, and `/claude-login` downloads it too. The previous binary is removed once the new one is in place. When a release fails a step, or the pull request cannot be opened (for example the App credentials are missing), nothing lands and the workflow opens one issue per version and reason. `npm run pin-claude-code [latest|stable|<version>]` runs steps 1 and 2 locally and writes the pin; it never pins a release older than the current one. With `--body-file <path>` (and `--close 12,13`) it also writes the pull request body.
+
+### One-time setup of the update workflow (repository admin)
+
+The default `GITHUB_TOKEN` cannot start CI on a pull request it opens, so the workflow uses a GitHub App's installation token (one hour, minted per run):
+
+1. Create a private GitHub App with the repository permissions Contents and Pull requests set to Read and write (nothing else), and install it only on this repository.
+2. Add the App's ID as the repository variable `CLAUDE_CODE_UPDATE_APP_ID` and a private key of the App as the repository secret `CLAUDE_CODE_UPDATE_APP_KEY`.
+3. In the repository settings, allow auto-merge, and add a ruleset on `main` that requires the `ci` checks (every job of `.github/workflows/ci.yml`) and blocks force pushes and deletion.
+
+Without the variable and the secret, a verified pin fails the run with a message saying so, and opens an issue; the workflow never falls back to the default token or to a push to `main`.
 
 ## Tests
 

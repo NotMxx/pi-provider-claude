@@ -5,20 +5,14 @@ name: ci
 on:
   push:
     branches: [main]
+  # Also the pull requests the Claude Code update opens (claude-code-update.yml): they merge only when these checks pass.
   pull_request:
-  # The Claude Code update (claude-code-update.yml) runs the same checks on its pin before it lands.
-  workflow_call:
-    inputs:
-      ref:
-        description: The branch to check
-        type: string
-        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -31,8 +25,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -53,8 +45,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -75,8 +65,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
