@@ -137,8 +137,8 @@ export function rewrite(files: { env: string; binary: string; readme: string }, 
   return { env, binary, readme };
 }
 
-async function get(url: string, max = 16 * 1024 * 1024): Promise<Buffer> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(10 * 60_000) });
+async function get(url: string, max = 16 * 1024 * 1024, timeout = 10 * 60_000): Promise<Buffer> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
   if (!response.ok) throw new Error(`${url}: ${response.status} ${response.statusText}`);
   if (Number(response.headers.get('content-length') ?? 0) > max) throw new Error(`${url} is larger than ${mb(max)} MB`);
   const body = Buffer.from(await response.arrayBuffer());
@@ -245,7 +245,8 @@ export function renderBody(args: { from: string; to: string; pin: Pin; changelog
 /** The changelog entries for a pin; a failure to fetch is a result, never a throw. */
 async function fetchChangelog(from: string, to: string): Promise<Changelog> {
   try {
-    return changelogBetween((await get(CHANGELOG)).toString('utf8'), from, to);
+    // A slow changelog must not push the job past its timeout: it is extra, the pin is not.
+    return changelogBetween((await get(CHANGELOG, 16 * 1024 * 1024, 30_000)).toString('utf8'), from, to);
   } catch {
     return { status: 'unavailable' };
   }
