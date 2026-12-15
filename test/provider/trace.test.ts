@@ -357,17 +357,102 @@ test('R3-002: a changed leading system prompt, and a changed later system messag
   } finally { await env.service.close(); }
 });
 
-test('R3-002: reminders past maxReminderChars are reminder-cap-reached', async () => {
+test('R3-002: reminders past maxReminderChars and the conversation are reminder-cap-reached', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings(), maxReminderChars: 60 });
   try {
     const messages: Message[] = [user('one')];
     messages.push((await step(env, messages)).msg, sys('Answer in Spanish.'), user('two'));
     messages.push((await step(env, messages)).msg, sys('Be brief.'), user('three'));
     assert.deepEqual(reasons(env), []);
+    // Larger than the cap and than the whole conversation.
+    messages.push((await step(env, messages)).msg, sys('x'.repeat(2_000)), user('four'));
     await step(env, messages);
     assert.deepEqual(named(env.trace(), 'skip').map((s) => s.reason), ['reminder-cap-reached']);
     await until(() => named(env.trace(), 'process-end').length === 1);
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'not-continuable');
+  } finally { await env.service.close(); }
+});
+
+// ---- S9: the reminder allowance is the larger of maxReminderChars and the size of the conversation a new process would rewrite.
+const big = (n: number, c = 'x') => c.repeat(n);
+const spawns = (env: Env) => env.log().filter((l) => l.kind === 'spawn').length;
+const lastInput = (env: Env) => env.log().filter((l) => l.kind === 'stdin' && l.msg.type === 'user').at(-1).msg.message.content;
+
+test('S9: a system message past maxReminderChars goes in as a reminder when the conversation is larger, on the user-input path', async () => {
+  const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user(big(60_000, 'h'))];
+    messages.push((await step(env, messages)).msg, sys(big(33_000)), user('two'));
+    assert.deepEqual((await step(env, messages)).msg.content, [{ type: 'text', text: 'b' }]);
+    assert.equal(spawns(env), 1, 'no new process');
+    assert.deepEqual(reasons(env), []);
+    assert.equal(decisions(env).at(-1), 'continued-user-input');
+    assert.equal(lastInput(env)[0].text, `<system-reminder>\n${big(33_000)}\n</system-reminder>`);
+    assert.deepEqual(lastInput(env)[1], { type: 'text', text: 'two' });
+  } finally { await env.service.close(); }
+});
+
+test('S9: the same on the tool-results path with messages after the results', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Steered.' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user(big(60_000, 'h'))];
+    const first = await step(env, messages);
+    messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'), sys(big(33_000)), user('Actually, stop.'));
+    assert.deepEqual((await step(env, messages)).msg.content, [{ type: 'text', text: 'Steered.' }]);
+    assert.equal(spawns(env), 1, 'no new process');
+    assert.deepEqual(reasons(env), []);
+    assert.equal(decisions(env).at(-1), 'continued-tool-results');
+    assert.equal(lastInput(env)[0].text, `<system-reminder>\n${big(33_000)}\n</system-reminder>`);
+  } finally { await env.service.close(); }
+});
+
+test('S9: a reminder larger than both maxReminderChars and the conversation still starts a new process, and the skip says the sizes', async () => {
+  const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user('hi')];
+    messages.push((await step(env, messages)).msg, sys(big(33_000)), user('two'));
+    assert.deepEqual((await step(env, messages)).msg.content, [{ type: 'text', text: 'b' }]);
+    assert.equal(spawns(env), 2);
+    const [skip, ...more] = named(env.trace(), 'skip');
+    assert.equal(more.length, 0);
+    assert.equal(skip.reason, 'reminder-cap-reached');
+    assert.deepEqual([skip.reminded, skip.reminderChars, skip.allowance], [0, `<system-reminder>\n${big(33_000)}\n</system-reminder>`.length, 32_000]);
+    assert.deepEqual(lastInput(env), [{ type: 'text', text: 'two' }], 'the new process has the prompt, not a reminder');
+  } finally { await env.service.close(); }
+});
+
+test('S9: the same cap on the tool-results path, with the sizes in the skip', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Fresh.' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user('Go')];
+    const first = await step(env, messages);
+    messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'), sys(big(33_000)), user('Actually, stop.'));
+    await step(env, messages);
+    assert.equal(spawns(env), 2);
+    const [skip] = named(env.trace(), 'skip');
+    assert.equal(skip.reason, 'reminder-cap-reached');
+    assert.deepEqual([skip.reminded, skip.allowance], [0, 32_000]);
+    assert.equal(typeof skip.reminderChars, 'number');
+  } finally { await env.service.close(); }
+});
+
+test('S9: reminders accumulate across turns and stop at the allowance, which grows with the conversation', async () => {
+  const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }, { text: 'e' }, { text: 'f' }] }], { settings: () => settings(), maxReminderChars: 10 });
+  try {
+    const messages: Message[] = [user(big(2_000, 'h'))];
+    let last = await step(env, messages);
+    let taken = 0;
+    for (let i = 0; i < 6 && spawns(env) === 1; i++) {
+      messages.push(last.msg, sys(big(700, String(i))), user(`next ${i}`));
+      last = await step(env, messages);
+      if (spawns(env) === 1) taken++;
+    }
+    assert.ok(taken >= 2, `several reminders go in before the allowance is reached (${taken})`);
+    assert.equal(spawns(env), 2);
+    const [skip] = named(env.trace(), 'skip');
+    assert.equal(skip.reason, 'reminder-cap-reached');
+    assert.ok(skip.reminded > 0 && skip.reminded + skip.reminderChars > skip.allowance, 'it stops past the allowance');
+    assert.ok(skip.allowance > 10, 'the allowance is the conversation, not the small cap');
   } finally { await env.service.close(); }
 });
 

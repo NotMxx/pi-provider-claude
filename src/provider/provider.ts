@@ -26,7 +26,9 @@
 // The system prompt is the start of every request, so a warm process keeps the one it started with. A change pi makes
 // later in the conversation (a system message adding instructions, or replacing or removing a named section) goes in
 // with the next user input as one `<system-reminder>` block, as Claude Code itself brings in changing context, so the
-// cached prefix stays valid. Past `maxReminderChars` of reminders, a new process starts from the whole current prompt.
+// cached prefix stays valid. The reminders one process takes stay within the larger of `maxReminderChars` and the size of the
+// conversation a new process would rewrite (a reminder costs its own size once; the new process rewrites the whole
+// conversation under the new prompt); past that, a new process starts from the whole current prompt.
 //
 // pi-ai's request hooks on a process-backed provider: Claude Code builds and sends the HTTP request itself, so
 // `onPayload` is called once per turn with what goes to Claude Code (model, prompt, tools, effort, the resumed history
@@ -79,8 +81,9 @@ export interface ServiceOptions {
   /** How the owner is warned about, and asked to accept, a turn billed to Extra Usage (see `ExtraUsageHooks`). */
   extraUsage?: ExtraUsageHooks;
   /**
-   * The most characters of `<system-reminder>` blocks one warm process is sent for system prompt changes; past it, a new
-   * process starts with the whole current prompt as its baseline (default 32,000).
+   * The most characters of `<system-reminder>` blocks one warm process is sent for system prompt changes, unless the
+   * conversation a new process would rewrite is larger: then that size is the limit. Past it, a new process starts with the
+   * whole current prompt as its baseline (default 32,000).
    */
   maxReminderChars?: number;
 }
@@ -464,6 +467,13 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     observe: { tr: TraceFn; config: Config }) {
     const { tr, config } = observe;
     const skip = (p: Pooled, reason: string, fields: Record<string, unknown> = {}) => tr('skip', { process: idOf(p), reason, ...fields });
+    // What a new process would rewrite in the prompt cache: the conversation as it goes on the wire, measured as the character
+    // length of its JSON once converted to Anthropic messages (cheap, deterministic, counted once and only when a reminder
+    // passes `maxReminderChars`). The system prompt and the tool list are not part of it: they are the same either way.
+    let wire: number | undefined;
+    const allowance = () => Math.max(maxReminderChars, wire ??= JSON.stringify(toAnthropic(conversation)).length);
+    // Whether a process that has taken `reminded` characters of reminders can take `added` more.
+    const within = (reminded: number, added: number) => added === 0 || reminded + added <= maxReminderChars || reminded + added <= allowance();
     // The index of the first message the process saw that is not the conversation's, or -1.
     const firstDiff = (p: Pooled) => p.seen.findIndex((f, i) => i < fps.length && f !== fps[i]);
     for (const p of pool) {
@@ -498,7 +508,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       const results = new Map<string, ToolResult>(answers.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
       const answered = p.awaiting.length > 0 && p.awaiting.every((a) => results.has(a.id));
       const toolReminder = fits && following.length ? systemReminder(system.messages.slice(p.system.length)) : '';
-      const capped = following.length > 0 && p.reminded + toolReminder.length > maxReminderChars;
+      const capped = following.length > 0 && !within(p.reminded, toolReminder.length);
       if (fits && answered && following.every((m) => m?.role === 'user') && !capped) {
         p.busy = true;
         await updateOrRetire(p, want, skip);
@@ -520,7 +530,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       // they go in as one input, in order, as the history conversion merges consecutive user messages.
       // A system prompt change since its last input goes first, as a reminder, while the reminders stay within the cap.
       const reminder = fits ? systemReminder(system.messages.slice(p.system.length)) : '';
-      if (fits && !p.awaiting.length && rest.length && rest.every((m) => m?.role === 'user') && p.reminded + reminder.length <= maxReminderChars) {
+      if (fits && !p.awaiting.length && rest.length && rest.every((m) => m?.role === 'user') && within(p.reminded, reminder.length)) {
         p.busy = true;
         await updateOrRetire(p, want, skip);
         const input = [...(reminder ? [{ type: 'text', text: reminder }] : []), ...(toAnthropic(rest)[0]?.content ?? [])];
@@ -536,8 +546,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       if (p.configKey !== configKey) skip(p, 'config-change', { changed: (['effort', 'maxTokens', 'claudeCodeContext'] as const).filter((k) => p.config[k] !== config[k]) });
       else if (!fits) skip(p, p.system[0] !== system.keys[0] ? 'system-prompt-changed' : 'system-messages-changed');
       else if (p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) skip(p, 'tool-results-missing');
-      else if (!p.awaiting.length && rest.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached');
-      else if (answered && following.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached');
+      else if (!p.awaiting.length && rest.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: reminder.length, allowance: allowance() });
+      else if (answered && following.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: toolReminder.length, allowance: allowance() });
       else skip(p, 'new-input-not-continuable', { roles: rest.map((m) => m?.role) });
       retire(p, 'not-continuable');
     }

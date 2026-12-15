@@ -374,7 +374,7 @@ test('S2: tool results and a user message still start a new process when a setti
     try {
       const messages: Message[] = [user('Go')];
       const first = await step(env, messages);
-      messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'), ...(name === 'reminders past the cap' ? [sys('A long enough reminder.')] : []), user('Actually, stop.'));
+      messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'), ...(name === 'reminders past the cap' ? [sys('x'.repeat(2_000))] : []), user('Actually, stop.'));
       assert.deepEqual((await step(env, messages, change(env))).msg.content, [text('Fresh.')], name);
       assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 2, `${name}: a new process`);
     } finally { await env.service.close(); }
@@ -952,22 +952,24 @@ test('a changed leading system prompt starts a new process with the whole curren
 });
 
 test('reminders past maxReminderChars for one process start a new one with the whole current prompt', async () => {
-  // The first reminder block is 55 characters; the second would pass 60.
+  // The reminders are larger than maxReminderChars, so the allowance is the conversation (one long message, then short ones):
+  // the first block is 536 characters and the second 1,072, within it; the third would be 1,608, past it.
+  const [spanish, brief, metric] = ['Answer in Spanish. ', 'Be brief. ', 'Use metric units. '].map((t) => t.repeat(Math.ceil(500 / t.length)).slice(0, 500));
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }] }], { maxReminderChars: 60 });
   try {
-    const messages: Message[] = [user('one')];
-    messages.push((await step(env, messages)).msg, sys('Answer in Spanish.'), user('two'));
-    messages.push((await step(env, messages)).msg, sys('Be brief.'), user('three'));
-    messages.push((await step(env, messages)).msg, sys('Use metric units.'), user('four'));
+    const messages: Message[] = [user('o'.repeat(1_000))];
+    messages.push((await step(env, messages)).msg, sys(spanish), user('two'));
+    messages.push((await step(env, messages)).msg, sys(brief), user('three'));
+    messages.push((await step(env, messages)).msg, sys(metric), user('four'));
     await step(env, messages);
     const log = env.log();
     assert.equal(log.filter((l) => l.kind === 'spawn').length, 2, 'one new process, then warm again from the new baseline');
     assert.deepEqual(log.filter((l) => l.kind === 'initialize').map((l) => l.system),
-      ['You are pi.', 'You are pi.\n\nAnswer in Spanish.\n\nBe brief.']);
+      ['You are pi.', `You are pi.\n\n${spanish}\n\n${brief}\n\n${metric}`]);
     assert.deepEqual(userInputs(env).slice(1), [
-      [reminder('Answer in Spanish.'), { type: 'text', text: 'two' }],
-      [{ type: 'text', text: 'three' }],
-      [reminder('Use metric units.'), { type: 'text', text: 'four' }],
+      [reminder(spanish), { type: 'text', text: 'two' }],
+      [reminder(brief), { type: 'text', text: 'three' }],
+      [{ type: 'text', text: 'four' }],
     ]);
   } finally { await env.service.close(); }
 });
