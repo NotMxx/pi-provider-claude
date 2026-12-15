@@ -25,6 +25,8 @@
 // though the transcript keeps them.
 // Every request starts with a `system` status `requesting`. A call to a tool the host does not have is also answered by the fake
 // with a `user` event carrying the error `tool_result`, right after the call's `assistant` event, and the turn goes on to the next step.
+// `ghostDelayMs` is how long Claude Code takes, after a response whose calls it answered itself, to make its next request (a loaded machine: it writes its transcript first).
+// `nudgeDelayMs` is the same after an empty response: how long before Claude Code asks again by itself.
 // `startDelayMs` is how long the API takes to start answering: after the request (and its `system` status) and before `message_start`.
 // `diagnostics` goes out on the message as the API reports it (`{ cache_miss_reason: { type } }`), for Claude Code to pass on.
 // `overage` marks the response as drawn from usage credits (Extra Usage) with `isUsingOverage` (a plan window used up);
@@ -203,6 +205,7 @@ async function respond() {
     else out({ type: 'rate_limit_event', rate_limit_info: info });
   }
   if (step.empty) {
+    if (step.nudgeDelayMs) await sleep(step.nudgeDelayMs);
     // Claude Code asks again by itself: its nudge is a synthetic user message, merged into the user message of the next request.
     out({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: NUDGE }] }, isSynthetic: true, parent_tool_use_id: null, session_id: arg('--session-id'), uuid: randomUUID() });
     append({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `<system-reminder>\n${NUDGE}\n</system-reminder>` }] } });
@@ -217,6 +220,7 @@ async function respond() {
   // Like Claude Code: one MCP call at a time, in order, then the model continues on its own.
   for (const c of calls) {
     if (!tools.some((t) => t.name === c.name)) {
+      if (step.ghostDelayMs) await sleep(step.ghostDelayMs);
       // Claude Code answers a call to a tool it does not have by itself, without asking the host.
       log({ kind: 'mcp-skipped', name: c.name, args: c.args });
       append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, is_error: true, content: `<tool_use_error>Error: No such tool available: mcp__pi__${c.name}</tool_use_error>` }] } });

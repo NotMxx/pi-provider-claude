@@ -211,7 +211,9 @@ type Config = { effort: boolean; maxTokens?: number; claudeCodeContext: boolean 
 /**
  * How long a turn waits after its message ends for Claude Code's billing report, which follows the message within a
  * millisecond (2.1.346). A turn that ends with a result stops waiting there; one that calls pi's tools has nothing else
- * coming (Claude Code asked for the tools before the message ended and waits for pi), so it waits this long.
+ * coming (Claude Code asked for the tools before the message ended and waits for pi), so it waits this long. A response
+ * that shows nothing, or whose calls Claude Code answered itself, is followed by another request or a result, so it is
+ * waited for without this limit (a loaded machine takes longer than it).
  */
 const BILLING_WAIT_MS = 100;
 /** The model Claude Code names on the messages it writes itself, with no request to the API. */
@@ -714,6 +716,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     };
     // The calls of the response that is streaming, which pi does not run if Claude Code answered them itself.
     let calls: ToolCall[] = [];
+    // The calls Claude Code answered itself (a tool pi does not have): it reports each one's result before the message ends.
+    const selfAnswered = new Set<string>();
     // Whether the response that is streaming shows anything: text or a tool call (thinking alone shows nothing; Claude Code
     // 2.1.346 nudges once after it and then ends the turn with an empty successful result). One that shows nothing ends the
     // turn as an error (see the end of the response), and `followUps` counts the times Claude Code went on by itself.
@@ -749,15 +753,20 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
      * with that response, whenever it comes, and only the last response of the turn is pi's.
      */
     const settle = async (): Promise<boolean> => {
-      const wait = AbortSignal.timeout(BILLING_WAIT_MS);
+      // A response whose calls Claude Code all answered itself, or that showed nothing, is followed by another request of its
+      // own or by the turn's `result`, whenever Claude Code gets to it (a loaded machine can take longer than the billing
+      // report does): there is nothing to cut the wait short for. Any other response waits only for the billing report.
+      const unbounded = calls.length > 0 ? calls.every((c) => selfAnswered.has(c.id)) : !shown;
+      const wait = unbounded ? undefined : AbortSignal.timeout(BILLING_WAIT_MS);
       let continues = false;
       for (;;) {
         let e: any;
         try {
-          e = await proc.next(signal ? AbortSignal.any([signal, wait]) : wait);
+          const stop = [signal, wait].filter((s): s is AbortSignal => s !== undefined);
+          e = await proc.next(stop.length > 1 ? AbortSignal.any(stop) : stop[0]);
         } catch (error) {
           // Only the end of the wait ends it quietly.
-          if (signal?.aborted || !wait.aborted) throw error;
+          if (signal?.aborted || !wait?.aborted) throw error;
           break;
         }
         if (e === undefined || e.type === 'exit') break;
@@ -801,6 +810,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         // an answer of the API: nothing of it goes into the turn.
         if (e.type === 'assistant' && e.message?.model === SYNTHETIC_MODEL) synthetic = true;
         noteEntry(e);
+        if (e.type === 'user' && !e.parent_tool_use_id && Array.isArray(e.message?.content)) {
+          for (const b of e.message.content) if (b?.type === 'tool_result' && typeof b.tool_use_id === 'string') selfAnswered.add(b.tool_use_id);
+        }
         // A successful result here is not the end of a response (those end at message_stop, and their result is read
         // after it): Claude Code answered with a message of its own and made no request, so nothing else is coming. A
         // result that is late for the turn before has no synthetic message and a turn behind it.

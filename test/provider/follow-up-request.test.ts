@@ -86,6 +86,16 @@ test('A: an empty reply that Claude Code asks again by itself: pi gets the secon
   } finally { await env.service.close(); }
 });
 
+test('A: Claude Code slow to ask again after an empty reply (a loaded machine): the turn still waits for its second response', async () => {
+  const env = setup([{ steps: [{ empty: true, nudgeDelayMs: 400 }, { text: 'The real answer.' }] }]);
+  try {
+    const r = await step(env, [user('Hello')]);
+    assert.equal(r.msg.stopReason, 'stop', r.msg.errorMessage);
+    assert.deepEqual(r.msg.content, [text('The real answer.')]);
+    assert.equal(requests(env).length, 2);
+  } finally { await env.service.close(); }
+});
+
 test('A: the turn\'s usage counts both requests', async () => {
   const env = setup([{ steps: [{ empty: true, usage: { input_tokens: 7, cache_read_input_tokens: 100, cache_creation_input_tokens: 5 } },
     { text: 'The real answer.', usage: { input_tokens: 3, output_tokens: 9, cache_read_input_tokens: 200, cache_creation_input_tokens: 11 } }] }]);
@@ -231,6 +241,19 @@ test('B: an answer that is only a call to a tool pi lacks: pi gets just the foll
     assert.deepEqual(r.msg.content, [text('After.')]);
     assert.deepEqual([r.msg.usage.input, r.msg.usage.output], [9, 14]);
   } finally { await env.service.close(); }
+});
+
+test('B: Claude Code slow to make its next request after answering the calls itself (a loaded machine): the calls are still not pi\'s, and the turn goes on to the follow-up', async () => {
+  for (const delay of [250, 1200]) {
+    const env = setup([{ steps: [{ text: 'Checking.', toolCalls: [ghost, { name: 'Other', args: {} }], ghostDelayMs: delay }, { text: 'After.' }] }]);
+    try {
+      const r = await step(env, [user('Hello')]);
+      assert.equal(r.msg.stopReason, 'stop', `${delay} ms: ${r.msg.errorMessage}`);
+      assert.deepEqual(r.msg.content, [text('Checking.'), text('After.')], `${delay} ms`);
+      assert.deepEqual(r.kinds.filter((k) => k === 'start' || k === 'done'), ['start', 'done']);
+      assert.equal(requests(env).length, 2);
+    } finally { await env.service.close(); }
+  }
 });
 
 test('B: the follow-up calls a tool pi has: pi gets that call, and its result continues the same process', async () => {
