@@ -85,6 +85,7 @@ const REASONS: Record<string, string> = {
   'conversation-changed': 'the conversation changed after its last answer',
   'tool-call': 'the model called a tool instead of writing the summary',
   empty: 'the summary was empty',
+  'extra-usage': 'the summary would be billed to Extra Usage, which is not asked while you are away',
 };
 
 /**

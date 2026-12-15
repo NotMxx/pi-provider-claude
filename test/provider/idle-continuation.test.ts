@@ -10,7 +10,7 @@ import { after, test as nodeTest } from 'node:test';
 import { normalizeContext, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { dataPaths, PROVIDER_ID } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
-import { ContinuationError, openClaudeService, WARM_IDLE_MS } from '../../src/provider/provider.ts';
+import { ContinuationError, openClaudeService, WARM_IDLE_MS, type ExtraUsageHooks } from '../../src/provider/provider.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
@@ -23,13 +23,13 @@ const ASK = 'SUMMARIZE-NOW: reply only with the summary. Do not call tools.';
 const HAIKU = claudeModel('claude-haiku-5-5')!;
 const SONNET = claudeModel('claude-sonnet-5-5')!;
 
-function setup(script: unknown[]) {
+function setup(script: unknown[], options: { settings?: () => ClaudeSettings; extraUsage?: ExtraUsageHooks } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ppc-idle-'));
   roots.push(root);
   const paths = dataPaths(join(root, 'data'));
   mkdirSync(paths.configDir, { recursive: true });
   writeFileSync(join(paths.configDir, 'script.json'), JSON.stringify(script));
-  const service = openClaudeService({ paths, binary: async () => FAKE, settings: () => SETTINGS });
+  const service = openClaudeService({ paths, binary: async () => FAKE, settings: options.settings ?? (() => SETTINGS), ...(options.extraUsage ? { extraUsage: options.extraUsage } : {}) });
   const logFile = join(paths.configDir, 'log.jsonl');
   const log = (): any[] => existsSync(logFile) ? readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
   const traceFile = join(paths.data, 'trace', 's1.jsonl');
@@ -206,4 +206,125 @@ test('closing the service forgets the records', async () => {
   await env.service.close();
   assert.equal(env.service.lastEnd('s1'), undefined);
   await assert.rejects(env.service.continueConversation('s1', ASK), (e: unknown) => e instanceof ContinuationError && e.reason === 'no-context');
+});
+
+test('with idle compaction off nothing of the conversation is recorded (and what was recorded is dropped); on, the default records it', async () => {
+  for (const [name, idleCompaction] of [['off', 'off'], ['default', undefined], ['200k', '200k']] as const) {
+    const settings: ClaudeSettings = { ...SETTINGS, ...(idleCompaction ? { idleCompaction } : {}) };
+    const env = setup([{ steps: [{ text: 'one' }, { text: 'two' }] }], { settings: () => settings });
+    try {
+      const first = await step(env, [user('hello')]);
+      assert.equal(first.stopReason, 'stop');
+      if (idleCompaction === 'off') {
+        assert.equal(env.service.lastEnd('s1'), undefined, name);
+        await assert.rejects(env.service.continueConversation('s1', ASK), (e: unknown) => e instanceof ContinuationError && e.reason === 'no-context');
+      } else {
+        assert.equal(env.service.lastEnd('s1')?.timestamp, first.timestamp, name);
+      }
+    } finally { await env.service.close(); }
+  }
+  // Turned off after a turn was recorded: the next turn drops the entry.
+  let current: ClaudeSettings = SETTINGS;
+  const env = setup([{ steps: [{ text: 'one' }, { text: 'two' }] }], { settings: () => current });
+  try {
+    const messages: Message[] = [user('hello')];
+    messages.push(await step(env, messages), user('again'));
+    assert.ok(env.service.lastEnd('s1'));
+    current = { ...SETTINGS, idleCompaction: 'off' };
+    assert.equal((await step(env, messages)).stopReason, 'stop');
+    assert.equal(env.service.lastEnd('s1'), undefined, 'turned off: the recorded conversation is dropped');
+  } finally { await env.service.close(); }
+});
+
+// The summary turn is a side turn: it never shows the Extra Usage dialog. Strict and allow are as for any turn.
+const hooks = () => {
+  const asked: string[] = [];
+  const warned: string[] = [];
+  const extra: ExtraUsageHooks = { allowed: new Set(), declined: new Set(), blocked: new Map(), ask: async (s) => { asked.push(s); return true; }, warn: (t) => warned.push(t) };
+  return { asked, warned, extra };
+};
+const askSettings: ClaudeSettings = { ...SETTINGS, extraUsage: 'ask' };
+
+test('a summary turn billed to Extra Usage in ask mode is not asked about: it fails with reason extra-usage, the session is not declined, and a normal turn still asks', async () => {
+  const h = hooks();
+  const env = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { overageInUse: true, text: 'SUMMARY' }, { overageInUse: true, text: 'three' }] }], { settings: () => askSettings, extraUsage: h.extra });
+  try {
+    const messages = await converse(env);
+    const end = env.service.lastEnd('s1');
+    await assert.rejects(env.service.continueConversation('s1', ASK), (e: unknown) => e instanceof ContinuationError && e.reason === 'extra-usage' && /Extra Usage/.test(e.message));
+    assert.deepEqual(h.asked, [], 'no dialog');
+    assert.equal(h.extra.declined!.has('s1'), false, 'the session is not marked declined');
+    assert.equal(h.extra.allowed!.has('s1'), false);
+    assert.deepEqual(h.warned, []);
+    assert.deepEqual(env.service.lastEnd('s1'), end, 'the conversation is as it was');
+    // A normal turn of the same session still asks (and a yes allows it).
+    messages.push(user('third'));
+    const reply = await step(env, messages);
+    assert.equal(reply.stopReason, 'stop');
+    assert.equal(h.asked.length, 1);
+    assert.ok(h.extra.allowed!.has('s1'));
+  } finally { await env.service.close(); }
+});
+
+test('a summary turn in ask mode with the session already allowed goes on (warned, not asked); allow mode warns; strict stops it', async () => {
+  const allowedHooks = hooks();
+  allowedHooks.extra.allowed!.add('s1');
+  const env = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { overageInUse: true, text: 'SUMMARY' }] }], { settings: () => askSettings, extraUsage: allowedHooks.extra });
+  try {
+    await converse(env);
+    assert.equal((await env.service.continueConversation('s1', ASK)).text, 'SUMMARY');
+    assert.deepEqual(allowedHooks.asked, []);
+    assert.equal(allowedHooks.warned.length, 1);
+  } finally { await env.service.close(); }
+
+  const allow = hooks();
+  const envAllow = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { overageInUse: true, text: 'SUMMARY' }] }], { settings: () => ({ ...SETTINGS, extraUsage: 'allow' }), extraUsage: allow.extra });
+  try {
+    await converse(envAllow);
+    assert.equal((await envAllow.service.continueConversation('s1', ASK)).text, 'SUMMARY');
+    assert.equal(allow.warned.length, 1);
+  } finally { await envAllow.service.close(); }
+
+  const strict = hooks();
+  const envStrict = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { overageInUse: true, text: 'SUMMARY' }] }], { settings: () => SETTINGS, extraUsage: strict.extra });
+  try {
+    await converse(envStrict);
+    await assert.rejects(envStrict.service.continueConversation('s1', ASK), (e: unknown) => e instanceof ContinuationError && e.reason === 'error' && /extra usage: strict/.test(e.message));
+    assert.ok(strict.extra.blocked!.has('s1'));
+  } finally { await envStrict.service.close(); }
+});
+
+test('a session that declined Extra Usage: the summary turn stops before anything is sent, with reason extra-usage, and asks nothing', async () => {
+  const h = hooks();
+  h.extra.declined!.add('s1');
+  const env = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { text: 'never' }] }], { settings: () => askSettings, extraUsage: h.extra });
+  try {
+    // The conversation turns went before the decline.
+    h.extra.declined!.delete('s1');
+    await converse(env);
+    h.extra.declined!.add('s1');
+    const sent = userInputs(env).length;
+    await assert.rejects(env.service.continueConversation('s1', ASK), (e: unknown) => e instanceof ContinuationError && e.reason === 'extra-usage');
+    assert.equal(userInputs(env).length, sent, 'nothing was sent');
+    assert.deepEqual(h.asked, []);
+  } finally { await env.service.close(); }
+});
+
+test('a billing report that came after the last answer is not asked about by the summary turn: it stops, the warm process stays, and the next normal turn asks', async () => {
+  const h = hooks();
+  const env = setup([{ steps: [{ text: 'one' }, { overageInUse: true, billingDelayMs: 300, text: 'two' }, { text: 'never' }, { overageInUse: true, text: 'three' }] }], { settings: () => askSettings, extraUsage: h.extra });
+  try {
+    const messages = await converse(env);
+    await until('the late report was sent', () => env.log().some((l) => l.kind === 'late-billing'));
+    await new Promise((r) => setTimeout(r, 50));
+    const sent = userInputs(env).length;
+    await assert.rejects(env.service.continueConversation('s1', ASK), (e: unknown) => e instanceof ContinuationError && e.reason === 'extra-usage');
+    assert.deepEqual(h.asked, []);
+    assert.equal(h.extra.declined!.has('s1'), false);
+    assert.equal(userInputs(env).length, sent, 'nothing was sent');
+    assert.equal(spawns(env).length, 1, 'the warm process was kept');
+    messages.push(user('third'));
+    assert.equal((await step(env, messages)).stopReason, 'stop');
+    assert.equal(h.asked.length, 1, 'the owner is asked at their own turn');
+  } finally { await env.service.close(); }
 });

@@ -12,9 +12,13 @@ import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../
 import { createExtension } from '../src/extension.ts';
 import { endsWithAnswer, IDLE_COMPACTION_DELAY_MS, IDLE_COMPACTION_LEAD_MS, SUMMARY_REQUEST } from '../src/idle-compaction.ts';
 import { WARM_IDLE_MS } from '../src/provider/provider.ts';
+import { openTrace } from '../src/trace.ts';
 import { writeClaudeSettings, type IdleCompaction } from '../src/settings.ts';
 import { scratch } from './fixtures/scratch.ts';
 
+// These tests may run inside a Gentle Shell subagent, which marks its process with this variable: the extension would
+// then never compact, whatever the test sets up. The test that needs it sets it itself.
+delete process.env.GENTLE_PI_AGENTS_CHILD;
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-claude.mjs');
 const DELAY = 40;
@@ -51,14 +55,14 @@ interface World {
   trace(): any[];
 }
 
-function setup(script: unknown[], options: { idle?: IdleCompaction; trace?: boolean; delayMs?: number } = {}): World {
+function setup(script: unknown[], options: { idle?: IdleCompaction; trace?: boolean; delayMs?: number; openTrace?: typeof openTrace; extraUsage?: 'ask' | 'strict' | 'allow' } = {}): World {
   const paths = dataPaths(join(scratch('ppc-idle-ext-'), 'data'));
   mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
   writeFileSync(binaryPath(paths), `#!/bin/sh\nif [ "$1" = --version ]; then echo "${CLAUDE_CODE_VERSION} (Claude Code)"; exit 0; fi\nexec "${process.execPath}" "${FAKE}" "$@"\n`, { mode: 0o700 });
   mkdirSync(paths.configDir, { recursive: true });
   writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
   writeFileSync(join(paths.configDir, 'script.json'), JSON.stringify(script));
-  writeClaudeSettings(paths.data, { claudeCodeContext: false, extraUsage: 'strict', trace: options.trace ?? true, idleCompaction: options.idle ?? '200k' });
+  writeClaudeSettings(paths.data, { claudeCodeContext: false, extraUsage: options.extraUsage ?? 'strict', trace: options.trace ?? true, idleCompaction: options.idle ?? '200k' });
 
   const providers: Provider[] = [];
   const handlers = new Map<string, ((event: any, ctx: any) => unknown)[]>();
@@ -102,7 +106,7 @@ function setup(script: unknown[], options: { idle?: IdleCompaction; trace?: bool
     setActiveTools: () => {},
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
-  createExtension({ paths, gentleConfigHome: null, idleCompactionDelayMs: options.delayMs ?? DELAY })(pi);
+  createExtension({ paths, gentleConfigHome: null, idleCompactionDelayMs: options.delayMs ?? DELAY, ...(options.openTrace ? { openTrace: options.openTrace } : {}) })(pi);
   const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   const logFile = join(paths.configDir, 'log.jsonl');
   const traceFile = join(paths.traceDir, `${SESSION}.jsonl`);
@@ -173,6 +177,17 @@ test('S1+S2: idle with a long conversation, the summary is asked as a continuati
   assert.equal(w.compactions.length, 1, 'once: nothing reschedules it until the next run ends');
   await sleep(DELAY * 3);
   assert.equal(w.compactions.length, 1);
+});
+
+test('one trace writer: the extension opens the trace once, and the turns and the idle compaction event go through it', async () => {
+  let opened = 0;
+  const w = setup(SCRIPT, { openTrace: (...args) => { opened++; return openTrace(...args); } });
+  await w.turn('hello');
+  await w.turn('second');
+  await until('the idle compaction', () => w.appended.length === 1);
+  assert.equal(opened, 1);
+  const events = w.trace().map((e) => e.event);
+  assert.ok(events.includes('turn') && events.includes('idle-compaction'), 'both kinds of event are in the session\'s trace');
 });
 
 test('S1: it does not fire below the threshold, and the values of the setting are the thresholds', async () => {
@@ -276,6 +291,19 @@ test('S2: a summary turn that calls a tool cancels the compaction: nothing falls
   await sleep(DELAY * 3);
   assert.equal(w.compactions.length, 1, 'it does not try again until the conversation goes on');
   assert.equal(w.trace().filter((e) => e.event === 'idle-compaction').length, 1, 'once, though pi\'s own error followed');
+});
+
+test('S2: a summary billed to Extra Usage in ask mode cancels the compaction without asking: the owner is told why, the dialog never shows, and the trace says so', async () => {
+  const w = setup([{ steps: [{ text: 'one' }, { overageInUse: true, text: 'SUMMARY' }] }], { extraUsage: 'ask' });
+  const asked: string[] = [];
+  w.ctx.ui.confirm = async (title: string) => { asked.push(title); return true; };
+  await w.turn('hello');
+  await until('the cancel', () => w.notices.length === 1);
+  assert.deepEqual([w.appended.length, w.defaults.length], [0, 0]);
+  assert.deepEqual(asked, [], 'no Extra Usage dialog');
+  assert.deepEqual(w.notices[0], ['Idle compaction skipped: the summary would be billed to Extra Usage, which is not asked while you are away. The conversation is as it was; pi\'s own compaction still applies when it needs it.', 'warning']);
+  const [event] = w.trace().filter((e) => e.event === 'idle-compaction');
+  assert.deepEqual([event.outcome, event.reason], ['cancelled', 'extra-usage']);
 });
 
 test('S2: a summary turn that fails or is empty cancels the compaction with its reason', async () => {
