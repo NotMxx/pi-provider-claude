@@ -787,8 +787,11 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
             shown = false;
             continue;
           }
-          // Nothing was said and nothing was called, in the last response (its retry included): pi would show a blank answer.
-          if (!shown) throw new Error(`Claude Code's answer was empty: no text and no tool calls${followUps ? ', even after Claude Code asked again' : ''}`);
+          // Nothing was said and nothing was called in the turn (text an earlier response showed before calls Claude Code
+          // answered itself stays, and is the answer): pi would show a blank answer.
+          const visible = shown || output.content.some((b) => b.type === 'text' && b.text.length > 0);
+          if (!visible && raw === 'max_tokens') throw new Error('Claude Code\'s answer reached the output limit before it showed any text or tool call (raise the max tokens, or lower the thinking effort)');
+          if (!visible) throw new Error(`Claude Code's answer was empty: no text and no tool calls${followUps ? ', even after Claude Code asked again' : ''}`);
           output.stopReason = raw === 'tool_use' ? 'toolUse' : raw === 'max_tokens' ? 'length' : 'stop';
           return;
         }

@@ -119,6 +119,28 @@ test('S1: an empty response after calls Claude Code answered itself is that erro
   } finally { await env.service.close(); }
 });
 
+// T4 (S5, S6: review advisories R3-001, R4-001).
+test('S5: a last response cut by the output limit with nothing shown is an error naming the limit', async () => {
+  for (const first of [{ stop: 'max_tokens' }, { stop: 'max_tokens', thinking: { text: 'Hmm.', signature: 'sig' } }]) {
+    const env = setup([{ steps: [first] }]);
+    try {
+      const r = await step(env, [user('Hello')]);
+      assert.equal(r.msg.stopReason, 'error');
+      assert.match(r.msg.errorMessage ?? '', /output limit/);
+      assert.doesNotMatch(r.msg.errorMessage ?? '', /answer was empty/);
+    } finally { await env.service.close(); }
+  }
+});
+
+test('S6: text shown before calls Claude Code answered itself is the answer when the follow-up is empty', async () => {
+  const env = setup([{ steps: [{ text: 'Let me check.', toolCalls: [ghost] }, {}] }]);
+  try {
+    const r = await step(env, [user('Hello')]);
+    assert.equal(r.msg.stopReason, 'stop', r.msg.errorMessage);
+    assert.deepEqual(r.msg.content.filter((b: any) => b.type !== 'thinking'), [text('Let me check.')]);
+  } finally { await env.service.close(); }
+});
+
 test('S1: Claude Code going on by itself is capped: past the cap the turn is an error and no further request is awaited', async () => {
   const env = setup([{ steps: [...Array.from({ length: MAX_FOLLOW_UPS + 4 }, () => ({ empty: true })), { text: 'Too late.' }] }]);
   try {
