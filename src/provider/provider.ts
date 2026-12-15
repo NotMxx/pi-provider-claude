@@ -8,8 +8,8 @@
 // A new process for a conversation that has tools resumes Claude Code's own transcript of it when one is kept (see
 // context.ts): `--resume <session> --fork-session --resume-session-at <last answer pi's history shares with it>`, and only
 // what comes after that answer goes in live, so its first request starts with the last request of the process before it and
-// the prompt cache is read. Without a usable transcript (none kept, a history that left it, another model, a resume Claude
-// Code refuses) the conversation goes in as a rebuilt session file, as it did before.
+// the prompt cache is read. Without a usable transcript (none kept, a history that left it, thinking switched, a resume
+// Claude Code refuses; a model switch resumes natively) the conversation goes in as a rebuilt session file, as it did before.
 //
 // One turn can hold several requests that pi did not make: Claude Code asks again by itself after an empty reply from the API
 // (a nudge it adds to the conversation), and goes on to a new response after calls it answered itself (to a tool pi does not

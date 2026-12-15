@@ -193,12 +193,13 @@ export function keepTranscript(dir: string, key: string, saved: SavedTranscript,
 /**
  * The newest answer of the transcript kept for `key` that is a leading part of the conversation `fingerprints` (with
  * something after it), or the reason there is none: nothing kept (or kept more than an hour ago, or an index that is not
- * what this code writes: whatever it holds, this never throws), another model or thinking switched on or off (the
- * signatures and the cache belong to the model), Claude Code's context switched on or off (the transcript holds what the
+ * what this code writes: whatever it holds, this never throws), thinking switched on or off (the signatures belong to
+ * the setting; another model alone does resume, as Claude Code's own /model does: its API accepts the signatures and
+ * the return reads the first model's cache), Claude Code's context switched on or off (the transcript holds what the
  * context added, the account's email among it, which must not reach a model that was not meant to see it), or a history
  * that has left it.
  */
-export function inspectTranscript(dir: string, key: string, model: string, thinking: boolean, claudeCodeContext: boolean, fingerprints: string[], now = Date.now()):
+export function inspectTranscript(dir: string, key: string, _model: string, thinking: boolean, claudeCodeContext: boolean, fingerprints: string[], now = Date.now()):
   { saved: SavedTranscript; mark: Mark } | { miss: NativeMiss } {
   const base = baseOf(dir, key);
   try {
@@ -207,7 +208,8 @@ export function inspectTranscript(dir: string, key: string, model: string, think
     statSync(`${base}.jsonl`);
     if (typeof saved !== 'object' || saved === null || typeof saved.session !== 'string' || !UUID.test(saved.session)
       || typeof saved.folder !== 'string' || !FOLDER.test(saved.folder) || !Array.isArray(saved.marks) || !saved.marks.every(isMark)) return { miss: 'none-saved' };
-    if (saved.model !== model || saved.thinking !== thinking) return { miss: 'other-model' };
+    // Not the model: the signatures of one model's thinking were accepted by another in a real-API spike, and a return to the first reads its cache.
+    if (saved.thinking !== thinking) return { miss: 'other-model' };
     if (saved.context !== claudeCodeContext) return { miss: 'context-changed' };
     for (const mark of [...saved.marks].sort((a, b) => b.messages - a.messages)) {
       if (mark.messages < fingerprints.length && digest(fingerprints.slice(0, mark.messages)) === mark.prefix) return { saved, mark };
