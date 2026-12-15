@@ -1,0 +1,347 @@
+# The daily canary of pi. pi is chosen by the user and runs the extension in-process, so it is tested, never pinned for
+# users: each day the newest pi on npm (the `latest` dist-tag of @earendil-works/pi-coding-agent) is compared with the
+# newest one CI tests (the `newest` line of ci.yml's pi matrix, and the README's sentence about it; scripts/pin-pi.ts).
+# When it is newer, a read-only job runs the typecheck, the tests and the e2e in a real pi against it. If it passes, a
+# GitHub App (the one of claude-code-update.yml: CLAUDE_CODE_UPDATE_APP_ID / CLAUDE_CODE_UPDATE_APP_KEY) pushes the
+# branch pi/<version>, opens the PR (or updates the open one for that branch) that moves "newest" to it, and turns on
+# auto-merge; ci.yml then runs on the PR with `pi (newest)` on the new pi, and GitHub merges it only once the checks
+# main requires (a ruleset) pass. Before any push the run checks that main has such a rule, and fails without one:
+# auto-merge alone would merge at once. If it fails, one issue per version and reason is opened (label pi-update); the
+# open pi-update issues are closed by the PR's `Closes #n` when it merges. Nothing is ever pushed to main, and the
+# default token is never used to push. Run it by hand (a version, or none for the latest) to test a given release; the
+# same entry point serves anything that dispatches it later.
+# Changing ci.yml needs the App's `Workflows` permission, which claude-code-update's token does not ask for: see "pi
+# updates" in the README.
+#
+# resolve and canary hold read-only tokens, and the canary has no secret: it runs the new pi's code. The App token
+# exists only after the canary passed, and is passed through env, never into a script. The pull request body is
+# written here from the version scripts/pin-pi.ts validated (X.Y.Z), with no text from outside.
+name: pi-update
+
+on:
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'A pi release (X.Y.Z), or latest (default). Never older than the newest tested.'
+        required: false
+        default: latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pi-update
+  cancel-in-progress: false
+
+jobs:
+  # What there is to test: { from, to, changed }. It writes nothing that outlives the job (the rewrite is on the
+  # runner's scratch checkout, only to learn whether there is a newer pi).
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.resolve.outputs.changed }}
+      from: ${{ steps.resolve.outputs.from }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: resolve
+        env:
+          WANTED: ${{ inputs.version || 'latest' }}
+        run: |
+          if ! result=$(node scripts/pin-pi.ts "$WANTED"); then
+            echo "::error::$(node -p "JSON.parse(process.argv[1]).message" "$result" 2>/dev/null || echo 'scripts/pin-pi.ts failed')"
+            exit 1
+          fi
+          echo "$result"
+          changed=$(node -p "JSON.parse(process.argv[1]).changed" "$result")
+          from=$(node -p "JSON.parse(process.argv[1]).from" "$result")
+          version=$(node -p "JSON.parse(process.argv[1]).to" "$result")
+          # pin-pi.ts only prints releases (X.Y.Z); anything else must not travel on as a version.
+          case "$from $version" in [0-9]*.[0-9]*.[0-9]*\ [0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Unexpected versions: $from $version"; exit 1 ;; esac
+          { echo "changed=$changed"; echo "from=$from"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+          if [ "$changed" = true ]; then
+            echo "pi $from → $version: a newer pi than the newest tested, to be tested." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Nothing to test: pi $version is not newer than the newest tested ($from)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # The extension against the new pi: typecheck on its types, the tests, and a real pi running a turn with a tool call.
+  # No secret, read-only token: the new pi is third-party code. A step that fails does not hide the others, so the issue
+  # can say everything that broke; a failure before them (npm, the install of the new pi) is a run that could not
+  # check, not a broken extension.
+  canary:
+    needs: resolve
+    if: needs.resolve.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      broken: ${{ steps.verdict.outputs.broken }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
+      - run: npm ci --no-audit --no-fund
+      # Both packages at the new version, over the dev ones and not saved: the types, the tests and pi itself all see it.
+      - id: install
+        env:
+          PI_VERSION: ${{ needs.resolve.outputs.version }}
+        run: npm install --no-save --no-audit --no-fund "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-ai@$PI_VERSION" # zizmor: ignore[adhoc-packages] the exact pi version under test
+      # Gates like any other check: a new pi whose types no longer fit the extension's code is a break to fix before
+      # "newest" moves, and ci.yml's own typecheck would fail the same way on the PR.
+      - id: typecheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run typecheck
+      - id: tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm test
+      - id: e2e
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: PI_CLI="$PWD/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" node --test test/e2e/pi.test.ts
+      # Which of the three failed, for the issue; empty when none did (or the run could not get that far).
+      - id: verdict
+        if: ${{ !cancelled() }}
+        env:
+          TYPECHECK: ${{ steps.typecheck.outcome }}
+          TESTS: ${{ steps.tests.outcome }}
+          E2E: ${{ steps.e2e.outcome }}
+        run: |
+          broken=""
+          [ "$TYPECHECK" = failure ] && broken="typecheck"
+          [ "$TESTS" = failure ] && broken="${broken:+$broken, }tests"
+          [ "$E2E" = failure ] && broken="${broken:+$broken, }e2e in a real pi"
+          echo "broken=$broken" >> "$GITHUB_OUTPUT"
+
+  # The tested pi lands as the newest tested one, through a pull request. The App is what lets ci.yml run on the PR, and
+  # its `Workflows` permission what lets it change ci.yml; without them the run fails here and the report job opens the
+  # issue.
+  pr:
+    needs: [resolve, canary]
+    if: needs.resolve.outputs.changed == 'true' && needs.canary.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Read only: the numbers of the open pi-update issues, which the PR closes when it merges.
+      issues: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if closes=$(gh issue list --label pi-update --state open --limit 100 --json number --jq '[.[].number] | join(",")'); then
+            echo "closes=$closes" >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Could not list the open pi-update issues; the PR will not close them.'
+          fi
+      # The tested version itself, not `latest` again: a pi released since the canary ran has not been tested.
+      - id: pin
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          if ! result=$(node scripts/pin-pi.ts "$VERSION"); then
+            echo "::error::Could not write pi $VERSION as the newest tested pi"
+            exit 1
+          fi
+          echo "$result"
+          if [ "$(node -p "JSON.parse(process.argv[1]).changed" "$result")" != true ]; then
+            echo "::notice::pi $VERSION is already the newest tested on main; nothing to land."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          APP_ID: ${{ vars.CLAUDE_CODE_UPDATE_APP_ID }}
+          APP_KEY: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
+        run: |
+          if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
+            echo "::error::The canary passed but the change cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of the README's Claude Code updates section, with the Workflows permission added: see pi updates). The workflow never pushes to main or uses the default token for this."
+            exit 1
+          fi
+      # The pull request body: what passed, and where to read the release notes. Only the version, checked to be X.Y.Z, and
+      # the issue numbers (digits only, checked) go in; nothing from the release is copied.
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          FROM: ${{ needs.resolve.outputs.from }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          CLOSES: ${{ steps.issues.outputs.closes }}
+        run: |
+          case "$FROM $VERSION" in [0-9]*.[0-9]*.[0-9]*\ [0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Unexpected versions: $FROM $VERSION"; exit 1 ;; esac
+          case "$CLOSES" in *[!0-9,]*) echo "::error::Unexpected issue numbers"; exit 1 ;; esac
+          {
+            echo "Moves the newest tested pi from $FROM to $VERSION, written by the pi-update workflow after these checks passed with \`@earendil-works/pi-coding-agent\` and \`@earendil-works/pi-ai\` $VERSION installed over the dev ones:"
+            echo
+            echo '- `npm run typecheck`'
+            echo '- `npm test`'
+            echo '- `test/e2e/pi.test.ts`: a real pi loads the extension, lists its models and runs a turn with a tool call'
+            echo
+            echo "Release notes: https://github.com/earendil-works/pi/releases/tag/v$VERSION (not copied here)."
+            echo
+            echo 'Only the `newest` line of the pi matrix in `.github/workflows/ci.yml` and the README sentence about the newest tested pi change. The checks of `ci.yml` run on this pull request, `pi (newest)` on the new pi; it merges itself only when the checks `main` requires pass.'
+            if [ -n "$CLOSES" ]; then
+              echo
+              for n in ${CLOSES//,/ }; do echo "Closes #$n"; done
+            fi
+          } > "$RUNNER_TEMP/pr-body.md"
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "pi/$VERSION"
+          git commit -am "ci: test pi $VERSION as the newest pi" -m "Moved by the pi-update workflow after the typecheck, the tests and the e2e in a real pi passed on pi $VERSION."
+      - if: steps.pin.outputs.changed == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.CLAUDE_CODE_UPDATE_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          # GitHub refuses a push that changes .github/workflows/ci.yml from an App without this.
+          permission-workflows: write
+      # Fail closed: `gh pr merge --auto` merges at once when main requires no checks, so the change could land before
+      # ci.yml ran if the ruleset is missing. Nothing is pushed, opened or merged unless main has a required_status_checks
+      # rule.
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! required=$(gh api "repos/$GH_REPO/rules/branches/main" --jq '[.[] | select(.type == "required_status_checks" and ((.parameters.required_status_checks // []) | length > 0))] | length'); then
+            echo "::error::Could not read the rules of branch main, so the change is not opened: it must not merge without required checks."
+            exit 1
+          fi
+          if [ "${required:-0}" -lt 1 ]; then
+            echo "::error::Branch main has no required status checks rule: the change is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in the README's Claude Code updates section."
+            exit 1
+          fi
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          branch="pi/$VERSION"
+          case "$branch" in pi/[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Unexpected branch $branch"; exit 1 ;; esac
+          # The token reaches git through its environment (not the command line or the remote URL), and stays masked.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$SERVER/.extraheader" GIT_CONFIG_VALUE_0="Authorization: basic $auth"
+          # The branch belongs to this workflow: a retry replaces it. Only this branch is ever pushed, never main.
+          git push --force origin "refs/heads/$branch:refs/heads/$branch"
+          title="ci: test pi $VERSION as the newest pi"
+          number=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            # The branch was just pushed; the open PR for it only gets the new description.
+            gh pr edit "$number" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
+          # Merges itself, with a merge commit, once the checks main requires pass on the PR.
+          gh pr merge "$branch" --auto --merge
+          echo "pi $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
+      # Older ones (pi/* branches of this repository) are superseded by the one just opened: close them and delete their
+      # branches. Housekeeping only: a failure here warns and never fails the run or the change.
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          branch="pi/$VERSION"
+          if ! current=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty') || [ -z "$current" ]; then
+            echo "::warning::Could not find the pull request of $branch; the older pi pull requests stay open."
+            exit 0
+          fi
+          if ! open=$(gh pr list --state open --limit 100 --json number,headRefName,isCrossRepository) || ! stale=$(jq -r --arg branch "$branch" '.[] | select((.isCrossRepository | not) and (.headRefName | startswith("pi/")) and .headRefName != $branch) | "\(.number) \(.headRefName)"' <<< "$open"); then
+            echo "::warning::Could not list the open pi pull requests; the older ones stay open."
+            exit 0
+          fi
+          while read -r number old; do
+            [ -n "$number" ] || continue
+            case "$old" in pi/[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::warning::Left #$number alone: unexpected branch $old"; continue ;; esac
+            if gh pr close "$number" --comment "Superseded by #$current (pi $VERSION)."; then
+              gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$old" > /dev/null || echo "::warning::Closed #$number but could not delete its branch $old."
+            else
+              echo "::warning::Could not close #$number ($old)."
+            fi
+          done <<< "$stale"
+
+  # One issue per version and reason (label pi-update); the daily runs do not add to it. A break of the extension, a run
+  # that could not check, and a change that could not land are told apart.
+  report:
+    needs: [resolve, canary, pr]
+    if: always() && (needs.resolve.result == 'failure' || needs.canary.result == 'failure' || needs.pr.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          BROKEN: ${{ needs.canary.outputs.broken }}
+          RESOLVE: ${{ needs.resolve.result }}
+          CANARY: ${{ needs.canary.result }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # The version is only known once resolve succeeded, and only X.Y.Z goes into a title.
+          case "$VERSION" in [0-9]*.[0-9]*.[0-9]*) ;; *) VERSION="" ;; esac
+          # The title says the reason; a break is deduplicated by its version alone, so a later run that fails in more steps
+          # does not open a second issue.
+          prefix=""
+          if [ "$RESOLVE" = failure ]; then
+            title="pi update: it could not be checked (network or setup)"
+            body="The pi-update workflow could not find out whether there is a newer pi than the newest tested: $title. The newest tested pi is unchanged. Run: $RUN"
+          elif [ "$CANARY" = failure ] && [ -n "$BROKEN" ]; then
+            title="pi $VERSION breaks the extension: $BROKEN"
+            prefix="pi $VERSION breaks the extension"
+            body="The pi-update workflow ran the extension against pi $VERSION and these failed: $BROKEN. The newest tested pi is unchanged, and nothing was opened. Run: $RUN"
+          elif [ "$CANARY" = failure ]; then
+            title="pi $VERSION could not be checked (network or setup)"
+            body="The pi-update workflow could not run the extension against pi $VERSION: $title. The newest tested pi is unchanged. Run: $RUN"
+          else
+            title="pi $VERSION could not be opened as a pull request (the GitHub App credentials, or GitHub)"
+            body="The canary passed on pi $VERSION, but it could not be opened as a pull request (the GitHub App credentials, or GitHub). The newest tested pi is unchanged. Run: $RUN"
+          fi
+          prefix="${prefix:-$title}"
+          gh label create pi-update --color 1D76DB --description 'A pi release the update workflow could not test or land' 2>/dev/null || true
+          if ! open=$(gh issue list --label pi-update --state open --limit 100 --json number,title); then
+            echo "::error::Could not list the open pi-update issues."
+            exit 1
+          fi
+          existing=$(jq -r --arg prefix "$prefix" '[.[] | select(.title | startswith($prefix))][0].number // empty' <<< "$open")
+          if [ -z "$existing" ]; then gh issue create --title "$title" --label pi-update --body "$body"; fi
