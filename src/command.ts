@@ -209,6 +209,8 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   await rm(paths.transcriptDir, { recursive: true, force: true });
   // So do the traces: they name sessions and models.
   await rm(paths.traceDir, { recursive: true, force: true });
+  // And the error output of a Claude Code process that exited mid-turn: it can quote the conversation.
+  await rm(join(paths.data, 'claude-stderr.log'), { force: true });
   out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
   return 0;
 }

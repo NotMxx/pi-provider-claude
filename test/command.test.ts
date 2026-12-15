@@ -269,6 +269,20 @@ test('(R1-001) logout records when it ran, for processes started before it (they
   assert.ok(!existsSync(alone.data), 'nothing was kept, so nothing is left');
 });
 
+test('S2: logout also removes claude-stderr.log, the error output of a process that exited mid-turn, and the printed text is the same', async () => {
+  const paths = scratch();
+  signIn(paths);
+  writeFileSync(join(paths.data, 'claude-stderr.log'), 'something broke\n', { mode: 0o600 });
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-logout', '', owner, paths, fakeDeps().deps), 0);
+  assert.ok(!existsSync(join(paths.data, 'claude-stderr.log')), 'the error output can quote the conversation: it goes with the sign-in');
+  assert.ok(existsSync(join(paths.data, 'logged-out')), 'the rest of the logout is as before');
+  assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
+  const alone = dataPaths(join(tempDir('ppc-command-'), 'not-made'));
+  assert.equal(await runCommand('claude-logout', '', fakeOwner(), alone, fakeDeps().deps), 0, 'with no log either');
+  assert.ok(!existsSync(alone.data));
+});
+
 test('status shows the version, the sign-in, the settings (defaults: context off, extra usage ask) and the data folder', async () => {
   const paths = scratch();
   const owner = fakeOwner();
