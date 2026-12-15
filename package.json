@@ -20,7 +20,8 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": ">=0.99.1"
+    "@earendil-works/pi-coding-agent": ">=0.99.1",
+    "typebox": "*"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.5.2",
