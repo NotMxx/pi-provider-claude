@@ -219,7 +219,7 @@ This is an unofficial extension, not made or endorsed by Anthropic or by pi's au
 
 ## Claude Code updates
 
-The pin follows Claude Code's `latest` channel, its own default. Seven times a day (every 2 hours from 17:00 to 23:00 UTC, when Claude Code usually publishes, and at 05:41 and 11:41 UTC) the `claude-code-update` workflow looks for a newer release and pins it only when it checks out:
+The pin follows Claude Code's `latest` channel, its own default. Six times a day (every 2 hours from 17:41 to 23:41 UTC, when Claude Code usually publishes, and at 05:41 and 11:41 UTC) the `claude-code-update` workflow looks for a newer release and pins it only when it checks out:
 
 1. Its release manifest carries Anthropic's signature, made with the Claude Code release key kept in this repository (`scripts/claude-code-release-key.asc`, fingerprint `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, as Anthropic's setup docs give it).
 2. Each npm package matches the integrity npm publishes, and the binary inside is the one the signed manifest names.
