@@ -27,6 +27,8 @@ process.stdin.on('end', () => {
   }
   // As Claude Code reports a run's tokens on its result event.
   const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 7, server_tool_use: { web_search_requests: 1 } };
+  // `cache_creation` is how Claude Code 2.1.348 splits the cache write by lifetime on its result event (checked on the real binary).
+  if (mode === 'fetched-1h') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text', usage: { ...usage, cache_creation: { ephemeral_1h_input_tokens: 4, ephemeral_5m_input_tokens: 3 } } }); }
   if (mode === 'fetched') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text', usage }); }
   // Billed to Extra Usage as Claude Code reports Anthropic's third-party billing, then (after a pause) an answer.
   if (mode === 'billed' || mode === 'billed-hang' || mode === 'billed-crash' || mode === 'billed-resets') {
@@ -36,6 +38,12 @@ process.stdin.on('end', () => {
     if (mode === 'billed-crash') process.exit(3);
     useTool();
     return setTimeout(() => out({ type: 'result', is_error: false, result: 'the answer' }), 300);
+  }
+  // The plan windows as Claude Code 2.1.348 reports them: `unifiedWindows`, utilization as a fraction, resets in seconds.
+  if (mode === 'usage') {
+    rateLimit({ status: 'allowed', resetsAt: 1797392400, rateLimitType: 'five_hour', isUsingOverage: false, unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: 1797392400, status: 'allowed' } } });
+    useTool();
+    return out({ type: 'result', is_error: false, result: 'the answer' });
   }
   if (mode === 'plan') {
     rateLimit({ status: 'allowed', isUsingOverage: false });

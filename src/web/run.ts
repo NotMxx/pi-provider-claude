@@ -54,7 +54,7 @@ export const LIMIT = /usage limit|rate limit|rate_limit|overloaded|quota|429/i;
 
 const MAX_OUTPUT = 2 * 1024 * 1024;
 
-type ResultUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+type ResultUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; cache_creation?: { ephemeral_1h_input_tokens?: number } };
 type Event = {
   type?: string; rate_limit_info?: RateLimitInfo; message?: { content?: { type?: string; name?: string }[] };
   is_error?: boolean; result?: unknown; subtype?: string; usage?: ResultUsage;
@@ -65,15 +65,18 @@ const count = (n: unknown) => (typeof n === 'number' && Number.isFinite(n) && n 
 /** Claude Code's token counts in pi's shape. The plan is not billed per token, so the cost is 0, as for a turn. */
 export function toUsage(u: ResultUsage): Usage {
   const usage = { input: count(u.input_tokens), output: count(u.output_tokens), cacheRead: count(u.cache_read_input_tokens), cacheWrite: count(u.cache_creation_input_tokens) };
-  return { ...usage, totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  // The 1-hour part of the cache write, which Claude Code 2.1.348 reports on its result event (checked on the real binary).
+  const oneHour = u.cache_creation?.ephemeral_1h_input_tokens;
+  return { ...usage, ...(typeof oneHour === 'number' && Number.isFinite(oneHour) && oneHour >= 0 ? { cacheWrite1h: oneHour } : {}), totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
 /**
  * A runner on the extension's Claude Code; `binary` gives its path, or throws why it cannot (it never downloads).
  * `claudeCodeContext` is the setting of that name: off, the account email is removed from the shared config first, as
- * a conversation's process does; on, it is left for the conversations that keep Claude Code's context.
+ * a conversation's process does; on, it is left for the conversations that keep Claude Code's context. `onRateLimit` is
+ * given every rate-limit report of a run (the plan's usage windows; see usage.ts).
  */
-export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false): RunClaude {
+export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false, onRateLimit?: (info: RateLimitInfo) => void): RunClaude {
   return async (run) => {
     let file: string;
     try {
@@ -118,6 +121,9 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
           let e: Event;
           try { e = JSON.parse(line); } catch { return; }
           events.push(e);
+          if (e?.type === 'rate_limit_event') {
+            try { onRateLimit?.(e.rate_limit_info ?? {}); } catch { /* a listener never breaks a run */ }
+          }
           if (e?.type === 'rate_limit_event' && !billed && run.onBilled && billedToExtraUsage(e.rate_limit_info ?? {})) {
             billed = true;
             // Claude Code keeps going while the guard (and the owner) decides; a refusal stops it.

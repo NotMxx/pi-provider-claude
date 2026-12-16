@@ -41,7 +41,19 @@ const WINDOWS: Record<string, string> = {
   seven_day_overage_included: 'weekly', overage: 'extra usage',
 };
 
-export type RateLimitInfo = { status?: string; rateLimitType?: string; resetsAt?: number; isUsingOverage?: boolean; overageInUse?: boolean };
+/**
+ * One plan window as Claude Code reports it in `unifiedWindows` (2.1.348): `utilization` is the fraction used (1 at the
+ * limit, above 1 when usage ran past the cap), `resetsAt` is seconds since the epoch.
+ */
+export type WindowInfo = { utilization?: number; resetsAt?: number; status?: string; surpassedThreshold?: number };
+
+export type RateLimitInfo = {
+  status?: string; rateLimitType?: string; resetsAt?: number; isUsingOverage?: boolean; overageInUse?: boolean;
+  /** The utilization of the window `rateLimitType` names, when Claude Code reports it at the top level. */
+  utilization?: number;
+  /** Every plan window Claude Code tracks, by `rateLimitType` name (`five_hour`, `seven_day`, ...). */
+  unifiedWindows?: Record<string, WindowInfo | undefined>;
+};
 
 /**
  * The error a turn ends with when the plan limit is reached: the window, and when it resets in local time. It says
@@ -56,7 +68,7 @@ export function limitMessage(info: RateLimitInfo): string {
 }
 
 /** A reported reset time as milliseconds since the epoch: seconds as Claude Code reports it, or milliseconds as they are. */
-const resetTime = (resetsAt: unknown): number | undefined =>
+export const resetTime = (resetsAt: unknown): number | undefined =>
   typeof resetsAt === 'number' && Number.isFinite(resetsAt) ? (resetsAt < 1e12 ? resetsAt * 1000 : resetsAt) : undefined;
 
 const localTime = (ms: number) => {

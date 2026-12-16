@@ -128,7 +128,7 @@ test('a complete pi gets exactly the registrations the extension made before the
     'registerCommand(claude-settings)',
     'registerCommand(claude-trace)',
   ]);
-  assert.equal(handlers, 15); // 7 in extension.ts, 8 in idle-compaction.ts
+  assert.equal(handlers, 17); // 9 in extension.ts (2 for the usage source), 8 in idle-compaction.ts
 });
 
 test('the context members idle compaction calls are listed when a pi lacks them', () => {

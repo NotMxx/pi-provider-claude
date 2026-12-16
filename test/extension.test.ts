@@ -8,6 +8,8 @@ import { normalizeContext, type AssistantMessageEvent, type Message, type Provid
 import { binaryPath, claudePlatform, DownloadDeclined, PINNED } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';
 import { createExtension, ownerOf, type ExtensionOptions } from '../src/extension.ts';
+import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';
+import { writeClaudeSettings } from '../src/settings.ts';
 import { createLimiter, WEB_CONCURRENCY, type Limiter } from '../src/web/limit.ts';
 import { EXTRA_USAGE_WARNING } from '../src/provider/provider.ts';
 import { scratch } from './fixtures/scratch.ts';
@@ -19,7 +21,7 @@ const FAKE_RUN = join(import.meta.dirname, 'fixtures', 'fake-claude-run.mjs');
 const PLUGIN_MODELS = ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5'];
 
 /** A fake pi API recording registrations, and a UI context recording what the extension shows and asks. */
-function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary'], gentleConfigHome: string | null = null, now?: () => number, limiter?: Limiter) {
+function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | undefined)[]; selects?: (string | undefined)[] } = {}, otherTools: string[] = [], ensureBinary?: ExtensionOptions['ensureBinary'], gentleConfigHome: string | null = null, now?: () => number, limiter?: Limiter, more: Partial<ExtensionOptions> = {}) {
   const providers: Provider[] = [];
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
@@ -47,7 +49,14 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
   // pi's active tools: another package's first, then the extension's as it registers them.
   const active: string[] = [...otherTools];
   const activeSets: string[][] = [];
+  // pi's event bus: what is emitted on it is recorded, and subscribers get it (no replay, as in pi).
+  const emitted: { event: string; payload: any }[] = [];
+  const events = {
+    emit: (event: string, payload: unknown) => { emitted.push({ event, payload }); },
+    on: () => () => {},
+  };
   const pi: any = {
+    events,
     registerProvider: (p: Provider) => providers.push(p),
     registerCommand: (name: string, options: unknown) => commands.set(name, options),
     registerTool: (tool: any) => { tools.set(tool.name, tool); active.push(tool.name); },
@@ -55,11 +64,11 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
     setActiveTools: (names: string[]) => { active.splice(0, active.length, ...names); activeSets.push([...names]); },
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
-  createExtension({ paths, ensureBinary, gentleConfigHome, ...(now ? { now } : {}), ...(limiter ? { limiter } : {}) })(pi);
+  createExtension({ paths, ensureBinary, gentleConfigHome, ...(now ? { now } : {}), ...(limiter ? { limiter } : {}), ...more })(pi);
   const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   /** Runs a registered tool as pi's agent loop would. */
   const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
-  return { providers, commands, tools, handlers, shown, ctx, emit, callTool, active, activeSets, setSession: (id: string) => { sessionId = id; } };
+  return { providers, commands, tools, handlers, shown, ctx, emit, emitted, callTool, active, activeSets, setSession: (id: string) => { sessionId = id; } };
 }
 
 /**
@@ -884,4 +893,248 @@ test('S4: /claude-trace is registered and summarizes the trace the provider wrot
   pi.setSession('session-2');
   await pi.commands.get('claude-trace').handler('', pi.ctx);
   assert.match(pi.shown.notify[1]![0], /^The trace is on, but this session has no turns yet \(.*session-2\.jsonl\)/);
+});
+
+// S1: the usage source for Gentle Shell's alt+u panel.
+const USAGE_EVENT = 'gentle-pi:usage-source/v1';
+const RESET_5H = 1797392400; // seconds, as Claude Code reports them
+const RESET_7D = 1797494400;
+const BEFORE_RESET = RESET_5H * 1000 - 3_600_000;
+const sources = (pi: ReturnType<typeof load>) => pi.emitted.filter((e) => e.event === USAGE_EVENT).map((e) => e.payload);
+/** What Gentle Shell's `parseProviderUsage` accepts: every field checked, so a malformed snapshot never reaches the panel. */
+function assertPanelShape(usage: any) {
+  assert.equal(usage.provider, 'claude-subscription');
+  assert.ok(usage.plan === undefined || typeof usage.plan === 'string');
+  assert.ok(Number.isFinite(usage.fetchedAt));
+  for (const limit of usage.limits) {
+    assert.equal(typeof limit.name, 'string');
+    assert.equal(typeof limit.limitReached, 'boolean');
+    for (const w of limit.windows) {
+      assert.equal(typeof w.label, 'string');
+      assert.ok(Number.isFinite(w.usedPercent) && Number.isFinite(w.windowSeconds));
+      assert.ok(w.resetAt === null || Number.isFinite(w.resetAt));
+    }
+  }
+}
+const windowsOf = (usage: any) => usage.limits[0].windows;
+
+test('S1: loading registers the claude-subscription usage source on pi.events, and a session start registers it again', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const pi = load(paths);
+  assert.equal(sources(pi).length, 1, 'registered when the extension loads');
+  const [source] = sources(pi);
+  assert.deepEqual(Object.keys(source).sort(), ['fetch', 'pendingNote', 'provider', 'schema']);
+  assert.equal(source.schema, 'gentle-pi.usage-source/v1');
+  assert.equal(source.provider, PROVIDER_ID);
+  assert.equal(source.pendingNote, 'usage arrives with the first response');
+  assert.equal(await source.fetch(undefined, fetch, BEFORE_RESET), undefined, 'nothing is reported before the first response');
+  // pi's event bus does not replay: a Gentle Shell that subscribed after this extension loaded gets it at session start.
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.equal(sources(pi).length, 2);
+  assert.equal(sources(pi)[1].provider, PROVIDER_ID);
+  assert.equal(existsSync(paths.data), false, 'registering writes nothing');
+});
+
+test('S1: a pi without an event bus still loads', () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const pi: any = { registerProvider() {}, registerCommand() {}, registerTool() {}, getActiveTools: () => [], setActiveTools() {}, on() {} };
+  assert.doesNotThrow(() => createExtension({ paths, gentleConfigHome: null })(pi));
+});
+
+test('S1: a turn\'s plan windows (5-hour and weekly, from Claude Code\'s report) become the source\'s usage, as percentages with their resets', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: RESET_5H, unifiedWindows: {
+    five_hour: { utilization: 0.31, resetsAt: RESET_5H, status: 'allowed' }, seven_day: { utilization: 0.43, resetsAt: RESET_7D, status: 'allowed' } } } }] }]);
+  const pi = load(paths);
+  await pi.emit('session_start', { reason: 'startup' });
+  await turn(pi.providers[0]!, [user('Hi')]);
+  const usage = await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET);
+  assertPanelShape(usage);
+  assert.deepEqual(usage.limits, [{ name: 'claude', limitReached: false, windows: [
+    { label: '5h', usedPercent: 31, windowSeconds: 18_000, resetAt: RESET_5H * 1000 },
+    { label: 'week', usedPercent: 43, windowSeconds: 604_800, resetAt: RESET_7D * 1000 },
+  ] }]);
+  assert.ok(usage.fetchedAt <= Date.now() && usage.fetchedAt > Date.now() - 60_000, 'fetchedAt is when Claude Code reported it');
+  await pi.emit('session_shutdown');
+});
+
+test('S1: the source is announced again when a turn ends with new usage, so Gentle Shell refreshes at once, and not when nothing changed', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: { five_hour: { utilization: 0.1, resetsAt: RESET_5H } } } }] }]);
+  const pi = load(paths);
+  await pi.emit('agent_end');
+  assert.equal(sources(pi).length, 1, 'no usage yet, nothing to announce');
+  await turn(pi.providers[0]!, [user('Hi')]);
+  await pi.emit('agent_end');
+  assert.equal(sources(pi).length, 2);
+  await pi.emit('agent_end');
+  assert.equal(sources(pi).length, 2, 'the same usage is not announced twice');
+  await pi.emit('session_shutdown');
+});
+
+test('S1: a web tool call updates the same snapshot; the newest report of each window wins and the others stay', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: {
+    five_hour: { utilization: 0.31, resetsAt: RESET_5H }, seven_day: { utilization: 0.43, resetsAt: RESET_7D } } } }] }]);
+  const pi = load(paths);
+  await turn(pi.providers[0]!, [user('Hi')]);
+  const fake = installWeb(paths, 'usage');
+  await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  assert.ok(fake.ran());
+  const usage = await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET);
+  assertPanelShape(usage);
+  assert.deepEqual(windowsOf(usage).map((w: any) => [w.label, w.usedPercent]), [['5h', 50], ['week', 43]]);
+  await pi.emit('session_shutdown');
+});
+
+test('S1: a web call alone gives usage before any conversation turn', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'usage');
+  const pi = load(paths);
+  assert.equal(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET), undefined);
+  await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  assert.deepEqual(windowsOf(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET)).map((w: any) => w.usedPercent), [50]);
+});
+
+test('S1: a reached plan limit with no percent reported shows the window at 100 and the limit reached, not an invented figure', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ limit: { rateLimitType: 'five_hour', resetsAt: RESET_5H } }] }]);
+  const pi = load(paths);
+  const r = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.match(r.msg.errorMessage!, /^Claude subscription usage limit reached \(5-hour window\)/, 'the turn still ends as before');
+  const usage = await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET);
+  assertPanelShape(usage);
+  assert.deepEqual(usage.limits, [{ name: 'claude', limitReached: true, windows: [{ label: '5h', usedPercent: 100, windowSeconds: 18_000, resetAt: RESET_5H * 1000 }] }]);
+  await pi.emit('session_shutdown');
+});
+
+test('S1: a report with no utilization for a window that is not rejected gives no percent: the source reports nothing rather than 0', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: RESET_5H } }] }]);
+  const pi = load(paths);
+  await turn(pi.providers[0]!, [user('Hi')]);
+  assert.equal(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET), undefined);
+  await pi.emit('session_shutdown');
+});
+
+test('S1: a window whose reset has passed is dropped (its reading is of a window that no longer exists)', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: {
+    five_hour: { utilization: 0.31, resetsAt: RESET_5H }, seven_day: { utilization: 0.43, resetsAt: RESET_7D } } } }] }]);
+  const pi = load(paths);
+  await turn(pi.providers[0]!, [user('Hi')]);
+  const between = await sources(pi)[0].fetch(undefined, fetch, RESET_5H * 1000 + 1);
+  assertPanelShape(between);
+  assert.deepEqual(windowsOf(between).map((w: any) => w.label), ['week']);
+  assert.equal(await sources(pi)[0].fetch(undefined, fetch, RESET_7D * 1000 + 1), undefined);
+  await pi.emit('session_shutdown');
+});
+
+test('PRESERVE: a turn\'s answer and the billing guard are unchanged by the usage source', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ overageInUse: true, text: 'billed', rateLimit: { unifiedWindows: { five_hour: { utilization: 1.2, resetsAt: RESET_5H } } } }] }]);
+  const pi = load(paths, { confirm: [true] });
+  await pi.emit('session_start', { reason: 'startup' });
+  const r = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.deepEqual(r.msg.content, [{ type: 'text', text: 'billed' }]);
+  assert.equal(pi.shown.confirm.length, 1);
+  assert.deepEqual(pi.shown.notify.at(-1), [EXTRA_USAGE_WARNING, 'warning']);
+  assert.equal(windowsOf(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET))[0].usedPercent, 120, 'past the cap is reported as it is');
+  await pi.emit('session_shutdown');
+});
+
+// S2 for the web tools: a call is a Claude Haiku turn on the plan, so with the API-equivalent cost on it is priced as one.
+const haiku = () => getBuiltinModels('anthropic').find((m) => m.id === 'claude-haiku-5-5')!.cost;
+const haikuCost = () => {
+  const r = haiku();
+  const cost = { input: 100 * r.input / 1e6, output: 20 * r.output / 1e6, cacheRead: 5 * r.cacheRead / 1e6, cacheWrite: 7 * r.cacheWrite / 1e6 };
+  return { ...cost, total: cost.input + cost.output + cost.cacheRead + cost.cacheWrite, totalFromProvider: false };
+};
+const closeTo = (actual: Record<string, unknown>, expected: Record<string, unknown>) => {
+  for (const k of Object.keys(expected)) {
+    if (typeof expected[k] === 'number') assert.ok(Math.abs((actual[k] as number) - (expected[k] as number)) < 1e-12, `${k}: ${actual[k]} vs ${expected[k]}`);
+    else assert.equal(actual[k], expected[k], k);
+  }
+};
+
+test('API-equivalent cost on: a web call\'s usage, answered or failed after its run reported its tokens, is priced at the Haiku list price; off it stays 0', async () => {
+  for (const mode of ['search-results', 'fetched', 'error-usage'] as const) {
+    const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+    installWeb(paths, mode);
+    mkdirSync(paths.data, { recursive: true });
+    const pi = load(paths);
+    const call = () => mode === 'fetched' ? pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }) : pi.callTool('claude_web_search', { query: 'q' });
+    assert.deepEqual((await call()).usage.cost, USAGE.cost, `${mode}: off by default`);
+    writeClaudeSettings(paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const on = await call();
+    assert.equal(on.isError, mode === 'error-usage' ? true : undefined);
+    assert.ok(on.usage.cost.total > 0);
+    assert.deepEqual([on.usage.input, on.usage.output, on.usage.cacheRead, on.usage.cacheWrite, on.usage.totalTokens], [100, 20, 5, 7, 132]);
+    closeTo(on.usage.cost, haikuCost());
+    writeClaudeSettings(paths.data, { claudeCodeContext: false, extraUsage: 'ask' });
+    assert.deepEqual((await call()).usage.cost, USAGE.cost, `${mode}: off again`);
+  }
+});
+
+// S2 (R4-002): a price catalog that cannot be read leaves the cost at 0 for that turn, says so once, and is tried again.
+const NOT_PRICED = /^pi-provider-claude: API-equivalent cost is on, but the model price catalog could not be read \(cannot find module\); turns and web calls show cost 0 until it can, and it is tried again on every turn\.$/;
+const flaky = () => {
+  const state = { available: false, asked: 0 };
+  const rates = async (id: string, skipped?: (reason: string) => void) => {
+    state.asked++;
+    if (!state.available) { skipped?.('cannot find module'); return undefined; }
+    return getBuiltinModels('anthropic').find((m) => m.id === id)?.cost;
+  };
+  return { state, rates };
+};
+
+test('API-equivalent cost on, catalog unreadable: a turn ends at cost 0 with one warning however many turns follow, and a later turn is priced', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'a', usage: { input_tokens: 10, output_tokens: 5 } }, { text: 'b', usage: { input_tokens: 10, output_tokens: 5 } }, { text: 'c', usage: { input_tokens: 10, output_tokens: 5 } }] }]);
+  mkdirSync(paths.data, { recursive: true });
+  writeClaudeSettings(paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+  const { state, rates } = flaky();
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, { rates });
+  await pi.emit('session_start', { reason: 'startup' });
+  const messages: Message[] = [user('one')];
+  const costs: number[] = [];
+  for (const back of [false, false, true]) {
+    state.available = back;
+    const r = await turn(pi.providers[0]!, messages);
+    assert.equal(r.msg.stopReason, 'stop');
+    costs.push(r.msg.usage.cost.total);
+    messages.push(r.msg, user('next'));
+  }
+  assert.deepEqual(costs.slice(0, 2), [0, 0]);
+  assert.ok(costs[2]! > 0, 'priced as soon as the catalog is readable');
+  assert.equal(state.asked, 3, 'asked again on every turn');
+  assert.deepEqual(pi.shown.notify.filter(([m]) => /API-equivalent/.test(m)).map(([m, t]) => [NOT_PRICED.test(m), t]), [[true, 'warning']], 'one warning');
+  await pi.emit('session_shutdown');
+});
+
+test('API-equivalent cost on, catalog unreadable: a web call returns its usage at cost 0 and says so, and the next call is priced when the catalog is back', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'fetched');
+  mkdirSync(paths.data, { recursive: true });
+  writeClaudeSettings(paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+  const { state, rates } = flaky();
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, { rates });
+  const call = () => pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  assert.equal((await call()).usage.cost.total, 0);
+  assert.equal((await call()).usage.cost.total, 0);
+  state.available = true;
+  assert.ok((await call()).usage.cost.total > 0);
+  assert.deepEqual(pi.shown.notify.filter(([m]) => /API-equivalent/.test(m)).map(([m, t]) => [NOT_PRICED.test(m), t]), [[true, 'warning']], 'one warning');
+});
+
+test('API-equivalent cost off: an unreadable catalog is never asked about, and nothing is said', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'a', usage: { input_tokens: 10, output_tokens: 5 } }] }]);
+  const { state, rates } = flaky();
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, { rates });
+  await pi.emit('session_start', { reason: 'startup' });
+  assert.equal((await turn(pi.providers[0]!, [user('one')])).msg.usage.cost.total, 0);
+  assert.equal(state.asked, 0);
+  assert.deepEqual(pi.shown.notify, []);
+  await pi.emit('session_shutdown');
 });

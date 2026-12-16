@@ -10,6 +10,9 @@ import { join } from 'node:path';
 import { after, mock, test as nodeTest } from 'node:test';
 import { isRetryableAssistantError, normalizeContext, renderSystemMessageUpdate, type AssistantMessageEvent, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID } from '../../src/env.ts';
+import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';
+import type { RateLimitInfo } from '../../src/billing.ts';
+import type { Rates, RatesLookup } from '../../src/cost.ts';
 import { claudeModel } from '../../src/models.ts';
 import { writeClaudeSettings, type ClaudeSettings } from '../../src/settings.ts';
 import { ASK_QUESTION, EXTRA_USAGE_WARNING, openClaudeService, type ExtraUsageHooks } from '../../src/provider/provider.ts';
@@ -21,7 +24,8 @@ const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
 const roots: string[] = [];
 after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 
-type Options = { binary?: string; settings?: () => ClaudeSettings; maxProcesses?: number; idleMs?: number; oneShotIdleMs?: number; extraUsage?: ExtraUsageHooks; maxReminderChars?: number };
+type Options = { binary?: string; settings?: () => ClaudeSettings; maxProcesses?: number; idleMs?: number; oneShotIdleMs?: number; extraUsage?: ExtraUsageHooks; maxReminderChars?: number;
+  onRateLimit?: (info: RateLimitInfo) => void; rates?: RatesLookup; onCostUnpriced?: (reason: string) => void };
 
 /** A service whose `claude` is the fake, following `script`; `log()` returns what the fake was given. */
 function setup(script: unknown[], options: Options = {}) {
@@ -31,7 +35,7 @@ function setup(script: unknown[], options: Options = {}) {
   mkdirSync(paths.configDir, { recursive: true });
   writeFileSync(join(paths.configDir, 'script.json'), JSON.stringify(script));
   const binary = options.binary ?? FAKE;
-  const service = openClaudeService({ paths, binary: async () => binary, settings: options.settings, maxProcesses: options.maxProcesses, idleMs: options.idleMs, oneShotIdleMs: options.oneShotIdleMs, extraUsage: options.extraUsage, maxReminderChars: options.maxReminderChars });
+  const service = openClaudeService({ paths, binary: async () => binary, settings: options.settings, maxProcesses: options.maxProcesses, idleMs: options.idleMs, oneShotIdleMs: options.oneShotIdleMs, extraUsage: options.extraUsage, maxReminderChars: options.maxReminderChars, onRateLimit: options.onRateLimit, rates: options.rates, onCostUnpriced: options.onCostUnpriced });
   const logFile = join(paths.configDir, 'log.jsonl');
   const log = (): any[] => existsSync(logFile) ? readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
   return { root, paths, service, log };
@@ -1374,5 +1378,145 @@ test('a crash whose error output reads like a transient error is not retried by 
     const file = join(env.paths.data, 'claude-stderr.log');
     assert.equal(readFileSync(file, 'utf8'), noisy);
     assert.equal(statSync(file).mode & 0o777, 0o600);
+  } finally { await env.service.close(); }
+});
+
+// S2: the API-equivalent cost. Prices are pi-ai's catalog for the `anthropic` provider's model with the same id, per million tokens.
+const listed = (id: string) => getBuiltinModels('anthropic').find((m) => m.id === id)!.cost;
+const NO_PRICE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, totalFromProvider: false };
+const USAGE_STEP = { input_tokens: 12, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300, cache_creation: { ephemeral_1h_input_tokens: 200 }, output_tokens: 40 };
+/** The turn above at the list price `r`: the 1-hour part of the cache write costs twice the input price, as Anthropic bills it. */
+const priced = (r: { input: number; output: number; cacheRead: number; cacheWrite: number }) => {
+  const cost = { input: 12 * r.input / 1e6, output: 40 * r.output / 1e6, cacheRead: 4000 * r.cacheRead / 1e6, cacheWrite: (100 * r.cacheWrite + 200 * r.input * 2) / 1e6 };
+  return { ...cost, total: cost.input + cost.output + cost.cacheRead + cost.cacheWrite, totalFromProvider: false };
+};
+const close = (actual: Record<string, unknown>, expected: Record<string, unknown>) => {
+  for (const k of Object.keys(expected)) {
+    if (typeof expected[k] === 'number') assert.ok(Math.abs((actual[k] as number) - (expected[k] as number)) < 1e-12, `${k}: ${actual[k]} vs ${expected[k]}`);
+    else assert.equal(actual[k], expected[k], k);
+  }
+};
+
+test('API-equivalent cost on: a turn\'s usage.cost is its tokens at the list price of the same model, with 1-hour cache writes at twice the input price; the declared model stays at cost 0', async () => {
+  const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }] }]);
+  try {
+    writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const r = await step(env, [user('Go')], { model: 'claude-sonnet-5-5' });
+    assert.equal(r.msg.stopReason, 'stop');
+    assert.deepEqual([r.msg.usage.input, r.msg.usage.output, r.msg.usage.cacheRead, r.msg.usage.cacheWrite, r.msg.usage.totalTokens], [12, 40, 4000, 300, 4352], 'the tokens are as before');
+    close(r.msg.usage.cost, priced(listed('claude-sonnet-5-5')));
+    assert.ok(r.msg.usage.cost.total > 0);
+    for (const m of ['claude-sonnet-5-5', 'claude-haiku-5-5']) assert.deepEqual(claudeModel(m)!.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 'pi still sees a model at no cost');
+  } finally { await env.service.close(); }
+});
+
+test('API-equivalent cost on: a turn over the catalog\'s long-context threshold is priced with its tier, and every turn reports its own cost', async () => {
+  const model = listed('claude-haiku-5-5');
+  const tier = model.tiers![0]!;
+  const env = setup([{ steps: [{ text: 'a', usage: { input_tokens: 10, cache_read_input_tokens: tier.inputTokensAbove + 1000, output_tokens: 1_000_000 } }] }]);
+  try {
+    writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const r = await step(env, [user('Go')], { model: 'claude-haiku-5-5' });
+    close(r.msg.usage.cost, { output: tier.output, input: 10 * tier.input / 1e6, cacheRead: (tier.inputTokensAbove + 1000) * tier.cacheRead / 1e6 });
+  } finally { await env.service.close(); }
+});
+
+test('API-equivalent cost off (the default): cost stays 0 whether the setting is absent, false, or the settings file does not exist', async () => {
+  for (const apiCost of [undefined, false] as const) {
+    const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }] }], { settings: () => ({ claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', ...(apiCost === undefined ? {} : { apiCost }) }) });
+    try {
+      assert.deepEqual((await step(env, [user('Go')], { model: 'claude-sonnet-5-5' })).msg.usage.cost, NO_PRICE, `apiCost ${apiCost}`);
+    } finally { await env.service.close(); }
+  }
+  const file = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }] }]);
+  try {
+    assert.equal(existsSync(join(file.paths.data, 'settings.json')), false);
+    assert.deepEqual((await step(file, [user('Go')], { model: 'claude-sonnet-5-5' })).msg.usage.cost, NO_PRICE);
+  } finally { await file.service.close(); }
+});
+
+test('API-equivalent cost is read again for every turn: turned on it prices the next turn, turned off it stops', async () => {
+  const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }, { text: 'b', usage: USAGE_STEP }, { text: 'c', usage: USAGE_STEP }] }]);
+  try {
+    const messages: Message[] = [user('one')];
+    const save = (apiCost: boolean) => writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost });
+    const costs = [];
+    for (const [i, on] of [false, true, false].entries()) {
+      save(on);
+      const r = await step(env, messages, { model: 'claude-sonnet-5-5' });
+      costs.push(r.msg.usage.cost);
+      messages.push(r.msg, user(`next ${i}`));
+    }
+    assert.deepEqual(costs[0], NO_PRICE);
+    close(costs[1]!, priced(listed('claude-sonnet-5-5')));
+    assert.deepEqual(costs[2], NO_PRICE);
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1, 'the setting does not restart the warm process');
+  } finally { await env.service.close(); }
+});
+
+test('API-equivalent cost on, a model with no match in the catalog: its cost stays 0', async () => {
+  const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }] }]);
+  try {
+    writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const unlisted = { ...claudeModel('claude-sonnet-5-5')!, id: 'claude-not-in-the-catalog-9' };
+    const stream = env.service.streamSimple(unlisted, normalizeContext({ systemPrompt: 'You are pi.', messages: [user('Go')], tools }), { sessionId: 's1' });
+    for await (const _ of stream) { /* drain */ }
+    const msg = await stream.result();
+    assert.equal(msg.stopReason, 'stop');
+    assert.equal(msg.usage.totalTokens, 4352);
+    assert.deepEqual(msg.usage.cost, NO_PRICE);
+  } finally { await env.service.close(); }
+});
+
+// S1: a listener of the rate-limit reports (the usage tracker) never breaks the turn or the Extra Usage guard that follows it.
+test('a throwing rate-limit listener does not skip the Extra Usage guard or fail the turn', async () => {
+  const seen: RateLimitInfo[] = [];
+  const asked: string[] = [];
+  const env = setup([{ steps: [{ overageInUse: true, text: 'billed' }, { text: 'plan' }] }], {
+    onRateLimit: (info) => { seen.push(info); throw new Error('a tracker that breaks'); },
+    extraUsage: { ask: async () => { asked.push('asked'); return false; }, warn: () => {} },
+  });
+  try {
+    extraSettings(env, 'ask');
+    const billed = await step(env, [user('Hi')]);
+    assert.ok(seen.length >= 1, 'the listener was called');
+    assert.deepEqual(asked, ['asked'], 'the guard still ran');
+    assert.equal(billed.msg.stopReason, 'error');
+    assert.match(billed.msg.errorMessage!, /^Claude Code billing: this request was billed to Extra Usage .*Extra Usage was not accepted/s, 'the guard\'s own refusal, not the listener\'s error');
+    const plain = setup([{ steps: [{ text: 'plan' }] }], { onRateLimit: () => { throw new Error('a tracker that breaks'); } });
+    try {
+      const ok = await step(plain, [user('Hi')]);
+      assert.equal(ok.msg.stopReason, 'stop');
+      assert.deepEqual(ok.msg.content, [{ type: 'text', text: 'plan' }]);
+    } finally { await plain.service.close(); }
+  } finally { await env.service.close(); }
+});
+
+// S2 (R4-002): a catalog that could not be read is tried again on a later turn, and says once that cost stays 0.
+test('API-equivalent cost on, the price catalog unavailable: the turn goes on at cost 0, the owner is told once, and a later turn is priced when the catalog is back', async () => {
+  const unpriced: string[] = [];
+  let calls = 0;
+  let available = false;
+  const rates = async (id: string, skipped?: (reason: string) => void) => {
+    calls++;
+    if (!available) { skipped?.('cannot find module'); return undefined; }
+    return listed(id);
+  };
+  const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }, { text: 'b', usage: USAGE_STEP }, { text: 'c', usage: USAGE_STEP }] }], { rates, onCostUnpriced: (reason) => unpriced.push(reason) });
+  try {
+    writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const messages: Message[] = [user('one')];
+    const costs = [];
+    for (const [i, back] of [false, false, true].entries()) {
+      available = back;
+      const r = await step(env, messages, { model: 'claude-sonnet-5-5' });
+      assert.equal(r.msg.stopReason, 'stop');
+      costs.push(r.msg.usage.cost);
+      messages.push(r.msg, user(`next ${i}`));
+    }
+    assert.deepEqual(costs.slice(0, 2), [NO_PRICE, NO_PRICE]);
+    close(costs[2]!, priced(listed('claude-sonnet-5-5')));
+    assert.equal(calls, 3, 'asked again on every turn');
+    assert.deepEqual(unpriced, ['cannot find module', 'cannot find module'], 'reported each time it fails to the extension, which says it once');
   } finally { await env.service.close(); }
 });

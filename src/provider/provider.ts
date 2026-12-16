@@ -49,6 +49,7 @@ import {
   assertNotBlocked, classifiedMessage, declinedMessage, EXTRA_USAGE_REJECTION, guardExtraUsage, limitMessage, billedToExtraUsage, sideTurnMessage,
   type ExtraUsageHooks, type RateLimitInfo,
 } from '../billing.ts';
+import { apiListRates, withListRates, type RatesLookup } from '../cost.ts';
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { openTrace, type Trace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
@@ -86,6 +87,12 @@ export interface ServiceOptions {
   oneShotIdleMs?: number;
   /** How the owner is warned about, and asked to accept, a turn billed to Extra Usage (see `ExtraUsageHooks`). */
   extraUsage?: ExtraUsageHooks;
+  /** Given every rate-limit report Claude Code sends during a turn (the plan's usage windows; see usage.ts). */
+  onRateLimit?: (info: RateLimitInfo) => void;
+  /** The price lookup of the API-equivalent cost (default `apiListRates`, pi-ai's catalog); tests replace it. */
+  rates?: RatesLookup;
+  /** Told why, each time a turn with the API-equivalent cost on could not be priced because the catalog could not be read. */
+  onCostUnpriced?: (reason: string) => void;
   /**
    * The most characters of `<system-reminder>` blocks one warm process is sent for system prompt changes, unless the
    * conversation a new process would rewrite is larger: then that size is the limit. Past it, a new process starts with the
@@ -704,6 +711,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     // Claude Code's own message (model `<synthetic>`) seen in this turn: it never is, or becomes, a response of the API.
     let synthetic = false;
     const usage = output.usage;
+    // The model as the usage is priced: the subscription's (cost 0) unless the owner turned on the API-equivalent cost and
+    // the catalog has this model (see cost.ts); a turn is priced with the setting read when it started.
+    const priced = current.apiCost ? withListRates(model, await (options.rates ?? apiListRates)(model.id, options.onCostUnpriced)) : model;
     // A turn can be several responses (see `settle`): Claude Code reports usage per response, `carried` is what the earlier
     // ones counted, and `own` is the response that is streaming.
     const carried: Partial<Record<UsageField, number>> = {};
@@ -725,8 +735,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     let followUps = 0;
     const total = () => {
       usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-      // The models cost 0 (a subscription), so this stays 0 unless the owner gives them a price in models.json.
-      piAi.calculateCost(model, usage);
+      // The models cost 0 (a subscription), so this stays 0 unless the owner gives them a price in models.json or turns on
+      // the API-equivalent cost in /claude-settings.
+      piAi.calculateCost(priced, usage);
     };
     // Whether this response was put to the Extra Usage guard; a response is guarded once.
     let guarded = false;
@@ -738,6 +749,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       signal?.throwIfAborted();
     };
     const billing = async (info: RateLimitInfo) => {
+      // A listener (the usage tracker) never skips the Extra Usage guard below or fails the turn, as in web/run.ts.
+      try { options.onRateLimit?.(info); } catch { /* observation only */ }
       proc.overage = billedToExtraUsage(info);
       if (proc.overage) await guard(info);
       limit = info.status === 'rejected' ? info : undefined;
