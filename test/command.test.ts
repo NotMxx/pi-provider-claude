@@ -175,6 +175,28 @@ test('login asks before downloading Claude Code with its size, and a no cancels 
   assert.equal(fake.spawned.length, 0);
 });
 
+test('S5: login in a session whose pin another session replaced downloads nothing, asks nothing and says to restart', async () => {
+  const paths = scratch();
+  signIn(paths);
+  mkdirSync(join(paths.binDir, '99.0.0'), { recursive: true });
+  writeFileSync(join(paths.binDir, '99.0.0', 'claude'), fakeClaudeSource('99.0.0'), { mode: 0o700 });
+  const owner = fakeOwner([], [true, true]);
+  const fake = fakeDeps();
+  const pkg = fakePackage();
+  const fetched: string[] = [];
+  fake.deps.ensureBinary = ((p: DataPaths, options: object) => ensureBinary(p, {
+    ...options, platform: 'linux-x64', pinned: { 'linux-x64': { integrity: pkg.integrity } },
+    fetch: (async (url: string | URL) => { fetched.push(String(url)); return new Response(new Uint8Array(pkg.tgz)); }) as typeof fetch,
+  })) as any;
+  assert.equal(await runCommand('claude-login', '', owner, paths, fake.deps), 1);
+  assert.deepEqual(owner.printed, [`Claude Code ${CLAUDE_CODE_VERSION} was replaced by an update from another pi session (99.0.0 is installed). Restart this session to use it.`]);
+  assert.deepEqual(owner.confirmed, []);
+  assert.deepEqual(fetched, []);
+  assert.equal(fake.spawned.length, 0);
+  assert.equal(existsSync(binaryPath(paths)), false);
+  assert.ok(existsSync(join(paths.binDir, '99.0.0', 'claude')), 'the newer version is untouched');
+});
+
 test('login returns the failure of a wrong code', async () => {
   const paths = scratch();
   const owner = fakeOwner(['bad-code'], [true]);

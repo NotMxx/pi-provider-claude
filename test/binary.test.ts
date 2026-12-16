@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { binaryPath, DownloadDeclined, claudePlatform, ensureBinary, installedBinary, PINNED, previousBinary } from '../src/binary.ts';
+import { spawnSync } from 'node:child_process';
+import * as lib from '../src/binary.ts';
+import { binaryPath, DownloadDeclined, claudePlatform, ensureBinary, installedBinary, newerVersion, PinReplaced, PINNED, previousBinary, replacedMessage } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths } from '../src/env.ts';
 import { fakeClaudeSource, fakePackage, tar } from './fixtures/tarball.ts';
 import { gzipSync } from 'node:zlib';
@@ -55,6 +57,8 @@ test('ensureBinary downloads, checks and installs the pinned binary, removing ot
   const paths = scratch();
   mkdirSync(join(paths.binDir, '2.1.200'), { recursive: true });
   writeFileSync(join(paths.binDir, '2.1.200', 'claude'), 'old');
+  // Unused for more than a day: only then is a version removed.
+  writeFileSync(join(paths.binDir, '2.1.200', '.last-used'), String(Date.now() - 25 * 3600_000));
   const pkg = fakePackage();
   const { fetch, urls } = stubFetch(pkg.tgz);
   const said: string[] = [];
@@ -63,7 +67,8 @@ test('ensureBinary downloads, checks and installs the pinned binary, removing ot
   assert.deepEqual(urls, [URL_X64]);
   assert.equal(statSync(bin).mode & 0o777, 0o700);
   assert.deepEqual(readdirSync(paths.binDir), [CLAUDE_CODE_VERSION]);
-  assert.deepEqual(readdirSync(join(paths.binDir, CLAUDE_CODE_VERSION)), ['claude']);
+  // The installing process is a user of what it installed: its entry and the mark of its last use sit beside the binary.
+  assert.deepEqual(readdirSync(join(paths.binDir, CLAUDE_CODE_VERSION)).sort(), ['.last-used', '.users', 'claude']);
   assert.deepEqual(said, [`Downloading Claude Code ${CLAUDE_CODE_VERSION} (linux-x64)…`, `Claude Code ${CLAUDE_CODE_VERSION} is ready.`]);
 });
 
@@ -251,4 +256,466 @@ test('installedBinary finds the pinned binary without downloading, and nothing f
   const { renameSync } = await import('node:fs');
   renameSync(binaryPath(paths) + '.new', binaryPath(paths));
   assert.equal(await installedBinary(paths), binaryPath(paths));
+});
+
+// --- Several pi sessions with different pins share one data folder (shared-binary-cleanup S1-S6). ---
+
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
+const OLD = '2.1.347';
+const NEW = '2.1.348';
+
+/** A clock the test moves. */
+function clock(start = Date.now()) {
+  let t = start;
+  return { now: () => t, set: (value: number) => { t = value; } };
+}
+
+/** The fake binary of `version` in its folder, as a pin of that version left it. */
+function place(paths: ReturnType<typeof scratch>, version: string, reports = version) {
+  mkdirSync(join(paths.binDir, version), { recursive: true });
+  writeFileSync(join(paths.binDir, version, 'claude'), fakeClaudeSource(reports), { mode: 0o700 });
+}
+
+const folderOf = (paths: ReturnType<typeof scratch>, version: string) => join(paths.binDir, version);
+const markUsed = (paths: ReturnType<typeof scratch>, version: string, at: number) => writeFileSync(join(folderOf(paths, version), '.last-used'), String(at));
+const lastUsed = (paths: ReturnType<typeof scratch>, version: string) => readFileSync(join(folderOf(paths, version), '.last-used'), 'utf8');
+function userEntry(paths: ReturnType<typeof scratch>, version: string, pid: number, content: string) {
+  mkdirSync(join(folderOf(paths, version), '.users'), { recursive: true });
+  writeFileSync(join(folderOf(paths, version), '.users', String(pid)), content);
+}
+/** The pid of a process that has exited (and was reaped). */
+const deadPid = () => spawnSync(process.execPath, ['-e', '0']).pid!;
+/** Whether this system has no /proc (not Linux): the tests that need a process start time skip there. */
+const NO_PROC = !existsSync('/proc/self/stat') ? 'there is no /proc on this system, so no process start time' : false;
+/** Field 22 of /proc/<pid>/stat, parsed independently of the code under test. */
+const startOf = (pid: number) => readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop()!.split(' ')[19]!;
+
+/** Installs `version` as the pin of a session, from a stub registry. */
+async function installPin(paths: ReturnType<typeof scratch>, version: string, now?: () => number, extra: Partial<Parameters<typeof ensureBinary>[1]> = {}) {
+  const pkg = fakePackage({ version });
+  return ensureBinary(paths, { fetch: stubFetch(pkg.tgz).fetch, platform: 'linux-x64', pinned: pinned(pkg.integrity), version, ...(now ? { now } : {}), ...extra });
+}
+
+test('S6: a version in use by a live process keeps its binary when another session installs a newer pin', async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  // The session pinned to 2.1.347 resolves its binary: this process is its live user.
+  assert.equal(await installedBinary(paths, { version: OLD, now: time.now }), join(folderOf(paths, OLD), 'claude'));
+  // The other session installs 2.1.348 two days later: the grace of a day is over, but the user is alive.
+  time.set(time.now() + 2 * DAY);
+  assert.equal(await installPin(paths, NEW, time.now), binaryPathOf(paths, NEW));
+  assert.ok(existsSync(join(folderOf(paths, OLD), 'claude')), 'bin/2.1.347/claude is still there');
+  assert.ok(existsSync(binaryPathOf(paths, NEW)));
+  assert.equal(await installedBinary(paths, { version: OLD, now: time.now }), join(folderOf(paths, OLD), 'claude'), 'and still the old session\'s binary');
+});
+
+const binaryPathOf = (paths: ReturnType<typeof scratch>, version: string) => binaryPath(paths, version);
+
+test('S1: resolving a binary records its user with the process start time, and the time of its last use', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  await installedBinary(paths, { version: OLD, now: time.now });
+  assert.equal(readFileSync(join(folderOf(paths, OLD), '.users', String(process.pid)), 'utf8').trim(), `${process.pid} ${startOf(process.pid)}`);
+  assert.equal(lastUsed(paths, OLD), String(time.now()));
+  // The previous binary of a newer pin is a use as well.
+  place(paths, '2.1.300');
+  time.set(time.now() + HOUR);
+  assert.equal(await previousBinary(paths, { version: OLD, now: time.now }), join(folderOf(paths, '2.1.300'), 'claude'));
+  assert.ok(existsSync(join(folderOf(paths, '2.1.300'), '.users', String(process.pid))));
+  assert.equal(lastUsed(paths, '2.1.300'), String(time.now()));
+  // A later use refreshes the mark.
+  time.set(time.now() + HOUR);
+  await installedBinary(paths, { version: OLD, now: time.now });
+  assert.equal(lastUsed(paths, OLD), String(time.now()));
+});
+
+test('S1: a user whose process is gone does not protect a version unused for more than a day, and its entry is removed', async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  place(paths, '2.1.340');
+  const dead = deadPid();
+  for (const version of [OLD, '2.1.340']) userEntry(paths, version, dead, `${dead} 12345`);
+  markUsed(paths, OLD, time.now() - DAY - 1);
+  markUsed(paths, '2.1.340', time.now() - HOUR);
+  await installPin(paths, NEW, time.now);
+  assert.equal(existsSync(folderOf(paths, OLD)), false, 'unused for more than a day and no live user: deleted');
+  assert.ok(existsSync(join(folderOf(paths, '2.1.340'), 'claude')), 'used an hour ago: kept');
+  assert.equal(existsSync(join(folderOf(paths, '2.1.340'), '.users', String(dead))), false, 'the dead user\'s entry is gone');
+});
+
+test('S1: a pid that was reused by another process (another start time) does not protect a version', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  place(paths, '2.1.340');
+  // This very process is alive, but it did not start at the time the entry says.
+  for (const version of [OLD, '2.1.340']) userEntry(paths, version, process.pid, `${process.pid} 1`);
+  markUsed(paths, OLD, time.now() - 2 * DAY);
+  markUsed(paths, '2.1.340', time.now() - HOUR);
+  await installPin(paths, NEW, time.now);
+  assert.equal(existsSync(folderOf(paths, OLD)), false);
+  assert.ok(existsSync(join(folderOf(paths, '2.1.340'), 'claude')));
+  assert.equal(existsSync(join(folderOf(paths, '2.1.340'), '.users', String(process.pid))), false, 'the entry of the reused pid is removed');
+});
+
+test('S1: a live user with this very start time protects a version unused for any time', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  userEntry(paths, OLD, process.pid, `${process.pid} ${startOf(process.pid)}`);
+  markUsed(paths, OLD, time.now() - 30 * DAY);
+  await installPin(paths, NEW, time.now);
+  assert.ok(existsSync(join(folderOf(paths, OLD), 'claude')));
+  assert.ok(existsSync(join(folderOf(paths, OLD), '.users', String(process.pid))), 'a live entry is not removed');
+});
+
+test('S1: a version without a live user is deleted only after more than 24 hours since its last use', async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, '2.1.330');
+  place(paths, '2.1.331');
+  place(paths, '2.1.332');
+  markUsed(paths, '2.1.330', time.now() - DAY + 1);
+  markUsed(paths, '2.1.331', time.now() - DAY);
+  markUsed(paths, '2.1.332', time.now() - DAY - 1);
+  await installPin(paths, NEW, time.now);
+  assert.deepEqual(readdirSync(paths.binDir).sort(), ['2.1.330', '2.1.331', NEW]);
+  assert.equal(lastUsed(paths, '2.1.330'), String(time.now() - DAY + 1), 'the mark of a kept version is not refreshed by the cleanup');
+});
+
+test('S2: a version without a last-use mark is kept when first seen, marked, and its day starts then', async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, '2.1.330');
+  await installPin(paths, NEW, time.now);
+  assert.ok(existsSync(join(folderOf(paths, '2.1.330'), 'claude')), 'left by code without the mark: kept');
+  assert.equal(lastUsed(paths, '2.1.330'), String(time.now()));
+  // A later install, after a day and a bit: now it is old enough.
+  time.set(time.now() + DAY + 1);
+  place(paths, '2.1.349');
+  rmSync(folderOf(paths, NEW), { recursive: true });
+  await installPin(paths, '2.1.350', time.now);
+  assert.equal(existsSync(folderOf(paths, '2.1.330')), false);
+  assert.ok(existsSync(folderOf(paths, '2.1.349')), 'but 2.1.349, first seen just now, is kept');
+});
+
+test('S3: registering a use waits for a lock held by a live process, then goes on and leaves no lock', async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  const lock = join(paths.binDir, '.lock');
+  writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' });
+  let done = false;
+  const pending = installedBinary(paths, { version: OLD }).then((bin) => { done = true; return bin; });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(done, false, 'waits while the lock is held');
+  assert.equal(existsSync(join(folderOf(paths, OLD), '.users')), false, 'and writes nothing');
+  rmSync(lock);
+  assert.equal(await pending, join(folderOf(paths, OLD), 'claude'));
+  assert.ok(existsSync(join(folderOf(paths, OLD), '.users', String(process.pid))));
+  assert.equal(existsSync(lock), false);
+});
+
+test('S3: the cleanup of an install waits for the lock too, so it does not delete a version a user is registering', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  markUsed(paths, OLD, time.now() - 5 * DAY);
+  const lock = join(paths.binDir, '.lock');
+  writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' });
+  let done = false;
+  const pending = installPin(paths, NEW, time.now).then(() => { done = true; });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(done, false);
+  assert.ok(existsSync(join(folderOf(paths, OLD), 'claude')), 'nothing deleted while the lock is held');
+  // The holder registers its use of 2.1.347 and lets go.
+  userEntry(paths, OLD, process.pid, `${process.pid} ${startOf(process.pid)}`);
+  rmSync(lock);
+  await pending;
+  assert.ok(existsSync(join(folderOf(paths, OLD), 'claude')), 'the cleanup saw the user registered under the lock');
+  assert.equal(existsSync(lock), false);
+});
+
+test('S3: a lock whose process is dead, or that is older than ten minutes, is taken over', async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  const lock = join(paths.binDir, '.lock');
+  writeFileSync(lock, `${deadPid()}\n`);
+  assert.equal(await installedBinary(paths, { version: OLD }), join(folderOf(paths, OLD), 'claude'));
+  assert.equal(existsSync(lock), false);
+  rmSync(join(folderOf(paths, OLD), '.users'), { recursive: true });
+  // Held by a live process (this one), but for eleven minutes.
+  writeFileSync(lock, `${process.pid}\n`);
+  const old = new Date(Date.now() - 11 * 60_000);
+  utimesSync(lock, old, old);
+  assert.equal(await installedBinary(paths, { version: OLD }), join(folderOf(paths, OLD), 'claude'));
+  assert.ok(existsSync(join(folderOf(paths, OLD), '.users', String(process.pid))));
+  assert.equal(existsSync(lock), false);
+});
+
+test('S3: concurrent registrations and installs leave one consistent folder and no lock', async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  markUsed(paths, OLD, time.now() - 3 * DAY);
+  await Promise.all([
+    installedBinary(paths, { version: OLD, now: time.now }),
+    installPin(paths, NEW, time.now),
+    installedBinary(paths, { version: OLD, now: time.now }),
+  ]);
+  // Either the use was registered first (kept) or the cleanup came first (deleted whole); never half of one.
+  const left = readdirSync(paths.binDir).sort();
+  assert.ok(left.length === 1 && left[0] === NEW || left.length === 2 && left[0] === OLD && left[1] === NEW, left.join());
+  if (left.includes(OLD)) assert.ok(existsSync(join(folderOf(paths, OLD), 'claude')));
+});
+
+test('S3: stale .trash-* folders left by a crashed cleanup are removed by the next one', async () => {
+  const paths = scratch();
+  const time = clock();
+  mkdirSync(join(paths.binDir, '.trash-999-abcd'), { recursive: true });
+  writeFileSync(join(paths.binDir, '.trash-999-abcd', 'claude'), 'half deleted');
+  place(paths, OLD);
+  markUsed(paths, OLD, time.now() - 2 * DAY);
+  await installPin(paths, NEW, time.now);
+  assert.deepEqual(readdirSync(paths.binDir), [NEW], 'neither the stale trash nor the unused version is left');
+});
+
+test('S3: the download is still checked against the pin and its --version before any version is removed', async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  markUsed(paths, OLD, time.now() - 5 * DAY);
+  const pkg = fakePackage({ version: '2.1.299' });
+  await assert.rejects(ensureBinary(paths, { fetch: stubFetch(pkg.tgz).fetch, platform: 'linux-x64', pinned: pinned(pkg.integrity), version: NEW, now: time.now }), /reports 2\.1\.299, expected 2\.1\.348$/);
+  assert.deepEqual(readdirSync(paths.binDir), [OLD]);
+  await assert.rejects(ensureBinary(paths, { fetch: stubFetch(fakePackage({ version: NEW }).tgz).fetch, platform: 'linux-x64', pinned: pinned('sha512-nope'), version: NEW, now: time.now }), /does not match its pin/);
+  assert.deepEqual(readdirSync(paths.binDir), [OLD]);
+});
+
+test('S4: newerVersion names an installed version newer than the pin whose binary reports it, and nothing else', async () => {
+  const paths = scratch();
+  assert.equal(await newerVersion(paths, { version: OLD }), undefined);
+  place(paths, '2.1.340');
+  place(paths, '2.1.360', '9.9.9');
+  place(paths, 'not-a-version');
+  assert.equal(await newerVersion(paths, { version: OLD }), undefined, 'older, other-reporting and misnamed folders do not count');
+  place(paths, NEW);
+  place(paths, '2.1.349');
+  assert.equal(await newerVersion(paths, { version: OLD }), '2.1.349', 'the newest');
+  assert.equal(await newerVersion(paths, { version: '2.1.349' }), undefined, 'the pin itself is not newer than the pin');
+});
+
+test('S4: the message of a replaced pin names both versions', () => {
+  assert.equal(replacedMessage(OLD, NEW), 'Claude Code 2.1.347 was replaced by an update from another pi session (2.1.348 is installed). Restart this session to use it.');
+});
+
+test('S5: ensureBinary does not download a pin older than an installed version; it says the pin was replaced', async () => {
+  const paths = scratch();
+  place(paths, NEW);
+  const asked: string[] = [];
+  const pkg = fakePackage({ version: OLD });
+  const { fetch, urls } = stubFetch(pkg.tgz);
+  const error = await ensureBinary(paths, { fetch, platform: 'linux-x64', pinned: pinned(pkg.integrity), version: OLD, confirm: async (q) => { asked.push(q); return true; } }).catch((e) => e);
+  assert.ok(error instanceof PinReplaced);
+  assert.equal(error.message, 'Claude Code 2.1.347 was replaced by an update from another pi session (2.1.348 is installed). Restart this session to use it.');
+  assert.deepEqual(urls, [], 'nothing downloaded');
+  assert.deepEqual(asked, [], 'nothing asked');
+  assert.equal(existsSync(folderOf(paths, OLD)), false);
+  assert.ok(existsSync(join(folderOf(paths, NEW), 'claude')), 'the newer version is untouched');
+});
+
+// --- Follow-up: the lock takeover, the use records under contention, and systems without /proc (S8-S10). ---
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const lockOf = (paths: ReturnType<typeof scratch>) => join(paths.binDir, '.lock');
+
+test('S8: two takers that both judged the same lock stale never hold the lock together', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  writeFileSync(lockOf(paths), `${deadPid()}\n`);
+  let inside = 0;
+  let most = 0;
+  let judged = 0;
+  let bothJudged!: () => void;
+  const both = new Promise<void>((r) => { bothJudged = r; });
+  let someoneHolds!: () => void;
+  const holds = new Promise<void>((r) => { someoneHolds = r; });
+  // The taker whose judgement came first goes on once both have judged; the other is held back until that one holds the lock it took.
+  const afterJudgedStale = async () => {
+    const me = ++judged;
+    if (me === 2) bothJudged();
+    await both;
+    if (me === 2) await holds;
+  };
+  const hold = async () => {
+    most = Math.max(most, ++inside);
+    someoneHolds();
+    await sleep(100);
+    inside--;
+  };
+  const first = lib.withBinaryLock(paths, hold, { afterJudgedStale });
+  const second = lib.withBinaryLock(paths, hold, { afterJudgedStale });
+  await Promise.all([first, second]);
+  assert.equal(most, 1, 'the later taker displaced the lock the earlier one had taken');
+  assert.equal(existsSync(lockOf(paths)), false, 'the last holder leaves no lock');
+  assert.deepEqual(readdirSync(paths.binDir), [], 'and no leftover');
+});
+
+test('S8: a holder taken over after a hang does not remove its successor\'s lock when it lets go', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  let releaseHung!: () => void;
+  const hungGoesOn = new Promise<void>((r) => { releaseHung = r; });
+  let hungInside = false;
+  const hung = lib.withBinaryLock(paths, async () => { hungInside = true; await hungGoesOn; });
+  while (!hungInside) await sleep(5);
+  // The hung holder's lock is over ten minutes old: another session takes it over.
+  const old = new Date(Date.now() - 11 * 60_000);
+  utimesSync(lockOf(paths), old, old);
+  let releaseSuccessor!: () => void;
+  const successorGoesOn = new Promise<void>((r) => { releaseSuccessor = r; });
+  let successorInside = false;
+  const successor = lib.withBinaryLock(paths, async () => { successorInside = true; await successorGoesOn; });
+  while (!successorInside) await sleep(5);
+  const successorsLock = readFileSync(lockOf(paths), 'utf8');
+  // The hung holder wakes and lets go: the lock now is the successor's, and stays.
+  releaseHung();
+  await hung;
+  const kept = existsSync(lockOf(paths)) && readFileSync(lockOf(paths), 'utf8');
+  releaseSuccessor();
+  await successor;
+  assert.equal(kept, successorsLock, 'the successor still holds its lock');
+  assert.equal(existsSync(lockOf(paths)), false, 'the successor removes its own lock');
+});
+
+test('S8: letting go removes the lock of this process only', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  await lib.withBinaryLock(paths, async () => {
+    // Someone else's lock took its place (after a takeover): this holder must not remove it.
+    rmSync(lockOf(paths));
+    writeFileSync(lockOf(paths), `${process.pid} someone-else\n`);
+  });
+  assert.deepEqual(existsSync(lockOf(paths)) && readFileSync(lockOf(paths), 'utf8'), `${process.pid} someone-else\n`);
+});
+
+test('S8: a takeover that sets a stale lock aside leaves nothing, and a later cleanup removes leftover .lock.stale-* files over ten minutes old', async () => {
+  const paths = scratch();
+  const time = clock();
+  mkdirSync(paths.binDir, { recursive: true });
+  const crashed = join(paths.binDir, '.lock.stale-123-aaaa');
+  const recent = join(paths.binDir, '.lock.stale-124-bbbb');
+  writeFileSync(crashed, '123\n');
+  writeFileSync(recent, '124\n');
+  const old = new Date(Date.now() - 11 * 60_000);
+  utimesSync(crashed, old, old);
+  await installPin(paths, NEW, time.now);
+  assert.deepEqual(readdirSync(paths.binDir).sort(), ['.lock.stale-124-bbbb', NEW], 'the old leftover is gone, the young one kept');
+});
+
+test('S9: a lock busy for longer than the wait does not make registration skip: the use is recorded and the path returned', async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  const lock = lockOf(paths);
+  writeFileSync(lock, `${process.pid} held-by-a-live-process\n`, { flag: 'wx' });
+  const started = Date.now();
+  assert.equal(await installedBinary(paths, { version: OLD, lockWaitMs: 100 }), join(folderOf(paths, OLD), 'claude'));
+  assert.ok(Date.now() - started < 5_000, 'it waited the injected time, not 30 s');
+  assert.ok(existsSync(join(folderOf(paths, OLD), '.users', String(process.pid))), 'its use is recorded');
+  assert.ok(existsSync(join(folderOf(paths, OLD), '.last-used')));
+  assert.equal(readFileSync(lock, 'utf8'), `${process.pid} held-by-a-live-process\n`, 'the busy lock is left alone');
+  // Resolving the previous binary does the same.
+  place(paths, '2.1.300');
+  assert.equal(await previousBinary(paths, { version: OLD, lockWaitMs: 100 }), join(folderOf(paths, '2.1.300'), 'claude'));
+  assert.ok(existsSync(join(folderOf(paths, '2.1.300'), '.users', String(process.pid))));
+});
+
+test('S9: ensureBinary of an installed pin records its use too when the lock stays busy', async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  writeFileSync(lockOf(paths), `${process.pid} held\n`, { flag: 'wx' });
+  const fetch = (async () => { throw new Error('no fetch expected'); }) as typeof globalThis.fetch;
+  assert.equal(await ensureBinary(paths, { fetch, platform: 'linux-x64', version: OLD, lockWaitMs: 100 }), join(folderOf(paths, OLD), 'claude'));
+  assert.ok(existsSync(join(folderOf(paths, OLD), '.users', String(process.pid))));
+});
+
+test('S9: a binary in place whose use cannot be written is still returned, and ensureBinary neither asks nor downloads', async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  // `.users` is a file, so no entry can be written under it; the binary itself is still there.
+  writeFileSync(join(folderOf(paths, OLD), '.users'), 'in the way');
+  assert.equal(await installedBinary(paths, { version: OLD }), join(folderOf(paths, OLD), 'claude'));
+  place(paths, '2.1.300');
+  writeFileSync(join(folderOf(paths, '2.1.300'), '.users'), 'in the way');
+  assert.equal(await previousBinary(paths, { version: '2.1.301' }), join(folderOf(paths, '2.1.300'), 'claude'));
+  const asked: string[] = [];
+  const fetch = (async () => { throw new Error('no fetch expected'); }) as typeof globalThis.fetch;
+  assert.equal(await ensureBinary(paths, { fetch, platform: 'linux-x64', version: OLD, confirm: async (q) => { asked.push(q); return false; } }), join(folderOf(paths, OLD), 'claude'));
+  assert.deepEqual(asked, [], 'no download question');
+});
+
+test('S9: registering a use never recreates a version folder that a cleanup removed', async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  // The lock stays busy, so the registration does not depend on it.
+  writeFileSync(lockOf(paths), `${process.pid} held\n`, { flag: 'wx' });
+  assert.equal(await installedBinary(paths, { version: OLD, now: time.now, lockWaitMs: 50 }), join(folderOf(paths, OLD), 'claude'));
+  // Six minutes later the use is written again; the cleanup removes the folder just as this starts.
+  time.set(time.now() + 6 * 60_000);
+  let armed = true;
+  const racing = () => {
+    if (armed) {
+      armed = false;
+      rmSync(folderOf(paths, OLD), { recursive: true });
+    }
+    return time.now();
+  };
+  assert.equal(await installedBinary(paths, { version: OLD, now: racing, lockWaitMs: 50 }), undefined);
+  assert.equal(existsSync(folderOf(paths, OLD)), false, 'no version folder without its claude');
+});
+
+test('S9: a cleanup that races a registration keeps the version: a user that appeared after the check is found after the rename', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, OLD);
+  markUsed(paths, OLD, time.now() - 5 * DAY);
+  // The cleanup has looked for users (none) and is about to rename the folder when this process registers.
+  let armed = true;
+  const racing = () => {
+    if (armed) {
+      armed = false;
+      userEntry(paths, OLD, process.pid, `${process.pid} ${startOf(process.pid)}`);
+    }
+    return time.now();
+  };
+  await installPin(paths, NEW, racing);
+  assert.ok(existsSync(join(folderOf(paths, OLD), 'claude')), 'the version stays whole');
+  assert.ok(existsSync(join(folderOf(paths, OLD), '.users', String(process.pid))));
+  assert.deepEqual(readdirSync(paths.binDir).sort(), [OLD, NEW]);
+});
+
+test('S10: where /proc cannot be read, a pid that answers kill 0 counts as alive and a dead one does not', async () => {
+  const paths = scratch();
+  const time = clock();
+  const noProc = tempDir('ppc-noproc-');
+  for (const version of ['2.1.340', '2.1.341', '2.1.342']) {
+    place(paths, version);
+    markUsed(paths, version, time.now() - 5 * DAY);
+  }
+  const dead = deadPid();
+  // A start time that would not match on Linux, an init process (EPERM for a user that is not root), and a dead pid.
+  userEntry(paths, '2.1.340', process.pid, `${process.pid} 1`);
+  userEntry(paths, '2.1.341', 1, '1 1');
+  userEntry(paths, '2.1.342', dead, `${dead} 1`);
+  await installPin(paths, NEW, time.now, { procRoot: noProc });
+  assert.ok(existsSync(join(folderOf(paths, '2.1.340'), 'claude')), 'this live process is a user although its start time cannot be compared');
+  assert.ok(existsSync(join(folderOf(paths, '2.1.341'), 'claude')), 'a process that exists but cannot be signalled (EPERM) counts as alive too');
+  assert.equal(existsSync(folderOf(paths, '2.1.342')), false, 'a dead pid is no user');
+  // The entry this process writes has no start time there.
+  assert.equal(await installedBinary(paths, { version: NEW, now: time.now, procRoot: noProc }), binaryPathOf(paths, NEW));
+  assert.equal(readFileSync(join(folderOf(paths, NEW), '.users', String(process.pid)), 'utf8'), `${process.pid}\n`);
 });
