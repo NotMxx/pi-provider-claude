@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { RateLimitInfo } from '../src/billing.ts';
-import { PENDING_NOTE, UsageTracker, USAGE_FILE } from '../src/usage.ts';
+import { PENDING_NOTE, reportedUsage, UsageTracker, USAGE_FILE } from '../src/usage.ts';
 import { scratch } from './fixtures/scratch.ts';
 
 const T0 = 1_797_000_000_000; // ms
@@ -257,4 +257,28 @@ test('PRESERVE: a tracker with no shared file behaves as before: it reads and wr
   t.sync(T0);
   assert.deepEqual(shown(t), [['5h', 20]]);
   assert.equal(t.version, 1);
+});
+
+// ---- S2: what a report says, for the trace ----
+
+test('S2 reportedUsage: every window a report names with its percent, status and reset, and whether the limit is reached', () => {
+  assert.deepEqual(reportedUsage({
+    status: 'allowed_warning', rateLimitType: 'five_hour', utilization: 0.1, resetsAt: 5,
+    unifiedWindows: { five_hour: { utilization: 0.423, resetsAt: 1797392400, status: 'allowed_warning' }, seven_day: { utilization: 0.1, resetsAt: 1797900000, status: 'allowed' } },
+  }), {
+    status: 'allowed_warning', limitReached: false,
+    windows: [{ window: 'five_hour', percent: 42.3, status: 'allowed_warning', resetsAt: 1797392400 }, { window: 'seven_day', percent: 10, status: 'allowed', resetsAt: 1797900000 }],
+  }, 'the per-window entry says more of the window the top level repeats');
+  assert.deepEqual(reportedUsage({ status: 'rejected', rateLimitType: 'five_hour' }), { status: 'rejected', limitReached: true, windows: [{ window: 'five_hour', status: 'rejected' }] }, 'no figure, no percent');
+  assert.equal(reportedUsage({ status: 'allowed', unifiedWindows: { seven_day: { status: 'rejected', utilization: 1 } } }).limitReached, true, 'a rejected window is a reached limit');
+  assert.deepEqual(reportedUsage({}), { limitReached: false, windows: [] });
+});
+
+test('S2 reportedUsage: only words and numbers are kept, and at most eight windows', () => {
+  const windows = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`w_${String.fromCharCode(97 + i)}`, { utilization: 0.5 }]));
+  const r = reportedUsage({ status: 'Free text!', rateLimitType: 'five_hour', unifiedWindows: { ...windows, 'Bad Key': { utilization: 0.5 }, seven_day: { utilization: Infinity, status: 'a b', resetsAt: NaN } as never } });
+  assert.equal(r.status, undefined);
+  assert.equal(r.windows.length, 8);
+  assert.ok(r.windows.every((w) => /^[a-z_]+$/.test(w.window)));
+  assert.deepEqual(reportedUsage({ rateLimitType: 'seven_day', unifiedWindows: { seven_day: { utilization: Infinity, status: 'a b', resetsAt: NaN } as never } }).windows, [{ window: 'seven_day' }]);
 });

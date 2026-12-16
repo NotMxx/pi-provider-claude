@@ -228,3 +228,36 @@ export function usageSource(tracker: UsageTracker): UsageSource {
     },
   };
 }
+
+/** One plan window of a report, as the trace records it: its name, the percent used (when Claude Code gave a figure), its status and reset (seconds). */
+export interface ReportedWindow { window: string; percent?: number; status?: string; resetsAt?: number }
+
+const WORD = /^[a-z][a-z_]{0,39}$/;
+const MOST_WINDOWS = 8;
+
+/**
+ * What one `rate_limit_info` says, for the trace: every window it names (the top-level one, then each of `unifiedWindows`, which
+ * says more of the window it repeats) with its percent (`utilization` times 100, to a tenth), status and reset, and whether any is
+ * rejected. Only what Claude Code gave: a window with no figure has no percent. Only words of letters and underscores are kept.
+ */
+export function reportedUsage(info: RateLimitInfo): { status?: string; limitReached: boolean; windows: ReportedWindow[] } {
+  const entries: [string, { utilization?: unknown; resetsAt?: unknown; status?: unknown }][] = [];
+  if (info.rateLimitType !== undefined) entries.push([info.rateLimitType, { utilization: info.utilization, resetsAt: info.resetsAt, status: info.status }]);
+  for (const [key, w] of Object.entries(info.unifiedWindows ?? {})) if (w && typeof w === 'object') entries.push([key, w]);
+  const windows = new Map<string, ReportedWindow>();
+  for (const [key, w] of entries) {
+    if (!WORD.test(key) || (!windows.has(key) && windows.size >= MOST_WINDOWS)) continue;
+    windows.set(key, {
+      window: key,
+      ...(finite(w.utilization) ? { percent: Math.round(w.utilization * 1000) / 10 } : {}),
+      ...(typeof w.status === 'string' && WORD.test(w.status) ? { status: w.status } : {}),
+      ...(finite(w.resetsAt) ? { resetsAt: w.resetsAt } : {}),
+    });
+  }
+  const list = [...windows.values()];
+  return {
+    ...(typeof info.status === 'string' && WORD.test(info.status) ? { status: info.status } : {}),
+    limitReached: info.status === 'rejected' || list.some((w) => w.status === 'rejected'),
+    windows: list,
+  };
+}

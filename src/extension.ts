@@ -12,7 +12,7 @@ import { signInState } from './account.ts';
 import { assertNotBlocked, declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, newerVersion, PinReplaced, PINNED, previousBinary } from './binary.ts';
+import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, newerVersion, PinReplaced, PINNED, previousBinary, type BinaryNote } from './binary.ts';
 import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
 import { gentleConfigHome, syncOverlay } from './gentle-shell.ts';
@@ -20,6 +20,7 @@ import { registerIdleCompaction } from './idle-compaction.ts';
 import { priceAtListRates, type RatesLookup } from './cost.ts';
 import { claudeModels } from './models.ts';
 import { missingPiApis, piTooOldMessage, runningPiVersion } from './pi-check.ts';
+import { reasoned } from './provider/observe.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
 import { openTrace, type Trace } from './trace.ts';
@@ -64,15 +65,16 @@ const largest = Math.max(...Object.values(PINNED).map((pin) => pin.bytes ?? 0));
  * neither is there, or the sign-in is missing, it says what to do: it never downloads on its own. A pin that another pi
  * session replaced with a newer one (same data folder) is told to restart; a newer version is never run.
  */
-async function usableBinary(paths: DataPaths): Promise<string> {
-  const bin = (await installedBinary(paths)) ?? (await previousBinary(paths));
+async function usableBinary(paths: DataPaths, note?: BinaryNote): Promise<string> {
+  const bin = (await installedBinary(paths, note ? { note } : {})) ?? (await previousBinary(paths, note ? { note } : {}));
   if (!bin) {
     const newer = await newerVersion(paths);
-    if (newer) throw new PinReplaced(CLAUDE_CODE_VERSION, newer);
-    throw new Error(`Claude Code ${CLAUDE_CODE_VERSION} is not installed for pi-provider-claude. Run /claude-login: it asks before ` +
-      `downloading it (about ${mb(largest)} MB) and then signs you in to your Claude subscription.`);
+    // Each failure carries the reason the diagnostic trace records for it (the messages are the owner's, the trace never holds them).
+    if (newer) throw reasoned(new PinReplaced(CLAUDE_CODE_VERSION, newer), 'pin-replaced');
+    throw reasoned(new Error(`Claude Code ${CLAUDE_CODE_VERSION} is not installed for pi-provider-claude. Run /claude-login: it asks before ` +
+      `downloading it (about ${mb(largest)} MB) and then signs you in to your Claude subscription.`), 'binary-missing');
   }
-  if (signInState(paths) === false) throw new Error('Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.');
+  if (signInState(paths) === false) throw reasoned(new Error('Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.'), 'not-signed-in');
   return bin;
 }
 
@@ -213,7 +215,7 @@ export function createExtension(options: ExtensionOptions = {}) {
     // two writers would each count the size of a file on their own and not share its cap.
     let sharedTrace: Trace | undefined;
     const trace = () => sharedTrace ??= (options.openTrace ?? openTrace)(paths, () => readClaudeSettings(paths.data));
-    const open = () => service ??= openClaudeService({ paths, binary: () => usableBinary(paths), extraUsage, trace: trace(), onRateLimit: (info) => planUsage.record(info), ...(options.rates ? { rates: options.rates } : {}), onCostUnpriced: costUnpriced });
+    const open = () => service ??= openClaudeService({ paths, binary: (note) => usableBinary(paths, note), extraUsage, trace: trace(), onRateLimit: (info) => planUsage.record(info), ...(options.rates ? { rates: options.rates } : {}), onCostUnpriced: costUnpriced });
     pi.on('session_shutdown', async () => {
       const closing = service;
       service = undefined;

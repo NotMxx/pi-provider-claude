@@ -5,7 +5,7 @@
 // The extension passes only a few variables through, so the fake finds its files in CLAUDE_CONFIG_DIR, which it always gets.
 // `script.json` there: an array of { match?: string, steps: Step[] }. The first entry whose `match` appears in the
 // system prompt is used; its position is kept in `script.json.<entry>.pos`, so it continues across processes.
-// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args, callAs?}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs?, diagnostics?, local?, syntheticNote?, responseModel?, resultDelayMs? }
+// Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args, callAs?}], usage?, stop?, error?, crash?, slowMs?, crashCode?, crashSignal?, repeatReport?, limit?, overage?, overageInUse?, billingDelayMs?, diagnostics?, local?, syntheticNote?, responseModel?, resultDelayMs? }
 // A tool call to a name the host's tool list does not have is answered by the fake itself, as Claude Code does ("No such tool
 // available"): it never reaches the host (log `mcp-skipped`). `callAs: { name?, args?, id? }` makes the call to the host with another
 // name, arguments or tool_use id than the answer's tool_use block has. As Claude Code does (2.1.348), the call names its tool_use
@@ -32,7 +32,8 @@
 // `diagnostics` goes out on the message as the API reports it (`{ cache_miss_reason: { type } }`), for Claude Code to pass on.
 // `overage` marks the response as drawn from usage credits (Extra Usage) with `isUsingOverage` (a plan window used up);
 // `overageInUse` marks it the way Anthropic reports third-party Extra Usage billing (`overageInUse`, `rateLimitType: overage`).
-// The billing state goes out as a `rate_limit_event` after the message ends, and only when it changed, as Claude Code does.
+// The billing state goes out as a `rate_limit_event` after the message ends, and only when it changed, as Claude Code does
+// (`repeatReport` sends it again as it was, which Claude Code does not do, to see how a reader treats a report read again).
 // `resetsAt` adds the plan window's reset time to the billing report; `rateLimit` merges any other fields into it.
 // `limit` is a rate_limit_info sent with status `rejected`, followed by an error result, as when the plan limit is reached.
 // An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports; and `exitDelayMs`, how
@@ -138,7 +139,12 @@ function commandOf(content) {
 async function respond() {
   if (queued) { log({ kind: 'injected-user', count: queued }); queued = 0; }
   const step = nextStep();
-  if (step.crash) { process.stderr.write(typeof step.crash === 'string' ? step.crash : 'fake crash: something broke\n'); process.exit(3); }
+  if (step.crash) {
+    process.stderr.write(typeof step.crash === 'string' ? step.crash : 'fake crash: something broke\n');
+    // `crashSignal` ends the process by that signal (it ends with no code); `crashCode` is the exit code (default 3).
+    if (step.crashSignal) { process.kill(process.pid, step.crashSignal); await sleep(5_000); }
+    process.exit(step.crashCode ?? 3);
+  }
   if (step.limit) {
     out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', ...step.limit } });
     out({ type: 'result', subtype: 'success', is_error: true, result: 'Claude AI usage limit reached' });
@@ -201,7 +207,7 @@ async function respond() {
   out({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: stop }, usage: { output_tokens: usage.output_tokens } } });
   out({ type: 'stream_event', event: { type: 'message_stop' } });
   // As Claude Code 2.1.346 does: the billing state after the message has ended, and only when it changed.
-  if (JSON.stringify(info) !== lastInfo) {
+  if (JSON.stringify(info) !== lastInfo || step.repeatReport) {
     lastInfo = JSON.stringify(info);
     // `billingDelayMs`: the report comes late (a loaded machine), after the extension stopped waiting for it.
     if (step.billingDelayMs) setTimeout(() => { out({ type: 'rate_limit_event', rate_limit_info: info }); log({ kind: 'late-billing' }); }, step.billingDelayMs);

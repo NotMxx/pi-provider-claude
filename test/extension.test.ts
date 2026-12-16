@@ -1179,3 +1179,49 @@ test('API-equivalent cost off: an unreadable catalog is never asked about, and n
   assert.deepEqual(pi.shown.notify, []);
   await pi.emit('session_shutdown');
 });
+
+// S2 (trace): why a turn that never reached a process failed, and the binary's events, from the extension's own wiring.
+const traceOf = (paths: DataPaths, session = 'session-1'): any[] => readFileSync(join(paths.traceDir, `${session}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+
+test('S2 trace: a turn with no binary records binary-missing, and one with the binary but no sign-in records not-signed-in', async () => {
+  const none = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  mkdirSync(none.data, { recursive: true });
+  writeFileSync(join(none.data, 'settings.json'), JSON.stringify({ trace: true }));
+  await turn(load(none).providers[0]!, [user('Hi')]);
+  const end = traceOf(none).filter((e) => e.event === 'turn-end').at(-1);
+  assert.deepEqual([end.stopReason, end.reason, end.phase], ['error', 'binary-missing', 'binary']);
+  assert.deepEqual(traceOf(none).map((e) => e.event), ['turn', 'turn-end']);
+
+  const signedOut = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(signedOut, [{ steps: [{ text: 'never' }] }]);
+  writeFileSync(join(signedOut.data, 'settings.json'), JSON.stringify({ trace: true }));
+  rmSync(join(signedOut.configDir, '.credentials.json'));
+  await turn(load(signedOut).providers[0]!, [user('Hi')]);
+  assert.equal(traceOf(signedOut).filter((e) => e.event === 'turn-end').at(-1).reason, 'not-signed-in');
+});
+
+test('S2 trace: a pin another session replaced records pin-replaced', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  mkdirSync(join(paths.binDir, '99.0.0'), { recursive: true });
+  writeFileSync(join(paths.binDir, '99.0.0', 'claude'), `#!/bin/sh\nif [ "$1" = --version ]; then echo "99.0.0 (Claude Code)"; exit 0; fi\n`, { mode: 0o700 });
+  mkdirSync(paths.data, { recursive: true });
+  writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ trace: true }));
+  await turn(load(paths).providers[0]!, [user('Hi')]);
+  assert.equal(traceOf(paths).filter((e) => e.event === 'turn-end').at(-1).reason, 'pin-replaced');
+});
+
+test('S2 trace: the binary\'s use record reaches the turn\'s trace through the extension, and nothing of it is written with the trace off', async () => {
+  const on = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(on, [{ steps: [{ text: 'Hello.' }] }]);
+  writeFileSync(join(on.data, 'settings.json'), JSON.stringify({ trace: true }));
+  const r = await turn(load(on).providers[0]!, [user('Hi')]);
+  assert.equal(r.msg.stopReason, 'stop');
+  const use = traceOf(on).find((e) => e.event === 'binary-use');
+  assert.ok(use, JSON.stringify(traceOf(on).map((e) => e.event)));
+  assert.deepEqual([use.version, use.registered, typeof use.swept], [CLAUDE_CODE_VERSION, true, 'number']);
+
+  const off = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(off, [{ steps: [{ text: 'Hello.' }] }]);
+  await turn(load(off).providers[0]!, [user('Hi')]);
+  assert.equal(existsSync(off.traceDir), false);
+});
