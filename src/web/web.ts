@@ -1,7 +1,7 @@
 // What the web tools ask Claude Code, from sottile-plugin-claude's `src/web/web.ts`: Claude Code's own `WebSearch` for a
 // search and its `WebFetch` to read a page, each one run on Haiku with only that tool, which it must use. Each call is a
 // turn on the owner's Claude plan.
-import { EXTRACT_SYSTEM, parseModelResults, RESULTS_FORMAT, type SearchResult } from './prompts.ts';
+import { capAnswer, EXTRACT_SYSTEM, parseModelResults, RESULTS_FORMAT, type SearchResult } from './prompts.ts';
 import { webLimiter, type Limiter } from './limit.ts';
 import type { ClaudeRun, RunClaude } from './run.ts';
 
@@ -50,10 +50,11 @@ export function webRequests(run: RunClaude, limiter: Limiter = webLimiter): WebR
     async fetch(url, question, options = {}) {
       if (typeof url !== 'string' || !isWebUrl(url)) throw new Error('claude_web_fetch needs an http or https URL');
       const ask = typeof question === 'string' && question.trim() ? question : 'Give the text of the page.';
-      return limited({
+      const answer = await limited({
         system: WEBFETCH_SYSTEM, prompt: `URL: ${url}\nQuestion: ${ask}`, tools: 'WebFetch', requireTool: 'WebFetch',
         model: WEB_MODEL, timeoutMs: TIMEOUT_MS,
       }, options);
+      return capAnswer(answer);
     },
   };
 }
