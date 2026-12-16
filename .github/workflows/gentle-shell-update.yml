@@ -333,10 +333,11 @@ jobs:
           if [ "$RESOLVE" = failure ]; then
             file "Gentle Shell update: it could not be checked (network or setup)" "The gentle-shell-update workflow could not find out whether there is a newer Gentle Shell than the pin. The pin is unchanged. Run: $RUN"
           elif [ "$CONTRACT" = failure ] && [ -n "$REPORT" ]; then
-            # The title and body come from scripts/pin-gentle-shell.ts (bounded, with no control characters and no backtick).
-            title=$(base64 -d <<< "$REPORT" | jq -r '.title')
-            body=$(base64 -d <<< "$REPORT" | jq -r '.body')
-            file "$title" "$body" update
+            # The body comes from the contract job, where the new gentle-pi already ran: it is not trusted here. The title is
+            # fixed (the one scripts/pin-gentle-shell.ts uses), and the body is bounded again, stripped of control characters
+            # and backticks, and its mentions broken, so it cannot ping anyone or exceed the issue size.
+            body=$(base64 -d <<< "$REPORT" | jq -r '.body // ""' | tr -d '\000-\010\013-\037\177`' | sed 's/@/@\xe2\x80\x8b/g' | head -c 8000)
+            file 'Gentle Shell breaks a workaround of the extension' "$body"$'\n\n'"Run: $RUN" update
           elif [ "$CONTRACT" = failure ]; then
             file "Gentle Shell $VERSION could not be checked (network or setup)" "The gentle-shell-update workflow could not run the contract tests against gentle-pi $VERSION. The pin is unchanged. Run: $RUN"
           elif [ "$PR" = failure ]; then

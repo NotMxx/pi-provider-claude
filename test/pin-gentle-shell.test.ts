@@ -467,3 +467,10 @@ test('upstream: an answer that is not that issue, or cannot be read, is an error
     }
   }
 });
+
+test('the report job trusts no text from the contract job: a fixed title, and the body bounded, stripped and without mentions', () => {
+  const workflow = readFileSync(join(root, UPDATE), 'utf8');
+  assert.doesNotMatch(workflow, /REPORT".*\.title/, 'the title is never read from the contract job');
+  assert.match(workflow, /file 'Gentle Shell breaks a workaround of the extension' "\$body"/, 'the issue title is fixed in the report job');
+  assert.match(workflow, /body=\$\(base64 -d <<< "\$REPORT" \| jq -r '\.body \/\/ ""' \| tr -d '[^']*`' \| sed 's\/@\/@\\xe2\\x80\\x8b\/g' \| head -c 8000\)/, 'the body is stripped of control characters and backticks, its mentions broken, and bounded');
+});
