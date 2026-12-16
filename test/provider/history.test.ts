@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PROVIDER_ID } from '../../src/env.ts';
-import { fingerprint, sessionFile, toAnthropic, TOOL_PREFIX } from '../../src/provider/history.ts';
+import * as piAi from '@earendil-works/pi-ai';
+import { fingerprint, sessionFile, systemReminder, toAnthropic, TOOL_PREFIX, toolId } from '../../src/provider/history.ts';
 
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const assistant = (content: any[], extra: Record<string, unknown> = {}): any =>
@@ -69,4 +70,52 @@ test('a fingerprint ignores what pi adds around a message: signatures, usage, ti
   const b = { ...assistant([{ type: 'thinking', thinking: 'x', thinkingSignature: 's2' }, { type: 'text', text: 'y' }]), timestamp: 99, usage: { ...usage, input: 5 } };
   assert.equal(fingerprint(a), fingerprint(b));
   assert.notEqual(fingerprint(a), fingerprint(assistant([{ type: 'text', text: 'y' }])));
+});
+
+test('tool ids are capped at 64 characters after the character replacement, the same on the call and its result; ids of 64 or fewer are unchanged', () => {
+  const long = `call|${'x'.repeat(100)}`;
+  const exact = 'y'.repeat(64);
+  const short = 'toolu_01-A_b';
+  const capped = `call_${'x'.repeat(59)}`;
+  const messages: any[] = [
+    { role: 'user', content: 'go', timestamp: 1 },
+    assistant([{ type: 'toolCall', id: long, name: 'read', arguments: {} }, { type: 'toolCall', id: exact, name: 'read', arguments: {} }, { type: 'toolCall', id: short, name: 'read', arguments: {} }]),
+    ...[long, exact, short].map((id) => ({ role: 'toolResult', toolCallId: id, toolName: 'read', content: [{ type: 'text', text: 'A' }], isError: false, timestamp: 1 })),
+  ];
+  const [, asked, answered] = toAnthropic(messages, {});
+  assert.deepEqual(asked!.content.map((b) => b.id), [capped, exact, short]);
+  assert.deepEqual(answered!.content.map((b) => b.tool_use_id), [capped, exact, short]);
+  assert.equal(capped.length, 64);
+  assert.equal(toolId('a'.repeat(65)), 'a'.repeat(64));
+  assert.equal(toolId('a|'.repeat(40)), 'a_'.repeat(32));
+});
+
+const reminder = (text: string) => `<system-reminder>\n${text}\n</system-reminder>`;
+
+test('a later system message is a reminder as pi-ai renders it: content only, sections updated, sections removed, several joined', () => {
+  const contentOnly: any = { role: 'system', content: 'Be brief.', timestamp: 1 };
+  const blocks: any = { role: 'system', content: [{ type: 'text', text: 'One.' }, { type: 'text', text: 'Two.' }], timestamp: 1 };
+  const updated: any = { role: 'system', content: 'New rules.', sections: { Style: 'Be terse.' }, timestamp: 1 };
+  const removed: any = { role: 'system', content: '', sections: { Style: null }, timestamp: 1 };
+  assert.equal(systemReminder([contentOnly]), reminder('Be brief.'));
+  assert.equal(systemReminder([blocks]), reminder('One.\nTwo.'));
+  assert.equal(systemReminder([updated]), reminder('New rules.\n\nUpdated system prompt section "Style":\n\nBe terse.'));
+  assert.equal(systemReminder([removed]), reminder('Removed system prompt section "Style".'));
+  assert.equal(systemReminder([contentOnly, updated, removed]), reminder(['Be brief.', 'New rules.\n\nUpdated system prompt section "Style":\n\nBe terse.', 'Removed system prompt section "Style".'].join('\n\n')));
+  for (const m of [contentOnly, blocks, updated, removed]) assert.equal(systemReminder([m]), reminder(piAi.renderSystemMessageUpdate(m)), 'the text is pi-ai\'s own');
+  assert.equal(systemReminder([{ role: 'system', content: '', timestamp: 1 } as any]), '', 'a message that says nothing is no reminder');
+});
+
+test('a malformed system message never throws: what is renderable is rendered', () => {
+  const missing: any = { role: 'system', sections: { Style: 'Be terse.' }, timestamp: 1 };
+  const nulled: any = { role: 'system', content: null, sections: { Style: null }, timestamp: 1 };
+  const noText: any = { role: 'system', content: [{ type: 'text' }, { type: 'text', text: 'Kept.' }, { type: 'image' }, null], timestamp: 1 };
+  const badSections: any = { role: 'system', content: 'Hi.', sections: 'oops', timestamp: 1 };
+  const badValue: any = { role: 'system', content: 'Hi.', sections: { A: 3, B: 'ok' }, timestamp: 1 };
+  assert.equal(systemReminder([missing]), reminder('Updated system prompt section "Style":\n\nBe terse.'));
+  assert.equal(systemReminder([nulled]), reminder('Removed system prompt section "Style".'));
+  assert.equal(systemReminder([noText]), reminder('Kept.'));
+  assert.equal(systemReminder([badSections]), reminder('Hi.'));
+  assert.equal(systemReminder([badValue]), reminder('Hi.\n\nUpdated system prompt section "B":\n\nok'));
+  assert.equal(systemReminder([{ role: 'system' } as any, { role: 'system', content: 7 } as any]), '');
 });

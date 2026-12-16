@@ -622,6 +622,70 @@ test('an answer whose only call is to a tool pi lacks: Claude Code answers it it
   await goOn(t, made, s, messages, requests[1]!);
 });
 
+// An orphan tool call (pi's history has no result for it: a crash while tools run, or /tree to that assistant entry)
+// must reach the API paired with a result. Claude Code repairs the pairing itself ("ensureToolResultPairing").
+test('an orphan tool call in a rebuilt history reaches the API with a result', async (t) => {
+  const call = (id: string) => ({ type: 'toolCall', id, name: 'read_note', arguments: { name: 'a' } });
+  const asst = (content: any[], stopReason: string) => ({ role: 'assistant', api: MODEL.api, provider: MODEL.provider, model: MODEL.id, content, stopReason, timestamp: 1,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }) as any;
+  const result = { role: 'toolResult', toolCallId: 'c1', toolName: 'read_note', content: [{ type: 'text', text: 'A' }], isError: false, timestamp: 1 } as any;
+  const histories: Message[][] = [
+    [user('go'), asst([call('c1')], 'toolUse'), user('next')],
+    [user('go'), asst([call('c1')], 'toolUse'), user('next'), asst([{ type: 'text', text: 'ok' }], 'stop'), user('more')],
+    [user('go'), asst([call('c1'), call('c2')], 'toolUse'), result, user('next')],
+  ];
+  for (const messages of histories) {
+    const from = api.requests.length;
+    api.reply = () => ({ blocks: [{ type: 'text', text: 'fine' }] });
+    const answer = await turn(service(), messages);
+    assert.equal(answer.stopReason, 'stop', answer.errorMessage);
+    const sent = since(from)[0]!.body.messages;
+    t.diagnostic(JSON.stringify(sent.map((m: any) => [m.role, Array.isArray(m.content) ? m.content.map((b: any) => b.type === 'tool_result' ? [b.type, b.tool_use_id, b.is_error, b.content] : b.type) : m.content])));
+    sent.forEach((m: any, i: number) => {
+      for (const b of Array.isArray(m.content) ? m.content : []) {
+        if (b.type !== 'tool_use') continue;
+        assert.ok([sent[i + 1]?.content].flat().some((r: any) => r?.type === 'tool_result' && r.tool_use_id === b.id), `${b.id} has no result`);
+      }
+    });
+  }
+});
+
+// An error tool result that holds an image. pi-ai's own Anthropic provider moves such images out of the is_error result
+// (`splitErrorToolResultImages`), because Anthropic rejects images inside one. Through Claude Code the image never sits in
+// an is_error result: it writes the failure as the text "This tool call failed." and sends the result with is_error false,
+// image included. So the extension sends pi's result as it is and does not split it (observed on 2.1.348, warm and rebuilt).
+const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+test('an error tool result with an image reaches the API with the image, in a result that is not marked as an error', async () => {
+  const errorResult = (id: string) => ({ role: 'toolResult', toolCallId: id, toolName: 'read_note', isError: true, timestamp: 1,
+    content: [{ type: 'text', text: 'It failed' }, { type: 'image', data: PIXEL, mimeType: 'image/png' }] }) as Message;
+  const resultOf = (body: any, id: string) => body.messages.flatMap((m: any) => (Array.isArray(m.content) ? m.content : [])).find((c: any) => c.type === 'tool_result' && c.tool_use_id === id);
+  const check = (body: any, id: string, how: string) => {
+    const result = resultOf(body, id);
+    assert.ok(result, `${how}: the request has no result for ${id}`);
+    assert.ok(result.content.some((c: any) => c.type === 'image' && c.source?.data === PIXEL), `${how}: the image did not reach the API`);
+    assert.ok(result.content.some((c: any) => c.type === 'text' && c.text.includes('It failed')), `${how}: the text did not reach the API`);
+    assert.notEqual(result.is_error, true, `${how}: an image inside an is_error result is what Anthropic rejects`);
+  };
+  // Rebuilt: a new process gets the whole history.
+  const rebuilt = [...toolRound('toolu_err_1').slice(0, 2), errorResult('toolu_err_1'), user('Go on')];
+  let from = api.requests.length;
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'fine' }] });
+  const first = await turn(service(), rebuilt);
+  assert.equal(first.stopReason, 'stop', first.errorMessage);
+  check(since(from)[0]!.body, 'toolu_err_1', 'rebuilt');
+  // Warm: the result arrives while the process waits for it.
+  const s = service();
+  const warm: Message[] = [user('Which fruit is on my groceries note?')];
+  api.reply = (req) => lastUserText(req.body).includes('tool_result') ? { blocks: [{ type: 'text', text: 'ok' }] } : { blocks: [{ type: 'tool_use', id: 'toolu_err_2', name: 'mcp__pi__read_note', input: { name: 'groceries' } }] };
+  from = api.requests.length;
+  const call = await turn(s, warm);
+  assert.equal(call.stopReason, 'toolUse', call.errorMessage);
+  warm.push(errorResult(call.content.find((c) => c.type === 'toolCall')!.id));
+  const second = await turn(s, warm);
+  assert.equal(second.stopReason, 'stop', second.errorMessage);
+  check(since(from).at(-1)!.body, 'toolu_err_2', 'warm');
+});
+
 test('nothing but the Messages API was asked for', () => {
   // count_tokens or another endpoint would be a request on the owner's plan that the extension does not account for.
   assert.deepEqual(api.others, []);
