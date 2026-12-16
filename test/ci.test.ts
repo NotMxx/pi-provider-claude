@@ -133,8 +133,12 @@ test('the update workflows merge by squash, and name docs/maintaining.md, not th
 
 test('the test script quotes its glob with double quotes, which cmd.exe (npm on Windows) and sh both take off; single quotes reach node as part of the pattern on Windows and no test runs', () => {
   const script: string = JSON.parse(read('package.json')).scripts.test;
-  assert.equal(script, 'node --test "test/**/*.test.ts"');
+  assert.equal(script, 'node --test --test-timeout=120000 "test/**/*.test.ts"');
   assert.doesNotMatch(script, /'/);
+});
+
+test('a test that hangs fails by name after 2 minutes, instead of the job being cancelled at its timeout with no log', () => {
+  assert.match(JSON.parse(read('package.json')).scripts.test, /--test-timeout=120000 /);
 });
 
 test('every job that runs the suite pipes it through require-tests, in bash on every system, so a run in which no test ran fails', () => {
