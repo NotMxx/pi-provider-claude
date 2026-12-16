@@ -47,7 +47,7 @@ async function step(env: Env, messages: Message[]) {
   return { msg, events };
 }
 
-const call = (name: string, args: Record<string, string>, callAs?: { name?: string; args?: Record<string, string> }) => ({ name, args, ...(callAs ? { callAs } : {}) });
+const call = (name: string, args: Record<string, string>, callAs?: { name?: string; args?: Record<string, string>; id?: string | null }) => ({ name, args, ...(callAs ? { callAs } : {}) });
 const note = (n: string) => call('read_note', { name: n });
 const city = (c: string) => call('get_weather', { city: c });
 const ghost = (n: string) => call('Ghost', { name: n });
@@ -112,14 +112,64 @@ for (const [name, turns] of Object.entries({
   });
 }
 
-// PRESERVE: a call that matches nothing pi waits for is still refused, with the same message, and the turns after it work.
+// PRESERVE: without the tool_use id (a Claude Code that sends no `_meta`), a call that matches nothing pi waits for by name and
+// arguments is still refused, with the same message, and the turns after it work.
 test('T8: a call that matches nothing pi waits for gets the refusal, and the calls after it are answered', async () => {
-  const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { args: { name: 'other' } })] }, { calls: [note('c')] }, { calls: [city('x'), city('y')] }, { calls: [note('d')] }];
+  const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { args: { name: 'other' }, id: null })] }, { calls: [note('c')] }, { calls: [city('x'), city('y')] }, { calls: [note('d')] }];
   const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
   try {
     const got = await run(env, turns);
     assert.deepEqual(answers(env).filter(([, , text]) => String(text).includes('no pending call')), [['read_note', true, refusal('read_note')]]);
     assert.deepEqual(got.filter(([, , r]) => r.isError !== true), expected([note('a'), note('c'), city('x'), city('y'), note('d')]));
     assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1);
+  } finally { await env.service.close(); }
+});
+
+// Claude Code (2.1.347, 2.1.348) rewrites a tool_use's input after the API sent it: the text backslash-u-2060 in a string becomes the
+// character U+2060, so the call it makes no longer has the arguments pi parsed from the stream (and ran the tool with). The call
+// names its tool_use in `_meta["claudecode/toolUseId"]`: it gets the result of that call, whatever its arguments.
+const BACKSLASH = String.fromCharCode(92);
+const WORD_JOINER = String.fromCharCode(0x2060);
+test('T8: a call whose arguments Claude Code rewrote gets the result of the tool_use it names', async () => {
+  const rewritten = call('read_note', { name: `#${BACKSLASH}u2060 1` }, { args: { name: `#${WORD_JOINER} 1` } });
+  const turns: Turn[] = [{ calls: [note('a'), rewritten] }, { calls: [note('b')] }];
+  const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
+  try {
+    const got = await run(env, turns);
+    assert.deepEqual(answers(env).filter(([, , text]) => String(text).includes('no pending call')), [], 'no call was refused');
+    assert.deepEqual(got.map(([, , r]) => r), expected([note('a'), call('read_note', rewritten.args), note('b')]).map(([, , r]) => r));
+  } finally { await env.service.close(); }
+});
+
+// A call naming a tool_use pi does not wait for is refused, with the same message, even when its name and arguments match one it does.
+test('T8: a call naming a tool_use pi does not wait for is refused, and the calls after it are answered', async () => {
+  const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { id: 'toolu_unknown' })] }, { calls: [note('c')] }];
+  const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
+  try {
+    const got = await run(env, turns);
+    assert.deepEqual(answers(env).filter(([, , text]) => String(text).includes('no pending call')), [['read_note', true, refusal('read_note')]]);
+    assert.deepEqual(got.filter(([, , r]) => r.isError !== true), expected([note('a'), note('c')]));
+  } finally { await env.service.close(); }
+});
+
+// A call naming the right tool_use under another name is refused, and the turns after it work.
+test('T8: a call naming the right tool_use with another name is refused', async () => {
+  const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { name: 'get_weather' })] }, { calls: [note('c')] }];
+  const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
+  try {
+    const got = await run(env, turns);
+    assert.deepEqual(answers(env).filter(([, , text]) => String(text).includes('no pending call')), [['get_weather', true, refusal('get_weather')]]);
+    assert.deepEqual(got.filter(([, , r]) => r.isError !== true), expected([note('a'), note('c')]));
+  } finally { await env.service.close(); }
+});
+
+// A `_meta` tool_use id that is not a string is not an id: the call is matched by name and arguments.
+test('T8: a call whose tool_use id is not a string is matched by name and arguments', async () => {
+  const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { id: 42 as unknown as string })] }];
+  const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
+  try {
+    const got = await run(env, turns);
+    assert.deepEqual(answers(env).filter(([, , text]) => String(text).includes('no pending call')), []);
+    assert.deepEqual(got, expected([note('a'), note('b')]));
   } finally { await env.service.close(); }
 });

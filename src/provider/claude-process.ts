@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { canonical, userBlocks, type ImagePart, type TextPart } from './history.ts';
+import { canonical, toolId, userBlocks, type ImagePart, type TextPart } from './history.ts';
 import { hideAccountEmail } from '../privacy.ts';
 
 export type McpTool = { name: string; description: string; inputSchema: unknown };
@@ -90,7 +90,10 @@ export function removeRecords(configDir: string, sessionId: string) {
   if (!/^[0-9a-f-]{36}$/.test(sessionId)) return;
   for (const file of recordFiles(configDir, sessionId)) rmSync(file, { recursive: true, force: true });
 }
-type Held = { name: string; args: unknown; reply: (result: { content: unknown[]; isError: boolean }) => void };
+/** The key under which Claude Code names, in a call's `_meta`, the tool_use block the call is for (2.1.348; undocumented). */
+export const TOOL_USE_ID = 'claudecode/toolUseId';
+
+type Held = { name: string; args: unknown; toolUseId?: string; reply: (result: { content: unknown[]; isError: boolean }) => void };
 
 export class ClaudeProcess {
   readonly child: ChildProcess;
@@ -261,7 +264,11 @@ export class ClaudeProcess {
     } else if (m.method === 'tools/list') {
       respond({ mcp_response: { jsonrpc: '2.0', id: m.id, result: { tools: this.tools } } });
     } else if (m.method === 'tools/call') {
-      this.calls.push({ name: m.params?.name, args: m.params?.arguments ?? {}, reply: (r) => respond({ mcp_response: { jsonrpc: '2.0', id: m.id, result: r } }) });
+      const toolUseId = m.params?._meta?.[TOOL_USE_ID];
+      this.calls.push({
+        name: m.params?.name, args: m.params?.arguments ?? {}, ...(typeof toolUseId === 'string' ? { toolUseId } : {}),
+        reply: (r) => respond({ mcp_response: { jsonrpc: '2.0', id: m.id, result: r } }),
+      });
       this.answer();
     } else {
       respond({ mcp_response: { jsonrpc: '2.0', id: m.id ?? 0, result: {} } });
@@ -318,13 +325,18 @@ export class ClaudeProcess {
   }
 
   /**
-   * Answers each held call with the result of the tool call it is: same name and arguments, the first such one in
-   * Claude's order. Claude Code calls them one at a time, in order, today; matching does not depend on it.
+   * Answers each held call with the result of the tool call it is. A call that names its tool_use (`_meta`, see `TOOL_USE_ID`)
+   * is that one, with the same name, whatever its arguments: Claude Code rewrites a tool_use's input after the API sent it (the
+   * text backslash-u-2060 in a string becomes the character U+2060, in 2.1.347 and 2.1.348), so its call need not have the
+   * arguments pi parsed from the stream and ran the tool with. A call that names none is the first one with the same name and
+   * arguments, in Claude's order. Claude Code calls them one at a time, in order, today; matching does not depend on it.
    */
   private answer() {
     for (let i = 0; i < this.calls.length;) {
       const call = this.calls[i];
-      const index = this.awaiting.findIndex((a) => a.name === call.name && canonical(a.args) === canonical(call.args));
+      const index = call.toolUseId !== undefined
+        ? this.awaiting.findIndex((a) => a.id === toolId(call.toolUseId!) && a.name === call.name)
+        : this.awaiting.findIndex((a) => a.name === call.name && canonical(a.args) === canonical(call.args));
       // A call can arrive before the provider has recorded what it waits for; it is held until then.
       if (index < 0 && !this.awaiting.length) { i++; continue; }
       if (index < 0) {

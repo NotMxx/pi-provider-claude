@@ -7,8 +7,9 @@
 // system prompt is used; its position is kept in `script.json.<entry>.pos`, so it continues across processes.
 // Step: { text?, thinking?: {text, signature}, toolCalls?: [{name, args, callAs?}], usage?, stop?, error?, crash?, slowMs?, limit?, overage?, overageInUse?, billingDelayMs?, diagnostics?, local?, syntheticNote?, responseModel?, resultDelayMs? }
 // A tool call to a name the host's tool list does not have is answered by the fake itself, as Claude Code does ("No such tool
-// available"): it never reaches the host (log `mcp-skipped`). `callAs: { name?, args? }` makes the call to the host with another
-// name or arguments than the answer's tool_use block has (a call that matches nothing the host waits for).
+// available"): it never reaches the host (log `mcp-skipped`). `callAs: { name?, args?, id? }` makes the call to the host with another
+// name, arguments or tool_use id than the answer's tool_use block has. As Claude Code does (2.1.348), the call names its tool_use
+// in `_meta["claudecode/toolUseId"]`; `id: null` leaves `_meta` out, as an older Claude Code would.
 // `local` is a turn Claude Code answers itself, with no request to the API (a message it reads as one of its own commands, such
 // as `/help`): as in 2.1.346, a synthetic assistant message (model `<synthetic>`) and a successful `result` with `num_turns: 0`,
 // and no stream event at all. `syntheticNote` puts such a synthetic assistant message before a real answer; `responseModel` is the
@@ -116,6 +117,7 @@ let lastInfo;
 // What Claude Code says when the API's message is empty, and the requests and usage of the turn so far (one `result` for them all).
 const NUDGE = '[Your previous response had no visible output. Please continue and produce a user-visible response.]';
 let turnRequests = 0, turnUsage = {};
+let progress = 0;
 const resetTurn = () => { turnRequests = 0; turnUsage = {}; };
 
 const COMMANDS = /^\/(help|compact|context|clear)(\s|$)/;
@@ -226,7 +228,9 @@ async function respond() {
       append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, is_error: true, content: `<tool_use_error>Error: No such tool available: mcp__pi__${c.name}</tool_use_error>` }] } });
       continue;
     }
-    const reply = await mcp('tools/call', { name: c.callAs?.name ?? c.name, arguments: c.callAs?.args ?? c.args });
+    const toolUseId = c.callAs?.id === undefined ? c.id : c.callAs.id;
+    const meta = toolUseId === null ? {} : { _meta: { 'claudecode/toolUseId': toolUseId, progressToken: ++progress } };
+    const reply = await mcp('tools/call', { name: c.callAs?.name ?? c.name, arguments: c.callAs?.args ?? c.args, ...meta });
     log({ kind: 'mcp-result', name: c.callAs?.name ?? c.name, args: c.callAs?.args ?? c.args, result: reply.result });
     append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, content: (reply.result?.content ?? []).map((b) => b.type === 'image' ? { type: 'image', source: { type: 'base64', media_type: b.mimeType, data: b.data } } : b) }] } });
   }
