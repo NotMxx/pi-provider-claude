@@ -333,15 +333,27 @@ export class UsageTracker {
   }
 }
 
-/** The payload of the registration event: Gentle Shell calls `fetch` when it refreshes, and never over the network here. */
-export function usageSource(tracker: UsageTracker): UsageSource {
+/**
+ * The usage as the source answers it: what the other sessions wrote to the shared file, adopted, then the snapshot. The usage
+ * source and `/claude-status` both read it here, so the owner sees what Gentle Shell's panel does.
+ */
+export function usageSnapshot(tracker: UsageTracker, now: number): ProviderUsage {
+  tracker.sync(now);
+  return tracker.snapshot(now);
+}
+
+/**
+ * The payload of the registration event: Gentle Shell calls `fetch` when it refreshes, and never over the network here.
+ * `onFetch` is told of each call: only a harness that listens to the source ever makes one.
+ */
+export function usageSource(tracker: UsageTracker, onFetch?: () => void): UsageSource {
   return {
     schema: USAGE_SOURCE_SCHEMA,
     provider: PROVIDER_ID,
     pendingNote: PENDING_NOTE,
     fetch: async (_apiKey, _fetchFn, now) => {
-      tracker.sync(now);
-      return tracker.snapshot(now);
+      try { onFetch?.(); } catch { /* an observer never breaks the answer */ }
+      return usageSnapshot(tracker, now);
     },
   };
 }

@@ -21,7 +21,10 @@
 //   when the compaction ends, whatever the outcome; in RPC mode pi refuses a prompt during a compaction with an error, to
 //   send again. Escape aborts the compaction (`event.signal`), which aborts the summary turn, and the queued message goes
 //   at once.
-// - Subagents have no UI, so they never compact like this.
+// - Gentle Shell subagents never compact like this: they run `pi --mode rpc`, where pi reports a UI (`hasUI` is true, its dialogs
+//   and `setStatus` go over the RPC protocol), so only the `GENTLE_PI_AGENTS_CHILD=1` marker Gentle Shell sets keeps them out.
+//   A child of another harness that runs pi in RPC mode has `hasUI` true and no such marker, so it may compact like a session
+//   with a terminal.
 //
 // The only thing recorded is metadata: the trace's `idle-compaction` event (see trace.ts), never the summary text.
 import { randomUUID } from 'node:crypto';
@@ -121,7 +124,8 @@ export function registerIdleCompaction(pi: ExtensionAPI, deps: IdleCompactionDep
   const wanted = (ctx: ExtensionContext) => {
     const setting = deps.settings().idleCompaction ?? '200k';
     const model = ctx.model;
-    // gentle-pi runs its subagents as `pi --mode rpc`, where pi reports a UI; it marks them with GENTLE_PI_AGENTS_CHILD.
+    // gentle-pi runs its subagents as `pi --mode rpc`, where pi reports a UI (rpc-extension-ui.md: `hasUI` is true in RPC); it marks them
+    // with GENTLE_PI_AGENTS_CHILD. Other harnesses' RPC children carry no marker, so a UI is all that is checked for them.
     if (setting === 'off' || !ctx.hasUI || process.env.GENTLE_PI_AGENTS_CHILD === '1' || model?.provider !== PROVIDER_ID) return undefined;
     return { setting, model };
   };

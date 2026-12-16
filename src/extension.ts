@@ -23,8 +23,9 @@ import { missingPiApis, piTooOldMessage, runningPiVersion } from './pi-check.ts'
 import { reasoned } from './provider/observe.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
+import { FooterStatus, statusText, WatchedMap, type BinaryState } from './status.ts';
 import { openTrace, type Trace } from './trace.ts';
-import { UsageTracker, USAGE_FILE, USAGE_SOURCE_EVENT, usageSource } from './usage.ts';
+import { UsageTracker, USAGE_FILE, USAGE_SOURCE_EVENT, usageSnapshot, usageSource } from './usage.ts';
 import { formatResults } from './web/prompts.ts';
 import { forModel } from './web/errors.ts';
 import { ClaudeRunError, claudeRunner } from './web/run.ts';
@@ -55,6 +56,8 @@ export interface ExtensionOptions {
   piAiApis?: object;
   /** The running pi's version, asked only when the check finds something missing (default: pi-coding-agent's `VERSION`); tests replace it. */
   piVersion?: () => Promise<string | undefined>;
+  /** The environment that says whether Gentle Shell runs this pi, for the footer status (default: the process's); tests replace it. */
+  env?: NodeJS.ProcessEnv;
 }
 
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
@@ -77,6 +80,9 @@ async function usableBinary(paths: DataPaths, note?: BinaryNote): Promise<string
   if (signInState(paths) === false) throw reasoned(new Error('Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.'), 'not-signed-in');
   return bin;
 }
+
+/** The reason a failure carries for the diagnostic trace (`reasoned`), if any. */
+const reasonOf = (error: unknown): string | undefined => (error as { traceReason?: string } | null)?.traceReason;
 
 /** pi's dialogs as the commands' owner; without a UI (print or JSON mode) output goes to stdout and nothing can be asked. */
 export function ownerOf(ctx: ExtensionContext): Owner {
@@ -111,10 +117,23 @@ export function createExtension(options: ExtensionOptions = {}) {
     // Sessions whose owner declined it: not sent again on any model until allow-session.
     const declined = new Set<string>();
     // Strict sessions already billed to Extra Usage: stopped before Claude Code until the mode changes, allow-session or the plan window resets.
-    const blocked = new Map<string, number | undefined>();
+    const blocked = new WatchedMap<string, number | undefined>();
     // The newest context pi handed the extension, so a turn can warn and ask through pi's UI.
     let latest: ExtensionContext | undefined;
-    const remember = (_event: unknown, ctx: ExtensionContext) => { latest = ctx; };
+    // Counts session starts and ends: a binary check that finishes after the session ended publishes nothing.
+    let generation = 0;
+    // It also keeps the footer status (below) up to date: a session start begins it, a run's start re-reads it. These share
+    // the handlers pi already calls (a handler each for the footer would be more registrations than the load check pins).
+    const remember = (event: unknown, ctx: ExtensionContext) => {
+      latest = ctx;
+      if ((event as { type?: string } | undefined)?.type === 'session_start') {
+        generation++;
+        refreshStatus(ctx);
+        void checkBinary(ctx);
+      } else {
+        refreshStatus(ctx);
+      }
+    };
     pi.on('session_start', remember);
     pi.on('agent_start', remember);
 
@@ -188,7 +207,10 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     // The plan usage Claude Code reports with turns and web calls, offered to harnesses that show it (src/usage.ts).
     const planUsage = new UsageTracker(join(paths.data, USAGE_FILE));
-    const source = usageSource(planUsage);
+    // Whether a harness reads the source: its `fetch` is only ever called by one that listens (Gentle Shell). The environment
+    // marker Gentle Shell's launcher sets (`PI_PROGRAM_STATUS_APP=gentle-shell`) says so before the first fetch.
+    let sourceRead = false;
+    const source = usageSource(planUsage, () => { if (!sourceRead) { sourceRead = true; refreshStatus(); } });
     let announced = 0;
     // pi's event bus does not replay, and a harness may load after this extension: the source is announced at load, at every
     // session start, and again after a turn that brought new usage (Gentle Shell then refreshes its panel at once). A
@@ -199,8 +221,43 @@ export function createExtension(options: ExtensionOptions = {}) {
     };
     announce();
     pi.on('session_start', announce);
-    pi.on('agent_end', () => { if (planUsage.version !== announced) announce(); });
+    pi.on('agent_end', (_event, ctx) => {
+      if (planUsage.version !== announced) announce();
+      refreshStatus(ctx);
+    });
 
+    // The footer status (src/status.ts), while a model of this provider is active: what the owner must act on (Claude Code missing, not signed in, Extra Usage blocked in
+    // strict), and in a harness that does not show the plan usage itself, that too. It is set and cleared with `ctx.ui.setStatus`,
+    // never with a UI missing (print mode), and cleared when the session ends.
+    const footer = new FooterStatus();
+    let binary: BinaryState = 'ok';
+    const usageShownElsewhere = () => sourceRead || (options.env ?? process.env).PI_PROGRAM_STATUS_APP === 'gentle-shell';
+    const refreshStatus = (ctx: ExtensionContext | undefined = latest) => {
+      if (!ctx?.hasUI) return;
+      try {
+        // The status is ours to show only while the active model is: an owner working with another provider has no use for it.
+        if (ctx.model?.provider !== PROVIDER_ID) { footer.publish(ctx, undefined); return; }
+        const session = ctx.sessionManager.getSessionId();
+        const until = blocked.get(session);
+        const stopped = readClaudeSettings(paths.data).extraUsage === 'strict' && blocked.has(session) && (until === undefined || (options.now ?? Date.now)() < until);
+        footer.publish(ctx, statusText({ binary, signedIn: signInState(paths), blocked: stopped, ...(usageShownElsewhere() ? {} : { usage: usageSnapshot(planUsage, Date.now()) }) }));
+      } catch { /* a replaced session's context: the status is a courtesy */ }
+    };
+    blocked.changed = () => refreshStatus();
+    const setBinary = (state: BinaryState) => {
+      if (binary === state) return;
+      binary = state;
+      refreshStatus();
+    };
+    // Whether Claude Code is there and runs, as a turn would find it (a binary checked before is not run again).
+    const checkBinary = async (ctx: ExtensionContext) => {
+      if (!ctx.hasUI) return;
+      const mine = generation;
+      try {
+        const state: BinaryState = (await installedBinary(paths)) ?? (await previousBinary(paths)) ? 'ok' : (await newerVersion(paths)) ? 'replaced' : 'missing';
+        if (mine === generation) setBinary(state);
+      } catch { /* the status only observes */ }
+    };
     // With the API-equivalent cost on, a turn or web call that could not be priced (the model price catalog could not be
     // read) shows cost 0; the owner is told once per process, and the catalog is tried again on every turn.
     let costWarned = false;
@@ -210,13 +267,31 @@ export function createExtension(options: ExtensionOptions = {}) {
       extraUsage.warn?.(`pi-provider-claude: API-equivalent cost is on, but the model price catalog could not be read (${reason}); turns and web calls show cost 0 until it can, and it is tried again on every turn.`);
     };
 
+    // A turn or web call looks for the binary: what it finds is what the footer says (a missing sign-in is not the binary's).
+    const foundBinary = async (note?: BinaryNote) => {
+      try {
+        const bin = await usableBinary(paths, note);
+        setBinary('ok');
+        return bin;
+      } catch (error) {
+        const reason = reasonOf(error);
+        if (reason === 'binary-missing') setBinary('missing');
+        else if (reason === 'pin-replaced') setBinary('replaced');
+        else if (reason === 'not-signed-in') setBinary('ok');
+        throw error;
+      }
+    };
+
     let service: ClaudeService | undefined;
     // One trace for the extension, opened when it first has something to record, shared by the provider and idle compaction:
     // two writers would each count the size of a file on their own and not share its cap.
     let sharedTrace: Trace | undefined;
     const trace = () => sharedTrace ??= (options.openTrace ?? openTrace)(paths, () => readClaudeSettings(paths.data));
-    const open = () => service ??= openClaudeService({ paths, binary: (note) => usableBinary(paths, note), extraUsage, trace: trace(), onRateLimit: (info, model) => planUsage.record(info, Date.now(), model), ...(options.rates ? { rates: options.rates } : {}), onCostUnpriced: costUnpriced });
-    pi.on('session_shutdown', async () => {
+    const open = () => service ??= openClaudeService({ paths, binary: (note) => foundBinary(note), extraUsage, trace: trace(), onRateLimit: (info, model) => planUsage.record(info, Date.now(), model), ...(options.rates ? { rates: options.rates } : {}), onCostUnpriced: costUnpriced });
+    pi.on('session_shutdown', async (_event, ctx) => {
+      // The footer status ends with the session; a binary check still running publishes nothing after this.
+      generation++;
+      footer.publish(ctx, undefined);
       const closing = service;
       service = undefined;
       await closing?.close();
@@ -255,7 +330,7 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
-    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext, (info, model) => planUsage.record(info, Date.now(), model)), options.limiter);
+    const web = webRequests(claudeRunner(paths, () => foundBinary(), () => readClaudeSettings(paths.data).claudeCodeContext, (info, model) => planUsage.record(info, Date.now(), model)), options.limiter);
     // Whether the session may start a web run now: it throws the stop (declined, or blocked after its first Extra Usage charge).
     const checkWeb = (session: string) => {
       const current = readClaudeSettings(paths.data);
@@ -338,7 +413,10 @@ export function createExtension(options: ExtensionOptions = {}) {
         description: COMMANDS[name].text,
         handler: async (args, ctx) => {
           latest = ctx;
-          await runCommand(name, args, ownerOf(ctx), paths, { allowSession: (session) => { allowed.add(session); declined.delete(session); blocked.delete(session); }, extraUsageChanged: (changed) => { declined.clear(); if (changed) blocked.clear(); }, webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
+          await runCommand(name, args, ownerOf(ctx), paths, { usage: async () => usageSnapshot(planUsage, Date.now()), allowSession: (session) => { allowed.add(session); declined.delete(session); blocked.delete(session); }, extraUsageChanged: (changed) => { declined.clear(); if (changed) blocked.clear(); }, webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
+          // A login, logout or setting may have ended or begun what the footer says.
+          refreshStatus(ctx);
+          void checkBinary(ctx);
         },
       });
     }

@@ -628,3 +628,54 @@ test('R3-003: Trace stays on in settings.json when another setting is changed in
   assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: true, extraUsage: 'strict', webTools: false, contextWindow: '1m', trace: true, idleCompaction: '200k', apiCost: false });
   assert.equal(JSON.parse(readFileSync(join(paths.data, 'settings.json'), 'utf8')).trace, true, 'as saved on disk');
 });
+
+// ---- portability-status S1: /claude-status shows the plan usage the extension knows (the usage source's snapshot).
+const localTime = (ms: number) => {
+  const at = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
+};
+const RESET_A = Date.UTC(2030, 0, 2, 3, 4);
+const RESET_B = Date.UTC(2030, 0, 6, 7, 8);
+const usageOf = (limits: object[], plan?: string) => async () => ({ provider: 'claude-subscription', ...(plan ? { plan } : {}), fetchedAt: 1, limits }) as any;
+
+test('S1: status shows each limit with its windows\' percent and reset, the model limits and whether a limit is reached', async () => {
+  const paths = scratch();
+  const owner = fakeOwner();
+  const usage = usageOf([
+    { name: 'claude', limitReached: false, windows: [
+      { label: '5h', usedPercent: 42, windowSeconds: 18_000, resetAt: RESET_A }, { label: 'week', usedPercent: 18.5, windowSeconds: 604_800, resetAt: RESET_B }] },
+    { name: 'claude-fable-5-2', limitReached: true, windows: [{ label: 'week', usedPercent: 100, windowSeconds: 604_800, resetAt: null }] },
+  ]);
+  assert.equal(await runCommand('claude-status', '', owner, paths, { usage }), 0);
+  assert.match(owner.printed[0]!, new RegExp(`Signed in: no\nPlan usage \\(as of the last response\\):\n` +
+    `  claude: 5h 42% \\(resets ${localTime(RESET_A)}\\), week 18.5% \\(resets ${localTime(RESET_B)}\\)\n` +
+    `  claude-fable-5-2: week 100%, limit reached\nClaude Code context: `));
+});
+
+test('S1: status says usage arrives with the first response while nothing is known', async () => {
+  const owner = fakeOwner();
+  const usage = usageOf([], 'usage arrives with the first response');
+  assert.equal(await runCommand('claude-status', '', owner, scratch(), { usage }), 0);
+  assert.match(owner.printed[0]!, /Signed in: no\nPlan usage: usage arrives with the first response\nClaude Code context: /);
+});
+
+test('S1: status says which window a limit with no figures reached', async () => {
+  const owner = fakeOwner();
+  const usage = usageOf([{ name: 'claude', limitReached: true, windows: [] }], '5h limit reached');
+  assert.equal(await runCommand('claude-status', '', owner, scratch(), { usage }), 0);
+  assert.match(owner.printed[0]!, /Signed in: no\nPlan usage \(as of the last response\):\n  claude: 5h limit reached\nClaude Code context: /);
+});
+
+test('S1: a usage reading that fails leaves the rest of the status as it was', async () => {
+  const paths = scratch();
+  const plain = fakeOwner();
+  await runCommand('claude-status', '', plain, paths);
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-status', '', owner, paths, { usage: async () => { throw new Error('no'); } }), 0);
+  assert.deepEqual(owner.printed, plain.printed);
+});
+
+test('S4: the /claude-status help names the plan usage', () => {
+  assert.equal(COMMANDS['claude-status'].text, 'Show Claude Code\'s version, whether you are signed in, the plan usage and the settings');
+});
