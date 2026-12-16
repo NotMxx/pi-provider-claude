@@ -642,19 +642,19 @@ test('S9: ensureBinary of an installed pin records its use too when the lock sta
   assert.ok(existsSync(join(folderOf(paths, OLD), '.users', String(process.pid))));
 });
 
-test('S9: a binary whose use cannot be recorded is not returned: turns see "not installed", and ensureBinary asks for the download', async () => {
+test('S9: a binary in place whose use cannot be written is still returned, and ensureBinary neither asks nor downloads', async () => {
   const paths = scratch();
   place(paths, OLD);
-  // `.users` is a file, so no entry can be written under it.
+  // `.users` is a file, so no entry can be written under it; the binary itself is still there.
   writeFileSync(join(folderOf(paths, OLD), '.users'), 'in the way');
-  assert.equal(await installedBinary(paths, { version: OLD }), undefined);
+  assert.equal(await installedBinary(paths, { version: OLD }), join(folderOf(paths, OLD), 'claude'));
   place(paths, '2.1.300');
   writeFileSync(join(folderOf(paths, '2.1.300'), '.users'), 'in the way');
-  assert.equal(await previousBinary(paths, { version: OLD }), undefined);
+  assert.equal(await previousBinary(paths, { version: '2.1.301' }), join(folderOf(paths, '2.1.300'), 'claude'));
   const asked: string[] = [];
   const fetch = (async () => { throw new Error('no fetch expected'); }) as typeof globalThis.fetch;
-  await assert.rejects(ensureBinary(paths, { fetch, platform: 'linux-x64', version: OLD, confirm: async (q) => { asked.push(q); return false; } }), DownloadDeclined);
-  assert.equal(asked.length, 1, 'it fell through to the download question');
+  assert.equal(await ensureBinary(paths, { fetch, platform: 'linux-x64', version: OLD, confirm: async (q) => { asked.push(q); return false; } }), join(folderOf(paths, OLD), 'claude'));
+  assert.deepEqual(asked, [], 'no download question');
 });
 
 test('S9: registering a use never recreates a version folder that a cleanup removed', async () => {

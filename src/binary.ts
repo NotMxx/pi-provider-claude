@@ -432,8 +432,9 @@ const REFRESH_MS = 5 * 60_000;
 const refreshed = new Map<string, number>();
 
 /**
- * Records that this process uses `version` now; false when it could not be recorded (the folder is gone, or nothing can be
- * written in it), and the binary is then not used. Waits for the lock, which the cleanup holds, but does not depend on it:
+ * Records that this process uses `version` now; false when the folder or its binary is gone, and the binary is then not
+ * used. A binary still in place whose use cannot be written (a read-only folder, or `.users` in the way) is used anyway:
+ * the alternative, downloading the same version again, could not record its use either. Waits for the lock, which the cleanup holds, but does not depend on it:
  * the folder is never created here (a missing one is ENOENT), the entry is written, and the binary is looked for again
  * after it, so a cleanup that removed the version either left it out of this record or sees the entry and puts it back.
  */
@@ -452,7 +453,8 @@ async function registerUse(paths: DataPaths, version: string, ctx: Context): Pro
       await writeFile(entry, `${process.pid}${start ? ` ${start}` : ''}\n`);
       await writeFile(join(folder, '.last-used'), String(ctx.now()));
     } catch {
-      return false;
+      // A removed folder fails here too (ENOENT), and then its binary is gone as well.
+      return existsSync(bin);
     }
     if (!existsSync(bin)) return false;
     refreshed.set(entry, ctx.now());
