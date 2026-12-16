@@ -200,14 +200,18 @@ jobs:
           case "$CLOSES" in *[!0-9,]*) echo "::error::Unexpected issue numbers"; exit 1 ;; esac
           {
             echo "Moves the newest tested pi from $FROM to $VERSION, written by the pi-update workflow after these checks passed with \`@earendil-works/pi-coding-agent\` and \`@earendil-works/pi-ai\` $VERSION installed over the dev ones:"
-            echo
-            echo '- `npm run typecheck`'
-            echo '- `npm test`'
-            echo '- `test/e2e/pi.test.ts`: a real pi loads the extension, lists its models and runs a turn with a tool call'
-            echo
+            cat <<'EOF'
+
+          - `npm run typecheck`
+          - `npm test`
+          - `test/e2e/pi.test.ts`: a real pi loads the extension, lists its models and runs a turn with a tool call
+
+          EOF
             echo "Release notes: https://github.com/earendil-works/pi/releases/tag/v$VERSION (not copied here)."
-            echo
-            echo 'Only the `newest` version in `.github/pi-versions.json` and the README sentence about the newest tested pi change; no workflow file does. The CI checks run on this pull request, `pi (newest)` on the new pi; it merges itself only when the checks `main` requires pass.'
+            cat <<'EOF'
+
+          Only the `newest` version in `.github/pi-versions.json` and the README sentence about the newest tested pi change; no workflow file does. The CI checks run on this pull request, `pi (newest)` on the new pi; it merges itself only when the checks `main` requires pass.
+          EOF
             if [ -n "$CLOSES" ]; then
               echo
               for n in ${CLOSES//,/ }; do echo "Closes #$n"; done
