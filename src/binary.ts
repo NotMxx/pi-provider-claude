@@ -67,7 +67,16 @@ export interface BinaryOptions {
   procRoot?: string;
   /** How long a busy lock is waited for before a use is recorded without it (default 30 s); tests lower it. */
   lockWaitMs?: number;
+  /**
+   * Told of the few things worth a diagnostic trace, by name and with numbers and fixed words only (`binary-lock`: a wait for
+   * the lock; `binary-use`: a use recorded and the dead records swept; `binary-clean`: what a cleanup removed). It only
+   * observes: one that throws changes nothing. The trace itself is the caller's, so this file does not depend on it.
+   */
+  note?: BinaryNote;
 }
+
+/** Receives the events of `BinaryOptions.note`. */
+export type BinaryNote = (event: string, fields: Record<string, unknown>) => void;
 
 /** The options the functions here act on, with their defaults. */
 interface Context {
@@ -78,6 +87,8 @@ interface Context {
   heartbeatMs: number;
   /** How long a lock may go without a touch before it is stale. */
   lockStaleMs: number;
+  /** Tells the observer of `BinaryOptions.note` about an event, never failing. */
+  note: BinaryNote;
   /** Puts a lock that was set aside back (a hard link); tests make it fail, as on a file system without links. */
   link: (existing: string, path: string) => Promise<void>;
   /** For tests: runs once a lock was judged stale, before it is taken over. */
@@ -94,6 +105,7 @@ const context = (options: BinaryOptions): Context => ({
   lockWaitMs: options.lockWaitMs ?? LOCK_WAIT_MS,
   heartbeatMs: HEARTBEAT_MS,
   lockStaleMs: LOCK_STALE_MS,
+  note: (event, fields) => { try { options.note?.(event, fields); } catch { /* the observer never changes what happens */ } },
   link,
 });
 
@@ -379,13 +391,22 @@ async function install(paths: DataPaths, bin: string, binary: Buffer, version: s
 
 /** Removes what is not in use: stale trash and temp files, and the versions other than `pin` that nothing uses. Under the lock. */
 async function clean(paths: DataPaths, pin: string, ctx: Context): Promise<void> {
+  const done = { removedFolders: 0, removedTrash: 0, sweptRecords: 0 };
+  try {
+    await cleanEntries(paths, pin, ctx, done);
+  } finally {
+    if (done.removedFolders || done.removedTrash || done.sweptRecords) ctx.note('binary-clean', done);
+  }
+}
+
+async function cleanEntries(paths: DataPaths, pin: string, ctx: Context, done: { removedFolders: number; removedTrash: number; sweptRecords: number }): Promise<void> {
   for (const entry of (await readdir(paths.binDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
     const path = join(paths.binDir, entry.name);
     // One entry that cannot be cleaned (a folder in use that cannot be removed, a file that vanished) waits for the next
     // install and does not stop the cleaning of the others.
     try {
-      if (entry.isDirectory() && entry.name.startsWith('.trash-')) await rm(path, { recursive: true, force: true });
-      else if (entry.isDirectory() && entry.name !== pin) await removeIfUnused(path, ctx);
+      if (entry.isDirectory() && entry.name.startsWith('.trash-')) { await rm(path, { recursive: true, force: true }); done.removedTrash++; }
+      else if (entry.isDirectory() && entry.name !== pin) { if (await removeIfUnused(path, ctx, done)) done.removedFolders++; }
       // A download that crashed left its temp file; one younger than this may still be another process's.
       else if (entry.isFile() && entry.name.startsWith('.claude-') && Date.now() - (await stat(path)).mtimeMs > STALE_MS) await rm(path, { force: true });
       // A lock a takeover set aside and a crash kept: gone once it is old enough that nobody can still be waiting on it.
@@ -397,28 +418,29 @@ async function clean(paths: DataPaths, pin: string, ctx: Context): Promise<void>
 }
 
 /** Removes a version folder when no live process uses it and its last use is over a day ago; marks one that has no mark. */
-async function removeIfUnused(folder: string, ctx: Context): Promise<void> {
-  if (await hasLiveUser(folder, ctx)) return;
+async function removeIfUnused(folder: string, ctx: Context, done?: { sweptRecords: number }): Promise<boolean> {
+  if (await hasLiveUser(folder, ctx, done)) return false;
   const last = Number((await readFile(join(folder, '.last-used'), 'utf8').catch(() => '')).trim());
   if (!Number.isFinite(last) || last <= 0) {
     // Left by code that did not mark its uses: its day starts now.
     await writeFile(join(folder, '.last-used'), String(ctx.now())).catch(() => {});
-    return;
+    return false;
   }
-  if (ctx.now() - last <= GRACE_MS) return;
+  if (ctx.now() - last <= GRACE_MS) return false;
   // Renamed first, so no session sees a folder that is half removed.
   const trash = join(dirname(folder), `.trash-${process.pid}-${randomBytes(4).toString('hex')}`);
   await rename(folder, trash);
   // A session records its use without the lock: one that did so after the look above is found now, and gets its folder back.
   if (await hasLiveUser(trash, ctx)) {
     await rename(trash, folder);
-    return;
+    return false;
   }
   await rm(trash, { recursive: true, force: true });
+  return true;
 }
 
-/** Whether a live process uses the version in `folder`; the entries of processes that are gone are removed. */
-async function hasLiveUser(folder: string, ctx: Context): Promise<boolean> {
+/** Whether a live process uses the version in `folder`; the entries of processes that are gone are removed (`swept` counts them). */
+async function hasLiveUser(folder: string, ctx: Context, swept?: { sweptRecords: number }): Promise<boolean> {
   const dir = join(folder, '.users');
   let live = false;
   for (const name of await readdir(dir).catch(() => [] as string[])) {
@@ -426,7 +448,7 @@ async function hasLiveUser(folder: string, ctx: Context): Promise<boolean> {
     if (pid === name && isAlive(Number(pid), ctx.procRoot, start)) live = true;
     // An empty record of a live process is being written by it right now: kept, and that process counts as a user.
     else if (!pid && /^\d+$/.test(name) && isAlive(Number(name), ctx.procRoot)) live = true;
-    else await rm(join(dir, name), { force: true });
+    else { await rm(join(dir, name), { force: true }); if (swept) swept.sweptRecords++; }
   }
   return live;
 }
@@ -475,6 +497,7 @@ async function registerUse(paths: DataPaths, version: string, ctx: Context): Pro
   const last = refreshed.get(entry);
   if (last !== undefined && ctx.now() - last >= 0 && ctx.now() - last < REFRESH_MS && existsSync(entry) && existsSync(bin)) return true;
   const write = async () => {
+    const swept = { sweptRecords: 0 };
     try {
       await mkdir(join(folder, '.users'), { mode: 0o700 }).catch((error) => {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
@@ -483,13 +506,14 @@ async function registerUse(paths: DataPaths, version: string, ctx: Context): Pro
       await writeFile(entry, `${process.pid}${start ? ` ${start}` : ''}\n`);
       await writeFile(join(folder, '.last-used'), String(ctx.now()));
       // The records of processes that are gone (this process's own is alive) are of no use to anyone.
-      await hasLiveUser(folder, ctx).catch(() => {});
+      await hasLiveUser(folder, ctx, swept).catch(() => {});
     } catch {
       // A removed folder fails here too (ENOENT), and then its binary is gone as well.
       return existsSync(bin);
     }
     if (!existsSync(bin)) return false;
     refreshed.set(entry, ctx.now());
+    ctx.note('binary-use', { version, registered: true, swept: swept.sweptRecords });
     return true;
   };
   try {
@@ -511,12 +535,12 @@ const LOCK_WAIT_MS = 30_000;
 const GUARD_STALE_MS = 10_000;
 
 /** What `withBinaryLock` takes besides the data folder: the test seams of `BinaryOptions` and of the lock itself. */
-export type LockSeams = Pick<BinaryOptions, 'procRoot' | 'lockWaitMs'> & Partial<Pick<Context, 'afterJudgedStale' | 'beforeSetAside' | 'afterSetAside' | 'link' | 'heartbeatMs' | 'lockStaleMs'>>;
+export type LockSeams = Pick<BinaryOptions, 'procRoot' | 'lockWaitMs' | 'note'> & Partial<Pick<Context, 'afterJudgedStale' | 'beforeSetAside' | 'afterSetAside' | 'link' | 'heartbeatMs' | 'lockStaleMs'>>;
 
 /** The lock of `bin/`, for the tests: runs `fn` holding it. */
 export const withBinaryLock = <T>(paths: DataPaths, fn: () => Promise<T>, seams: LockSeams = {}): Promise<T> => {
-  const { procRoot, lockWaitMs, ...rest } = seams;
-  return withLock(paths, fn, { ...context({ ...(procRoot ? { procRoot } : {}), ...(lockWaitMs !== undefined ? { lockWaitMs } : {}) }), ...rest });
+  const { procRoot, lockWaitMs, note, ...rest } = seams;
+  return withLock(paths, fn, { ...context({ ...(procRoot ? { procRoot } : {}), ...(lockWaitMs !== undefined ? { lockWaitMs } : {}), ...(note ? { note } : {}) }), ...rest });
 };
 
 /** What a lock says of its holder: `<pid> <start time or -> <token>`. An older lock has `<pid> <token>`: no start time to compare. */
@@ -550,7 +574,14 @@ async function createExclusive(file: string, content: string): Promise<void> {
 async function withLock<T>(paths: DataPaths, fn: () => Promise<T>, ctx: Context): Promise<T> {
   const lock = join(paths.binDir, '.lock');
   const mine = lockContent(ctx);
-  const deadline = Date.now() + ctx.lockWaitMs;
+  const began = Date.now();
+  const deadline = began + ctx.lockWaitMs;
+  // A wait is told of once it ends (the lock was free at the first try: nothing to tell).
+  let waited = false;
+  let tookOver: string | undefined;
+  const told = (outcome: 'acquired' | 'timeout') => {
+    if (waited) ctx.note('binary-lock', { waitMs: Date.now() - began, tookOver: tookOver !== undefined, ...(tookOver ? { reason: tookOver } : {}), outcome });
+  };
   for (;;) {
     try {
       await createExclusive(lock, mine);
@@ -558,13 +589,19 @@ async function withLock<T>(paths: DataPaths, fn: () => Promise<T>, ctx: Context)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
-    if ((await staleLock(lock, ctx)) !== undefined) {
+    waited = true;
+    const judged = await staleLock(lock, ctx);
+    if (judged !== undefined) {
       await ctx.afterJudgedStale?.();
-      if (await takeOver(lock, mine, ctx)) continue;
+      if (await takeOver(lock, mine, ctx)) { tookOver = judged.reason; continue; }
     }
-    if (Date.now() > deadline) throw new Error('Another pi session holds the lock on the Claude Code folder');
+    if (Date.now() > deadline) {
+      told('timeout');
+      throw new Error('Another pi session holds the lock on the Claude Code folder');
+    }
     await new Promise((r) => setTimeout(r, 25));
   }
+  told('acquired');
   const heartbeat = setInterval(() => void touch(lock, mine), ctx.heartbeatMs);
   heartbeat.unref();
   try {
@@ -654,6 +691,8 @@ async function putBack(aside: string, lock: string, content: string | undefined,
 interface JudgedLock {
   content: string;
   mtimeMs: number;
+  /** Why it is stale, for the trace: its holder is gone, nobody touched it, or it names no holder. */
+  reason: 'holder-gone' | 'untouched' | 'unreadable';
 }
 
 /**
@@ -667,9 +706,9 @@ async function staleLock(lock: string, ctx: Context): Promise<JudgedLock | undef
     const age = Date.now() - mtimeMs;
     const holder = lockHolder(content);
     // No pid yet and young: being written. Older: a crash between creating it and writing it.
-    if (!holder) return age > UNREADABLE_MS ? { content, mtimeMs } : undefined;
-    if (!isAlive(holder.pid, ctx.procRoot, holder.start)) return { content, mtimeMs };
-    return age > ctx.lockStaleMs ? { content, mtimeMs } : undefined;
+    if (!holder) return age > UNREADABLE_MS ? { content, mtimeMs, reason: 'unreadable' } : undefined;
+    if (!isAlive(holder.pid, ctx.procRoot, holder.start)) return { content, mtimeMs, reason: 'holder-gone' };
+    return age > ctx.lockStaleMs ? { content, mtimeMs, reason: 'untouched' } : undefined;
   } catch {
     // Gone between the attempt and the look: try again at once.
     return undefined;
