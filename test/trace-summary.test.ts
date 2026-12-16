@@ -127,6 +127,7 @@ test('the text shows the file, the totals, each new process, each break with its
     '  2026-12-14T06:00:05.000Z  60,000 tokens  new-process (context notes: none-kept)',
     '  2026-12-14T06:02:09.000Z  45,000 tokens  config-change (maxTokens, effort); history-prefix-mismatch (first difference at message 4); new-process',
     'Process ends: idle-timeout 2, exit 1',
+    'API-equivalent cost: not priced on any of the 5 turns (the setting was off, or the trace is from before it)', // the turns have no `priced` field
     '1 line could not be read and was ignored.',
   ].join('\n'));
 });
@@ -274,5 +275,83 @@ test('S2 summary: process ends say who ended them, the binary\'s events are tota
 
 test('S2 summary: a trace with none of the new events shows none of the new lines, and the old events read as before', () => {
   const text = formatTraceSummary(summarizeTrace(TRACE), 'f');
-  for (const heading of ['Failed turns', 'Tool uses', 'Cache plateaus', 'Ended by', 'Binary:', 'API-equivalent cost']) assert.ok(!text.includes(heading), heading);
+  for (const heading of ['Failed turns', 'Tool uses', 'Cache plateaus', 'Ended by', 'Binary:', 'Reminders', 'Process start']) assert.ok(!text.includes(heading), heading);
+  assert.match(text, /^API-equivalent cost: not priced on any of the 5 turns/m, 'turns with no priced field are said to be unpriced');
+});
+
+// ---- trace-summary-gaps: reminders, unpriced turns, why a skip could not continue, how long a process takes to start ----
+
+test('S1 summary: the reminders sent are counted with their total size and the largest with its time; decisions without one add nothing', () => {
+  const text = [
+    turn('2026-12-16T03:24:00.000Z'),
+    line('2026-12-16T03:24:47.000Z', 'decision', { decision: 'continued-user-input', process: 'aaaaaaaa', messages: 1, reminderChars: 48_213 }),
+    turn('2026-12-16T04:00:00.000Z'),
+    line('2026-12-16T04:00:01.000Z', 'decision', { decision: 'continued-user-input', process: 'aaaaaaaa', messages: 1, reminderChars: 0 }),
+    turn('2026-12-16T05:00:00.000Z'),
+    line('2026-12-16T05:00:01.000Z', 'decision', { decision: 'new-process', process: 'bbbbbbbb', resume: 'native', system: 'kept', reminderChars: 1_000 }),
+    turn('2026-12-16T17:08:00.000Z'),
+    line('2026-12-16T17:08:26.000Z', 'decision', { decision: 'continued-tool-results', process: 'bbbbbbbb', results: 2, userMessages: 1, reminderChars: 48_213 }),
+    turn('2026-12-16T18:00:00.000Z'),
+    line('2026-12-16T18:00:01.000Z', 'decision', { decision: 'continued-user-input', process: 'bbbbbbbb', messages: 1, reminderChars: 'Secret Text!' }),
+    line('2026-12-16T18:00:02.000Z', 'decision', { decision: 'continued-user-input', process: 'bbbbbbbb', messages: 1 }),
+  ].join('\n') + '\n';
+  const s = summarizeTrace(text);
+  assert.deepEqual(s.reminders, { count: 3, chars: 97_426, largest: { t: '2026-12-16T03:24:47.000Z', chars: 48_213 } });
+  assert.match(formatTraceSummary(s, 'f'), /^Reminders: 3 sent, 97,426 characters in all, the largest 48,213 characters at 2026-12-16T03:24:47\.000Z$/m);
+  const one = formatTraceSummary(summarizeTrace(`${turn('2026-12-16T03:24:00.000Z')}\n${line('2026-12-16T03:24:47.000Z', 'decision', { decision: 'continued-user-input', reminderChars: 40 })}\n`), 'f');
+  assert.match(one, /^Reminders: 1 sent, 40 characters in all, the largest 40 characters at 2026-12-16T03:24:47\.000Z$/m);
+  assert.ok(!formatTraceSummary(s, 'f').includes('Secret'));
+  const none = summarizeTrace(TRACE);
+  assert.equal(none.reminders.count, 0);
+  assert.ok(!formatTraceSummary(none, 'f').includes('Reminders'));
+});
+
+test('S2 summary: turns that ended with no priced field are counted as not priced, and the cost line says so; failed turns are not counted', () => {
+  const unpriced = Array.from({ length: 3 }, (_, i) => [turn(`2026-12-16T06:0${i}:00.000Z`), end(`2026-12-16T06:0${i}:05.000Z`, 10, 10)]).flat();
+  const failed = [turn('2026-12-16T06:09:00.000Z'), line('2026-12-16T06:09:01.000Z', 'turn-end', { stopReason: 'error', cacheRead: 0, cacheWrite: 0, reason: 'binary-missing' })];
+  const none = summarizeTrace([...unpriced, ...failed].join('\n') + '\n');
+  assert.deepEqual(none.cost, { total: 0, pricedTurns: 0, unpricedTurns: 3 });
+  assert.match(formatTraceSummary(none, 'f'), /^API-equivalent cost: not priced on any of the 3 turns \(the setting was off, or the trace is from before it\)$/m);
+  const mixed = summarizeTrace([...unpriced, turn('2026-12-16T06:10:00.000Z'),
+    line('2026-12-16T06:10:05.000Z', 'turn-end', { stopReason: 'stop', cacheRead: 1, cacheWrite: 1, cost: 1.5, priced: true })].join('\n') + '\n');
+  assert.deepEqual(mixed.cost, { total: 1.5, pricedTurns: 1, unpricedTurns: 3 });
+  assert.match(formatTraceSummary(mixed, 'f'), /^API-equivalent cost: \$1\.5 over 1 turn \(3 not priced\)$/m);
+  const one = summarizeTrace(`${turn('2026-12-16T06:00:00.000Z')}\n${end('2026-12-16T06:00:05.000Z', 10, 10)}\n`);
+  assert.match(formatTraceSummary(one, 'f'), /^API-equivalent cost: not priced on any of the 1 turn \(/m);
+});
+
+test('S3 summary: a new-input-not-continuable skip shows the tool results awaited and how many of the new ones matched; counts that are not numbers are left out', () => {
+  const skip = (fields: Record<string, unknown>) => line('2026-12-16T07:00:00.020Z', 'skip', { process: 'aaaaaaaa', reason: 'new-input-not-continuable', ...fields });
+  const text = [
+    turn('2026-12-16T07:00:00.000Z'), skip({ roles: ['toolResult', 'user'], awaiting: 2, matched: 1, unmatched: 0 }),
+    line('2026-12-16T07:00:00.100Z', 'decision', { decision: 'new-process', process: 'bbbbbbbb' }),
+    turn('2026-12-16T07:01:00.000Z'), skip({ roles: ['toolResult'], awaiting: 0, matched: 0, unmatched: 1 }),
+    line('2026-12-16T07:01:00.100Z', 'decision', { decision: 'new-process', process: 'cccccccc' }),
+    turn('2026-12-16T07:02:00.000Z'), skip({ roles: ['user'], awaiting: 'Secret Text!', matched: null }),
+    line('2026-12-16T07:02:00.100Z', 'decision', { decision: 'new-process', process: 'dddddddd' }),
+    turn('2026-12-16T07:03:00.000Z'), skip({ roles: ['user'] }), // a trace from before the counts
+    line('2026-12-16T07:03:00.100Z', 'decision', { decision: 'new-process', process: 'eeeeeeee' }),
+  ].join('\n') + '\n';
+  const s = summarizeTrace(text);
+  assert.deepEqual(s.newProcesses.map((p) => p.reasons), [
+    ['new-input-not-continuable (toolResult, user; awaiting 2 tool results, 1 matched, 0 not)'],
+    ['new-input-not-continuable (toolResult; awaiting 0 tool results, 0 matched, 1 not)'],
+    ['new-input-not-continuable (user)'],
+    ['new-input-not-continuable (user)'],
+  ]);
+  assert.match(formatTraceSummary(s, 'f'), /bbbbbbbb {2}new-input-not-continuable \(toolResult, user; awaiting 2 tool results, 1 matched, 0 not\)$/m);
+  assert.ok(!formatTraceSummary(s, 'f').includes('Secret'));
+});
+
+test('S4 summary: the median and the slowest process start are shown, from the new processes that were timed; a trace without them says nothing', () => {
+  const start = (n: number, readyMs: unknown) => [turn(`2026-12-16T08:0${n}:00.000Z`),
+    line(`2026-12-16T08:0${n}:01.000Z`, 'decision', { decision: 'new-process', process: `process${n}`, resume: 'rebuilt', ...(readyMs === undefined ? {} : { readyMs }) })];
+  const s = summarizeTrace([...start(0, 1200), ...start(1, 4500), ...start(2, 800), ...start(3, undefined), ...start(4, 'Secret Text!')].join('\n') + '\n');
+  assert.deepEqual(s.starts, { count: 3, medianMs: 1200, slowest: { t: '2026-12-16T08:01:01.000Z', process: 'process1', ms: 4500 } });
+  assert.match(formatTraceSummary(s, 'f'), /^Process start \(spawn to ready\), 3 timed: median 1\.2 s, slowest 4\.5 s \(process1 at 2026-12-16T08:01:01\.000Z\)$/m);
+  const even = summarizeTrace([...start(0, 1000), ...start(1, 2000)].join('\n') + '\n');
+  assert.equal(even.starts.medianMs, 1500);
+  const none = summarizeTrace(TRACE);
+  assert.equal(none.starts.count, 0);
+  assert.ok(!formatTraceSummary(none, 'f').includes('Process start'));
 });

@@ -617,3 +617,71 @@ test('T5c: inspectContext names context-changed, and keeps its other reasons', (
   assert.deepEqual(inspectContext(dir, 'k', 'other', true, ['a', 'b'], now), { miss: 'other-model' }, 'the model is checked first');
 });
 
+
+// ---------------------------------------------------------------- trace-summary-gaps
+
+test('S3: a new-input-not-continuable skip carries counts of the tool results awaited, matched and not matched, and no ids or content', async () => {
+  const calls = { toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'get_weather', args: { city: 'x' } }] };
+  const some = setup([{ steps: [calls, { text: 'ok' }] }], { settings: () => settings() });
+  try {
+    const first = await step(some, [user('go')]);
+    await step(some, [user('go'), first.msg, result('toolu_fake_1_0', 'read_note', 'eggs'), user('A note from pi')]);
+    const [skip] = named(some.trace(), 'skip');
+    assert.deepEqual([skip.reason, skip.roles, skip.awaiting, skip.matched, skip.unmatched], ['new-input-not-continuable', ['toolResult', 'user'], 2, 1, 0]);
+  } finally { await some.service.close(); }
+
+  const stale = setup([{ steps: [calls, { text: 'ok' }] }], { settings: () => settings() });
+  try {
+    const first = await step(stale, [user('go')]);
+    await step(stale, [user('go'), first.msg, result('toolu_stale_ZEBRA', 'read_note', MARKER), user('A note from pi')]);
+    const [skip] = named(stale.trace(), 'skip');
+    assert.deepEqual([skip.awaiting, skip.matched, skip.unmatched], [2, 0, 1]);
+    const raw = readFileSync(stale.file(), 'utf8');
+    assert.ok(!raw.includes('ZEBRA') && !raw.includes(MARKER), 'counts only: no tool id and no content');
+  } finally { await stale.service.close(); }
+
+  const unasked = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
+  try {
+    const first = await step(unasked, [user('go')]);
+    await step(unasked, [user('go'), first.msg, result('toolu_x', 'read_note', 'eggs')]);
+    const [skip] = named(unasked.trace(), 'skip');
+    assert.deepEqual([skip.reason, skip.roles, skip.awaiting, skip.matched, skip.unmatched], ['new-input-not-continuable', ['toolResult'], 0, 0, 1]);
+  } finally { await unasked.service.close(); }
+});
+
+test('S4: a new process says how long it took from spawn to ready, rebuilt and native', async () => {
+  const delay = 150;
+  const env = setup([{ initDelayMs: delay, steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings(), idleMs: 100 });
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push((await step(env, messages)).msg, user('two'));
+    await until(() => named(env.trace(), 'process-end').length === 1);
+    await step(env, messages);
+    const news = named(env.trace(), 'decision').filter((d) => d.decision === 'new-process');
+    assert.deepEqual(news.map((d) => d.resume), ['rebuilt', 'native']);
+    for (const d of news) assert.ok(Number.isInteger(d.readyMs) && d.readyMs >= delay && d.readyMs < 5_000, `${d.resume}: readyMs ${d.readyMs}`);
+    const warm = named(env.trace(), 'decision').filter((d) => d.decision !== 'new-process');
+    for (const d of warm) assert.equal('readyMs' in d, false);
+  } finally { await env.service.close(); }
+});
+
+test('S1: a reminder that goes in with tool results is recorded as reminderChars, and none is recorded when there was none', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Steered.' }] }], { settings: () => settings() });
+  try {
+    const messages: Message[] = [user('hi')];
+    const first = await step(env, messages);
+    messages.push(first.msg, result('toolu_fake_1_0', 'read_note', 'A'), { role: 'system', content: 'Be brief.', timestamp: Date.now() } as Message, user('Also.'));
+    await step(env, messages);
+    const done = named(env.trace(), 'decision').find((d) => d.decision === 'continued-tool-results');
+    assert.equal(done.reminderChars, '<system-reminder>\nBe brief.\n</system-reminder>'.length);
+    assert.equal(done.userMessages, 1);
+  } finally { await env.service.close(); }
+
+  const plain = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'ok' }] }], { settings: () => settings() });
+  try {
+    const first = await step(plain, [user('hi')]);
+    await step(plain, [user('hi'), first.msg, result('toolu_fake_1_0', 'read_note', 'A')]);
+    const done = named(plain.trace(), 'decision').find((d) => d.decision === 'continued-tool-results');
+    assert.equal('reminderChars' in done, false);
+  } finally { await plain.service.close(); }
+});

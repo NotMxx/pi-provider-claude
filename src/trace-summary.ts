@@ -61,8 +61,12 @@ export interface TraceSummary {
   externalEnds: ExternalEnd[];
   /** The binary events, summed. */
   binary: BinaryTotals;
-  /** The API-equivalent cost of the turns that had one. */
+  /** The API-equivalent cost of the turns that had one; `unpricedTurns`: answered turns with no price (priced false, or no `priced` field). */
   cost: { total: number; pricedTurns: number; unpricedTurns: number };
+  /** The system-prompt reminders sent to warm or resumed processes: how many, their characters in all, and the largest. */
+  reminders: { count: number; chars: number; largest?: { t: string; chars: number } };
+  /** How long the new processes took from spawn to ready, for those that said (`readyMs`): the median, and the slowest. */
+  starts: { count: number; medianMs: number; slowest?: { t: string; process: string; ms: number } };
   /** Lines that were not events. */
   malformed: number;
   /** The file was cut at its size limit. */
@@ -80,8 +84,12 @@ function skipReason(e: Record<string, unknown>): string {
   const reason = str(e.reason);
   if (Array.isArray(e.changed) && e.changed.length) return `${reason} (${e.changed.map(String).join(', ')})`;
   if (typeof e.index === 'number') return `${reason} (first difference at message ${e.index})`;
-  if (Array.isArray(e.roles) && e.roles.length) return `${reason} (${e.roles.map(String).join(', ')})`;
-  return reason;
+  const roles = Array.isArray(e.roles) && e.roles.length ? e.roles.map(String).join(', ') : '';
+  // Counts of why a new input could not continue the process (metadata only; traces from before them have none).
+  const counts = [e.awaiting, e.matched, e.unmatched].every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+    ? `awaiting ${e.awaiting} tool result${e.awaiting === 1 ? '' : 's'}, ${e.matched} matched, ${e.unmatched} not` : '';
+  const detail = [roles, counts].filter(Boolean).join('; ');
+  return detail ? `${reason} (${detail})` : reason;
 }
 
 const missNote = (turn: Turn) => `${turn.resume ? ` (${turn.resume})` : ''}${turn.miss ? ` (context notes: ${turn.miss})` : ''}`;
@@ -122,8 +130,9 @@ export function summarizeTrace(text: string): TraceSummary {
     turns: 0, cacheRead: 0, cacheWrite: 0, newProcesses: [], breaks: [], tokensLost: 0, ends: {}, idleCompactions: [], errors: {}, errorTurns: [],
     toolUse: { turns: 0, emitted: 0, answered: 0, unmatched: 0, orphans: 0, byId: 0, byArgs: 0, refused: 0 }, plateaus: [], endedBy: {}, externalEnds: [],
     binary: { lockWaits: 0, tookOver: 0, timedOut: 0, longestWaitMs: 0, usesRegistered: 0, recordsSwept: 0, foldersRemoved: 0 },
-    cost: { total: 0, pricedTurns: 0, unpricedTurns: 0 }, malformed: 0, truncated: false,
+    cost: { total: 0, pricedTurns: 0, unpricedTurns: 0 }, reminders: { count: 0, chars: 0 }, starts: { count: 0, medianMs: 0 }, malformed: 0, truncated: false,
   };
+  const startTimes: number[] = [];
   const created: { t: string; process: string; turn: Turn }[] = [];
   let turn: Turn = { skips: [] };
   for (const raw of text.split('\n')) {
@@ -151,7 +160,22 @@ export function summarizeTrace(text: string): TraceSummary {
           turn.resume = `native resume${e.system === 'kept' ? ', system prompt kept' : e.system === 'current' ? `, system prompt current${miss}` : ''}`;
         }
         else if (e.resume === 'rebuilt') turn.resume = typeof e.nativeMiss === 'string' && /^[a-z-]{1,32}$/.test(e.nativeMiss) ? `rebuilt: ${e.nativeMiss}` : 'rebuilt';
-        if (e.decision === 'new-process') created.push({ t, process: str(e.process), turn });
+        if (e.decision === 'new-process') {
+          created.push({ t, process: str(e.process), turn });
+          const ms = counter(e.readyMs);
+          if (ms !== undefined && ms >= 0) {
+            startTimes.push(ms);
+            if (!summary.starts.slowest || ms > summary.starts.slowest.ms) summary.starts.slowest = { t, process: str(e.process), ms };
+          }
+        }
+        {
+          const chars = counter(e.reminderChars);
+          if (chars !== undefined && chars > 0) {
+            summary.reminders.count++;
+            summary.reminders.chars += chars;
+            if (!summary.reminders.largest || chars > summary.reminders.largest.chars) summary.reminders.largest = { t, chars };
+          }
+        }
         break;
       case 'turn-end': {
         const read = num(e.cacheRead), written = num(e.cacheWrite);
@@ -160,9 +184,9 @@ export function summarizeTrace(text: string): TraceSummary {
           summary.errors[reason] = (summary.errors[reason] ?? 0) + 1;
           summary.errorTurns.push({ t, reason, detail: reason === '?' ? '' : errorDetail(e) });
         }
-        if (typeof e.priced === 'boolean') {
-          if (e.priced) { summary.cost.pricedTurns++; summary.cost.total += num(e.cost); } else summary.cost.unpricedTurns++;
-        }
+        // A turn that answered with no `priced` field (from before the cost, or with it off) was not priced; a failed turn has nothing to price.
+        if (e.priced === true) { summary.cost.pricedTurns++; summary.cost.total += num(e.cost); }
+        else if (e.priced === false || (typeof e.reason !== 'string' && e.priced === undefined)) summary.cost.unpricedTurns++;
         summary.cacheRead += read;
         summary.cacheWrite += written;
         if (written > BREAK_FLOOR && written > read) {
@@ -213,6 +237,11 @@ export function summarizeTrace(text: string): TraceSummary {
       case 'truncated': summary.truncated = true; break;
     }
   }
+  summary.starts.count = startTimes.length;
+  if (startTimes.length) {
+    const sorted = [...startTimes].sort((a, b) => a - b), mid = sorted.length >> 1;
+    summary.starts.medianMs = sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  }
   for (const { t, process, turn } of created) {
     const reasons = turn.skips.length ? [...turn.skips] : ['no warm process'];
     reasons[reasons.length - 1] += missNote(turn);
@@ -222,6 +251,7 @@ export function summarizeTrace(text: string): TraceSummary {
 }
 
 const count = (n: number) => n.toLocaleString('en-US');
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
 /** What differed at a plateau's turn from the one before it, in words. */
 function plateauWhy(p: PlateauRecord): string {
@@ -269,7 +299,10 @@ export function formatTraceSummary(s: TraceSummary, file: string): string {
     ...(s.plateaus.length ? [`Cache plateaus (${PLATEAU_STREAK} or more turns in a row mostly writing the cache): ${s.plateaus.length}, longest ${Math.max(...s.plateaus.map((p) => p.streak))} turns`,
       ...s.plateaus.slice(0, LISTED).map((p) => `  ${p.t}  turn ${p.streak}  ${count(p.read)} read, ${count(p.write)} written  ${plateauWhy(p)}`), ...more(s.plateaus)] : []),
     ...(binaryLine(s.binary) ? [binaryLine(s.binary)!] : []),
-    ...(s.cost.pricedTurns || s.cost.unpricedTurns ? [`API-equivalent cost: $${Number(s.cost.total.toFixed(4))} over ${s.cost.pricedTurns} turn${s.cost.pricedTurns === 1 ? '' : 's'}${s.cost.unpricedTurns ? ` (${s.cost.unpricedTurns} not priced)` : ''}`] : []),
+    ...(s.reminders.count ? [`Reminders: ${s.reminders.count} sent, ${count(s.reminders.chars)} characters in all, the largest ${count(s.reminders.largest!.chars)} characters at ${s.reminders.largest!.t}`] : []),
+    ...(s.starts.count && s.starts.slowest ? [`Process start (spawn to ready), ${s.starts.count} timed: median ${seconds(s.starts.medianMs)}, slowest ${seconds(s.starts.slowest.ms)} (${s.starts.slowest.process} at ${s.starts.slowest.t})`] : []),
+    ...(s.cost.pricedTurns ? [`API-equivalent cost: $${Number(s.cost.total.toFixed(4))} over ${s.cost.pricedTurns} turn${s.cost.pricedTurns === 1 ? '' : 's'}${s.cost.unpricedTurns ? ` (${s.cost.unpricedTurns} not priced)` : ''}`]
+      : s.cost.unpricedTurns ? [`API-equivalent cost: not priced on any of the ${s.cost.unpricedTurns} turn${s.cost.unpricedTurns === 1 ? '' : 's'} (the setting was off, or the trace is from before it)`] : []),
     ...(s.idleCompactions.length ? [`Idle compactions: ${s.idleCompactions.length}`, ...s.idleCompactions.slice(0, LISTED).map((c) =>
       `  ${c.t}  ${c.outcome}${c.reason ? ` (${c.reason})` : ''}  ${count(c.tokensBefore)} tokens` +
       `${c.cacheRead !== undefined ? `  cache ${count(c.cacheRead)} read, ${count(c.cacheWrite!)} written` : ''}  ${(c.ms / 1000).toFixed(1)} s`), ...more(s.idleCompactions)] : []),
