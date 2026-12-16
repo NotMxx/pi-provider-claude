@@ -203,7 +203,7 @@ test('S1: it does not fire below the threshold, and the values of the setting ar
 test('S1: it does not fire with the setting off, without a UI, on another provider, with an unknown size, or while pi is busy', async () => {
   const cases: [string, (w: World) => void, IdleCompaction?][] = [
     ['off', () => {}, 'off'],
-    ['no UI (a subagent, print mode)', (w) => { w.state.hasUI = false; }],
+    ['no UI (print mode)', (w) => { w.state.hasUI = false; }],
     ['another provider', (w) => { w.state.provider = 'anthropic'; }],
     ['unknown context size', (w) => { w.state.tokens = null; }],
     ['not idle when it fires', (w) => { w.state.idle = false; }],

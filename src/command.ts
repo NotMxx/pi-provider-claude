@@ -12,7 +12,8 @@ import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
 import { markLoggedOut } from './provider/context.ts';
 import { formatTraceSummary, summarizeTrace } from './trace-summary.ts';
 import { TRACE_ENV, traceFileName } from './trace.ts';
-import { USAGE_FILE } from './usage.ts';
+import { usageText } from './status.ts';
+import { USAGE_FILE, type ProviderUsage } from './usage.ts';
 import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, IDLE_COMPACTIONS, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode, type IdleCompaction } from './settings.ts';
 
 export interface Owner {
@@ -39,6 +40,11 @@ export interface CommandDeps {
   webToolsChanged?: (on: boolean) => void;
   /** Declares the models' new context window to pi, after `/claude-settings` saved it. */
   contextWindowChanged?: (window: ContextWindow) => void;
+  /**
+   * The plan usage the extension knows (the snapshot its usage source gives Gentle Shell), for `/claude-status`. Without it
+   * (a caller that has none) the status has no usage section; a reading that fails leaves it out too.
+   */
+  usage?: () => Promise<ProviderUsage>;
   /** The environment `/claude-trace` reads `PI_PROVIDER_CLAUDE_TRACE` from (default: the process's). */
   env?: NodeJS.ProcessEnv;
 }
@@ -47,7 +53,7 @@ export interface CommandDeps {
 export const COMMANDS = {
   'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription (when already signed in, it asks first)' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
-  'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
+  'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, the plan usage and the settings' },
   'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window, the trace, idle compaction and the API-equivalent cost' },
   'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes (and how long they took to start) and cache breaks with their reasons, system-prompt reminders, failed turns by cause, tool calls answered, cache plateaus, plan usage and cost (needs Trace on in /claude-settings)' },
 } as const;
@@ -363,8 +369,9 @@ export async function runCommand(name: CommandName, argText: string, owner: Owne
     const downloaded = existsSync(binaryPath(paths));
     const previous = downloaded ? undefined : await previousBinary(paths);
     const state = downloaded ? 'downloaded' : previous ? `not downloaded yet; turns use ${basename(dirname(previous))} until /claude-login downloads it` : 'not downloaded yet';
+    const usage = await Promise.resolve().then(() => deps.usage?.()).catch(() => undefined);
     out.say(`Claude Code ${CLAUDE_CODE_VERSION}: ${state}\nSigned in: ${signedIn(paths) ? 'yes' : 'no'}\n` +
-      `${settingsText(readClaudeSettings(paths.data))}\nData: ${paths.data}`);
+      `${usage ? `${usageText(usage)}\n` : ''}${settingsText(readClaudeSettings(paths.data))}\nData: ${paths.data}`);
     exit = 0;
   } else if (name === 'claude-settings' && args.length === 0) {
     exit = await settingsMenu(owner, paths, out, deps, session);

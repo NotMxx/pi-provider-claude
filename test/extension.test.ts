@@ -26,7 +26,7 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
   const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
-  const shown: { notify: [string, string?][]; confirm: [string, string][]; input: string[]; select: [string, string[]][] } = { notify: [], confirm: [], input: [], select: [] };
+  const shown: { notify: [string, string?][]; confirm: [string, string][]; input: string[]; select: [string, string[]][]; status: [string, string | undefined][] } = { notify: [], confirm: [], input: [], select: [], status: [] };
   const confirms = [...(ui.confirm ?? [])];
   const inputs = [...(ui.inputs ?? [])];
   // A select answer is the start of the option chosen; undefined is a cancel.
@@ -36,6 +36,7 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
     hasUI: true,
     ui: {
       notify: (m: string, t?: string) => { shown.notify.push([m, t]); },
+      setStatus: (key: string, text: string | undefined) => { shown.status.push([key, text]); },
       confirm: async (title: string, message: string) => { shown.confirm.push([title, message]); return confirms.shift() ?? false; },
       input: async (title: string) => { shown.input.push(title); return inputs.shift(); },
       select: async (title: string, options: string[]) => {
@@ -44,6 +45,8 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
         return start === undefined ? undefined : options.find((o) => o.startsWith(start));
       },
     },
+    // As ExtensionContext's `model`: the active model, ours unless a test switches it.
+    model: { provider: PROVIDER_ID, id: 'claude-opus-5-5' } as { provider: string; id: string } | undefined,
     sessionManager: { getSessionId: () => sessionId },
   };
   // pi's active tools: another package's first, then the extension's as it registers them.
@@ -68,7 +71,7 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
   const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   /** Runs a registered tool as pi's agent loop would. */
   const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
-  return { providers, commands, tools, handlers, shown, ctx, emit, emitted, callTool, active, activeSets, setSession: (id: string) => { sessionId = id; } };
+  return { providers, commands, tools, handlers, shown, ctx, emit, emitted, callTool, active, activeSets, setSession: (id: string) => { sessionId = id; }, setProvider: (provider: string | undefined) => { ctx.model = provider === undefined ? undefined : { provider, id: 'some-model' }; } };
 }
 
 /**
@@ -1273,4 +1276,292 @@ test('S2 trace: the binary\'s use record reaches the turn\'s trace through the e
   install(off, [{ steps: [{ text: 'Hello.' }] }]);
   await turn(load(off).providers[0]!, [user('Hi')]);
   assert.equal(existsSync(off.traceDir), false);
+});
+
+// ---- portability-status S1: /claude-status shows the plan usage the usage source holds, in the UI and in text mode.
+const localTime = (ms: number) => {
+  const at = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
+};
+/** The plan usage a session before this one shared (usage.json), so a fresh session knows it before its first turn. */
+function seedUsage(paths: DataPaths) {
+  const at = Date.now();
+  const five = at + 3_600_000;
+  const week = at + 3 * 86_400_000;
+  mkdirSync(paths.data, { recursive: true });
+  writeFileSync(join(paths.data, 'usage.json'), JSON.stringify({ windows: {
+    five_hour: { percent: 42, rejected: false, resetAt: five, at },
+    seven_day: { percent: 18, rejected: false, resetAt: week, at },
+  }, scopes: {} }));
+  return { five, week };
+}
+/** What `process.stdout` is given while `run` goes on, for the chunks that are ours; anything else (the test runner's own reports) goes on to the real stream. */
+async function stdoutOf(run: () => Promise<void>): Promise<string> {
+  const kept: string[] = [];
+  const real = process.stdout.write;
+  process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
+    if (/^Claude Code \d/.test(text)) { kept.push(text); return true; }
+    return (real as (...a: unknown[]) => boolean).call(process.stdout, chunk, ...rest);
+  }) as typeof process.stdout.write;
+  try { await run(); } finally { process.stdout.write = real; }
+  return kept.join('');
+}
+
+test('S1 status: /claude-status in the UI shows the plan usage the source holds (each window\'s percent and reset), between the sign-in and the settings', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const { five, week } = seedUsage(paths);
+  const pi = load(paths);
+  await pi.commands.get('claude-status').handler('', pi.ctx);
+  const text = pi.shown.notify[0]![0];
+  assert.match(text, new RegExp(`\\nSigned in: no\\nPlan usage \\(as of the last response\\):\\n  claude: 5h 42% \\(resets ${localTime(five)}\\), week 18% \\(resets ${localTime(week)}\\)\\nClaude Code context: `));
+  // It is what the source gives Gentle Shell: the same windows and percents.
+  const usage = await sources(pi)[0].fetch(undefined, fetch, Date.now());
+  assert.deepEqual(windowsOf(usage).map((w: any) => [w.label, w.usedPercent]), [['5h', 42], ['week', 18]]);
+});
+
+test('S1 status: /claude-status in text mode (no UI) prints the same plan usage to stdout', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const { five, week } = seedUsage(paths);
+  const pi = load(paths);
+  pi.ctx.hasUI = false;
+  const out = await stdoutOf(() => pi.commands.get('claude-status').handler('', pi.ctx));
+  assert.match(out, new RegExp(`Plan usage \\(as of the last response\\):\\n  claude: 5h 42% \\(resets ${localTime(five)}\\), week 18% \\(resets ${localTime(week)}\\)\\n`));
+  assert.deepEqual(pi.shown.notify, [], 'nothing goes to the UI');
+});
+
+test('S1 status: before any usage is known /claude-status says it arrives with the first response, in the UI and in text mode', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const pi = load(paths);
+  await pi.commands.get('claude-status').handler('', pi.ctx);
+  assert.match(pi.shown.notify[0]![0], /\nSigned in: no\nPlan usage: usage arrives with the first response\nClaude Code context: /);
+  pi.ctx.hasUI = false;
+  const out = await stdoutOf(() => pi.commands.get('claude-status').handler('', pi.ctx));
+  assert.match(out, /\nPlan usage: usage arrives with the first response\n/);
+});
+
+// ---- portability-status S2: a persistent footer status for what the owner must act on, cleared when it ends.
+const KEY = 'pi-provider-claude';
+const PLAIN_PI = { env: {} as NodeJS.ProcessEnv };
+const IN_GENTLE_SHELL = { env: { PI_PROGRAM_STATUS_APP: 'gentle-shell' } as NodeJS.ProcessEnv };
+const NOT_SIGNED_IN = 'Claude: not signed in, run /claude-login';
+const NO_BINARY = 'Claude Code unavailable: run /claude-login';
+const BLOCKED_CHIP = 'Claude: Extra Usage blocked (strict)';
+const lastStatus = (pi: ReturnType<typeof load>) => pi.shown.status.at(-1);
+
+test('S2 footer: not signed in sets the status at session start, and signing in clears it', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  assert.deepEqual(lastStatus(pi), [KEY, NOT_SIGNED_IN]);
+  writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
+  await pi.emit('agent_end');
+  assert.deepEqual(lastStatus(pi), [KEY, undefined]);
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: a missing Claude Code binary sets the status, and a turn that finds it usable clears it', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  mkdirSync(paths.configDir, { recursive: true });
+  writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  await until(() => lastStatus(pi)?.[1] === NO_BINARY);
+  assert.deepEqual(lastStatus(pi), [KEY, NO_BINARY]);
+  const r = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.match(r.msg.errorMessage!, /is not installed for pi-provider-claude/);
+  assert.deepEqual(lastStatus(pi), [KEY, NO_BINARY], 'a turn that fails for it keeps the status');
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  assert.equal((await turn(pi.providers[0]!, [user('Hi')])).msg.stopReason, 'stop');
+  assert.deepEqual(lastStatus(pi), [KEY, undefined], 'the binary runs again');
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: a binary that is there but does not run is unusable, like a missing one', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
+  writeFileSync(binaryPath(paths), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  mkdirSync(paths.configDir, { recursive: true });
+  writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  await until(() => lastStatus(pi)?.[1] === NO_BINARY);
+  assert.deepEqual(lastStatus(pi), [KEY, NO_BINARY]);
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: Extra Usage blocked (strict) sets the status when a turn is stopped by it, and changing the mode clears it', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ overageInUse: true, text: 'billed' }] }]);
+  strictSettings(paths);
+  const pi = load(paths, { selects: ['Extra usage', 'allow', 'Done'] }, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  assert.deepEqual(pi.shown.status, [], 'nothing while all is fine');
+  const first = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.match(first.msg.errorMessage!, /extra usage: strict/);
+  assert.deepEqual(lastStatus(pi), [KEY, BLOCKED_CHIP]);
+  await pi.commands.get('claude-settings').handler('', pi.ctx);
+  assert.deepEqual(lastStatus(pi), [KEY, undefined], 'the block ended');
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: a block that ends at the plan window reset clears the status when the next turn lifts it', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installWeb(paths, 'billed-resets'); // resets 2100-01-01T00:00:00Z
+  strictSettings(paths);
+  let clock = Date.UTC(2099, 11, 31);
+  const pi = load(paths, {}, [], undefined, null, () => clock, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  await assert.rejects(pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }), /extra usage: strict/);
+  assert.deepEqual(lastStatus(pi), [KEY, BLOCKED_CHIP]);
+  clock = Date.UTC(2100, 0, 1, 0, 0, 1);
+  await pi.emit('agent_start');
+  assert.deepEqual(lastStatus(pi), [KEY, undefined], 'past the reset the session is no longer blocked');
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: the status is cleared on session_shutdown, and nothing is cleared when nothing was set', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  assert.deepEqual(lastStatus(pi), [KEY, NOT_SIGNED_IN]);
+  await pi.emit('session_shutdown');
+  assert.deepEqual(lastStatus(pi), [KEY, undefined]);
+  const fine = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(fine, [{ steps: [{ text: 'Hello.' }] }]);
+  const quiet = load(fine, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await quiet.emit('session_start');
+  await settle();
+  await quiet.emit('session_shutdown');
+  assert.deepEqual(quiet.shown.status, [], 'signed in, binary there, no usage: nothing at all');
+});
+
+test('S2 footer: with no UI (print mode) nothing is set, whatever the state', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  seedUsage(paths);
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  pi.ctx.hasUI = false;
+  await pi.emit('session_start');
+  await pi.emit('agent_start');
+  await pi.emit('agent_end');
+  await settle();
+  await pi.emit('session_shutdown');
+  assert.deepEqual(pi.shown.status, []);
+});
+
+test('S2 footer: in plain pi (no Gentle Shell) the status carries the plan usage figure, and there is nothing to show when no usage is known', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  seedUsage(paths);
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  assert.deepEqual(lastStatus(pi), [KEY, 'Claude 5h 42% · week 18%']);
+  rmSync(join(paths.data, 'usage.json'));
+  const other = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await other.emit('session_start');
+  assert.deepEqual(other.shown.status, [], 'no usage known, nothing to show');
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: inside Gentle Shell (its environment marker) the status never carries the usage figure, but still shows a state to act on', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  seedUsage(paths);
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, IN_GENTLE_SHELL);
+  await pi.emit('session_start');
+  await settle();
+  await pi.emit('agent_end');
+  assert.deepEqual(pi.shown.status, [], 'its own usage bar shows it');
+  rmSync(join(paths.configDir, '.credentials.json'));
+  await pi.emit('agent_end');
+  assert.deepEqual(lastStatus(pi), [KEY, NOT_SIGNED_IN]);
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: a harness that fetches the usage source (a usage-source consumer, as Gentle Shell\'s listener) takes the figure off the status', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  seedUsage(paths);
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  assert.deepEqual(lastStatus(pi), [KEY, 'Claude 5h 42% · week 18%'], 'until someone reads the source');
+  await sources(pi)[0].fetch(undefined, fetch, Date.now());
+  assert.deepEqual(lastStatus(pi), [KEY, undefined], 'the consumer shows it');
+  await pi.emit('agent_end');
+  assert.deepEqual(lastStatus(pi), [KEY, undefined]);
+  await pi.emit('session_shutdown');
+});
+
+// ---- the footer status is ours to show only while the active model is ours.
+test('S2 footer: with another provider\'s model active, no state of ours is shown', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  pi.setProvider('openai');
+  await pi.emit('session_start');
+  await pi.emit('agent_start');
+  await pi.emit('agent_end');
+  await settle();
+  await pi.emit('session_shutdown');
+  assert.deepEqual(pi.shown.status, [], 'not signed in is nothing to the owner of another provider');
+  const bare = load(dataPaths(join(scratch('ppc-ext-'), 'data')), {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  bare.setProvider('openai');
+  await bare.emit('session_start');
+  await until(() => false, 300);
+  assert.deepEqual(bare.shown.status, [], 'nor is a missing Claude Code');
+});
+
+test('S2 footer: switching to our model shows the status at the next run start, and switching away clears it', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  pi.setProvider('openai');
+  await pi.emit('session_start');
+  assert.deepEqual(pi.shown.status, []);
+  pi.setProvider(PROVIDER_ID);
+  await pi.emit('agent_start');
+  assert.deepEqual(lastStatus(pi), [KEY, NOT_SIGNED_IN]);
+  pi.setProvider('openai');
+  await pi.emit('agent_start');
+  assert.deepEqual(lastStatus(pi), [KEY, undefined]);
+  pi.setProvider(undefined);
+  await pi.emit('agent_end');
+  assert.deepEqual(pi.shown.status, [[KEY, NOT_SIGNED_IN], [KEY, undefined]], 'no model at all is not ours either');
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: a strict block is shown only while our model is active', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ overageInUse: true, text: 'billed' }] }]);
+  strictSettings(paths);
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  await pi.emit('session_start');
+  await turn(pi.providers[0]!, [user('Hi')]);
+  assert.deepEqual(lastStatus(pi), [KEY, BLOCKED_CHIP]);
+  pi.setProvider('openai');
+  await pi.emit('agent_start');
+  assert.deepEqual(lastStatus(pi), [KEY, undefined]);
+  await pi.emit('session_shutdown');
+});
+
+test('S2 footer: in plain pi the usage figure is shown only while our model is active', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  seedUsage(paths);
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
+  pi.setProvider('openai');
+  await pi.emit('session_start');
+  await pi.emit('agent_end');
+  assert.deepEqual(pi.shown.status, [], 'another provider\'s session has no use for our usage');
+  pi.setProvider(PROVIDER_ID);
+  await pi.emit('agent_start');
+  assert.deepEqual(lastStatus(pi), [KEY, 'Claude 5h 42% · week 18%']);
+  await pi.emit('session_shutdown');
 });
