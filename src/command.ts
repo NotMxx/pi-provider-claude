@@ -47,7 +47,7 @@ export const COMMANDS = {
   'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription (when already signed in, it asks first)' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
-  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window, the trace and idle compaction' },
+  'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window, the trace, idle compaction and the API-equivalent cost' },
   'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes and cache breaks with their reasons (needs Trace on in /claude-settings)' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
@@ -60,6 +60,11 @@ const WEB_TOOLS = {
 const TRACE = {
   on: 'on (each turn records why warm processes are continued, started or retired, and its cache usage, with no conversation text)',
   off: 'off (nothing is recorded)',
+};
+
+const API_COST = {
+  on: 'on (each turn\'s cost is its tokens at Anthropic\'s API list price for the same model: an estimate of what the API would charge, not what your subscription bills)',
+  off: 'off (default: a turn shows no cost, as your subscription is billed by plan, not per token)',
 };
 
 const PRINT_MAX = 8000;
@@ -94,7 +99,8 @@ const DONE = 'Done';
 function settingsText(settings: ClaudeSettings): string {
   return `Claude Code context: ${settings.claudeCodeContext ? CONTEXT.on : CONTEXT.off}\nExtra usage: ${EXTRA_USAGE[settings.extraUsage]}\n` +
     `Web tools: ${settings.webTools ? WEB_TOOLS.on : WEB_TOOLS.off}\nContext window: ${CONTEXT_WINDOW[settings.contextWindow]}\n` +
-    `Trace: ${settings.trace ? TRACE.on : TRACE.off}\nIdle compaction: ${IDLE_COMPACTION[settings.idleCompaction ?? '200k']}`;
+    `Trace: ${settings.trace ? TRACE.on : TRACE.off}\nIdle compaction: ${IDLE_COMPACTION[settings.idleCompaction ?? '200k']}\n` +
+    `API-equivalent cost: ${settings.apiCost ? API_COST.on : API_COST.off}`;
 }
 
 // Terminal escape sequences (CSI, OSC, then any other ESC pair), and control or invisible characters besides new lines
@@ -254,6 +260,7 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       `Context window: ${WINDOW_LABEL[current.contextWindow]}`,
       `Trace: ${current.trace ? 'on' : 'off'}`,
       `Idle compaction: ${IDLE_LABEL[current.idleCompaction ?? '200k']}`,
+      `API-equivalent cost: ${current.apiCost ? 'on' : 'off'}`,
       DONE,
     ];
     const picked = menu.indexOf((await choose('Claude settings', menu)) ?? DONE);
@@ -307,6 +314,12 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       const next = IDLE_COMPACTIONS[options.indexOf(value)]!;
       await save(paths, { idleCompaction: next });
       out.say(`Idle compaction: ${IDLE_COMPACTION[next]}; it applies from the end of the next turn.`);
+    } else if (picked === 6) {
+      const value = await choose('API-equivalent cost', [API_COST.on, API_COST.off]);
+      if (value === null) continue;
+      const on = value === API_COST.on;
+      await save(paths, { apiCost: on });
+      out.say(`API-equivalent cost: ${on ? API_COST.on : API_COST.off}; it applies from the next Claude turn.`);
     } else {
       return 0;
     }

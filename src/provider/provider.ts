@@ -49,6 +49,7 @@ import {
   assertNotBlocked, classifiedMessage, declinedMessage, EXTRA_USAGE_REJECTION, guardExtraUsage, limitMessage, billedToExtraUsage, sideTurnMessage,
   type ExtraUsageHooks, type RateLimitInfo,
 } from '../billing.ts';
+import { apiListRates, withListRates } from '../cost.ts';
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { openTrace, type Trace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
@@ -706,6 +707,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     // Claude Code's own message (model `<synthetic>`) seen in this turn: it never is, or becomes, a response of the API.
     let synthetic = false;
     const usage = output.usage;
+    // The model as the usage is priced: the subscription's (cost 0) unless the owner turned on the API-equivalent cost and
+    // the catalog has this model (see cost.ts); a turn is priced with the setting read when it started.
+    const priced = current.apiCost ? withListRates(model, await apiListRates(model.id)) : model;
     // A turn can be several responses (see `settle`): Claude Code reports usage per response, `carried` is what the earlier
     // ones counted, and `own` is the response that is streaming.
     const carried: Partial<Record<UsageField, number>> = {};
@@ -727,8 +731,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     let followUps = 0;
     const total = () => {
       usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-      // The models cost 0 (a subscription), so this stays 0 unless the owner gives them a price in models.json.
-      piAi.calculateCost(model, usage);
+      // The models cost 0 (a subscription), so this stays 0 unless the owner gives them a price in models.json or turns on
+      // the API-equivalent cost in /claude-settings.
+      piAi.calculateCost(priced, usage);
     };
     // Whether this response was put to the Extra Usage guard; a response is guarded once.
     let guarded = false;

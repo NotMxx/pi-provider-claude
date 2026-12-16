@@ -8,6 +8,8 @@ import { normalizeContext, type AssistantMessageEvent, type Message, type Provid
 import { binaryPath, claudePlatform, DownloadDeclined, PINNED } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';
 import { createExtension, ownerOf, type ExtensionOptions } from '../src/extension.ts';
+import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';
+import { writeClaudeSettings } from '../src/settings.ts';
 import { createLimiter, WEB_CONCURRENCY, type Limiter } from '../src/web/limit.ts';
 import { EXTRA_USAGE_WARNING } from '../src/provider/provider.ts';
 import { scratch } from './fixtures/scratch.ts';
@@ -1011,4 +1013,37 @@ test('PRESERVE: a turn\'s answer and the billing guard are unchanged by the usag
   assert.deepEqual(pi.shown.notify.at(-1), [EXTRA_USAGE_WARNING, 'warning']);
   assert.equal(windowsOf(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET))[0].usedPercent, 120, 'past the cap is reported as it is');
   await pi.emit('session_shutdown');
+});
+
+// S2 for the web tools: a call is a Claude Haiku turn on the plan, so with the API-equivalent cost on it is priced as one.
+const haiku = () => getBuiltinModels('anthropic').find((m) => m.id === 'claude-haiku-5-5')!.cost;
+const haikuCost = () => {
+  const r = haiku();
+  const cost = { input: 100 * r.input / 1e6, output: 20 * r.output / 1e6, cacheRead: 5 * r.cacheRead / 1e6, cacheWrite: 7 * r.cacheWrite / 1e6 };
+  return { ...cost, total: cost.input + cost.output + cost.cacheRead + cost.cacheWrite, totalFromProvider: false };
+};
+const closeTo = (actual: Record<string, unknown>, expected: Record<string, unknown>) => {
+  for (const k of Object.keys(expected)) {
+    if (typeof expected[k] === 'number') assert.ok(Math.abs((actual[k] as number) - (expected[k] as number)) < 1e-12, `${k}: ${actual[k]} vs ${expected[k]}`);
+    else assert.equal(actual[k], expected[k], k);
+  }
+};
+
+test('API-equivalent cost on: a web call\'s usage, answered or failed after its run reported its tokens, is priced at the Haiku list price; off it stays 0', async () => {
+  for (const mode of ['search-results', 'fetched', 'error-usage'] as const) {
+    const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+    installWeb(paths, mode);
+    mkdirSync(paths.data, { recursive: true });
+    const pi = load(paths);
+    const call = () => mode === 'fetched' ? pi.callTool('claude_web_fetch', { url: 'https://example.com/a' }) : pi.callTool('claude_web_search', { query: 'q' });
+    assert.deepEqual((await call()).usage.cost, USAGE.cost, `${mode}: off by default`);
+    writeClaudeSettings(paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const on = await call();
+    assert.equal(on.isError, mode === 'error-usage' ? true : undefined);
+    assert.ok(on.usage.cost.total > 0);
+    assert.deepEqual([on.usage.input, on.usage.output, on.usage.cacheRead, on.usage.cacheWrite, on.usage.totalTokens], [100, 20, 5, 7, 132]);
+    closeTo(on.usage.cost, haikuCost());
+    writeClaudeSettings(paths.data, { claudeCodeContext: false, extraUsage: 'ask' });
+    assert.deepEqual((await call()).usage.cost, USAGE.cost, `${mode}: off again`);
+  }
 });

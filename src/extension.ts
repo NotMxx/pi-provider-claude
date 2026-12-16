@@ -17,6 +17,7 @@ import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
 import { gentleConfigHome, syncOverlay } from './gentle-shell.ts';
 import { registerIdleCompaction } from './idle-compaction.ts';
+import { priceAtListRates } from './cost.ts';
 import { claudeModels } from './models.ts';
 import { missingPiApis, piTooOldMessage, runningPiVersion } from './pi-check.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
@@ -27,7 +28,7 @@ import { formatResults } from './web/prompts.ts';
 import { forModel } from './web/errors.ts';
 import { ClaudeRunError, claudeRunner } from './web/run.ts';
 import type { Limiter } from './web/limit.ts';
-import { webRequests, type WebOptions } from './web/web.ts';
+import { WEB_MODEL, webRequests, type WebOptions } from './web/web.ts';
 
 export interface ExtensionOptions {
   /** The data folder's paths (default: `dataPaths()`, read when the extension loads). */
@@ -267,15 +268,21 @@ export function createExtension(options: ExtensionOptions = {}) {
     // call that never started, or whose run reported none, throws.
     const callWeb = async <T, D>(signal: AbortSignal | undefined, call: (onUsage: (usage: Usage) => void) => Promise<T>,
       answer: (value: T) => { content: { type: 'text'; text: string }[]; details: D }) => {
-      let usage: Usage | undefined;
+      let reported: Usage | undefined;
       let value: T;
+      // With the API-equivalent cost on (read as the call starts), the Haiku turn is priced as a conversation turn is,
+      // whether the call answered or failed after its run reported its tokens.
+      const apiCost = readClaudeSettings(paths.data).apiCost === true;
+      const billed = async () => reported && apiCost ? priceAtListRates(reported, WEB_MODEL) : reported;
       try {
-        value = await call((u) => { usage = u; });
+        value = await call((u) => { reported = u; });
       } catch (error) {
         const failure = forModel(error, signal);
+        const usage = await billed();
         if (!usage || !(failure instanceof Error)) throw failure;
         return { content: [{ type: 'text' as const, text: failure.message }], details: {} as Record<string, never>, usage, isError: true as const };
       }
+      const usage = await billed();
       return { ...answer(value), ...(usage ? { usage } : {}) };
     };
     pi.registerTool({

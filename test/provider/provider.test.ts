@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { after, mock, test as nodeTest } from 'node:test';
 import { isRetryableAssistantError, normalizeContext, renderSystemMessageUpdate, type AssistantMessageEvent, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID } from '../../src/env.ts';
+import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';
 import { claudeModel } from '../../src/models.ts';
 import { writeClaudeSettings, type ClaudeSettings } from '../../src/settings.ts';
 import { ASK_QUESTION, EXTRA_USAGE_WARNING, openClaudeService, type ExtraUsageHooks } from '../../src/provider/provider.ts';
@@ -1374,5 +1375,92 @@ test('a crash whose error output reads like a transient error is not retried by 
     const file = join(env.paths.data, 'claude-stderr.log');
     assert.equal(readFileSync(file, 'utf8'), noisy);
     assert.equal(statSync(file).mode & 0o777, 0o600);
+  } finally { await env.service.close(); }
+});
+
+// S2: the API-equivalent cost. Prices are pi-ai's catalog for the `anthropic` provider's model with the same id, per million tokens.
+const listed = (id: string) => getBuiltinModels('anthropic').find((m) => m.id === id)!.cost;
+const NO_PRICE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, totalFromProvider: false };
+const USAGE_STEP = { input_tokens: 12, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300, cache_creation: { ephemeral_1h_input_tokens: 200 }, output_tokens: 40 };
+/** The turn above at the list price `r`: the 1-hour part of the cache write costs twice the input price, as Anthropic bills it. */
+const priced = (r: { input: number; output: number; cacheRead: number; cacheWrite: number }) => {
+  const cost = { input: 12 * r.input / 1e6, output: 40 * r.output / 1e6, cacheRead: 4000 * r.cacheRead / 1e6, cacheWrite: (100 * r.cacheWrite + 200 * r.input * 2) / 1e6 };
+  return { ...cost, total: cost.input + cost.output + cost.cacheRead + cost.cacheWrite, totalFromProvider: false };
+};
+const close = (actual: Record<string, unknown>, expected: Record<string, unknown>) => {
+  for (const k of Object.keys(expected)) {
+    if (typeof expected[k] === 'number') assert.ok(Math.abs((actual[k] as number) - (expected[k] as number)) < 1e-12, `${k}: ${actual[k]} vs ${expected[k]}`);
+    else assert.equal(actual[k], expected[k], k);
+  }
+};
+
+test('API-equivalent cost on: a turn\'s usage.cost is its tokens at the list price of the same model, with 1-hour cache writes at twice the input price; the declared model stays at cost 0', async () => {
+  const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }] }]);
+  try {
+    writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const r = await step(env, [user('Go')], { model: 'claude-sonnet-5-5' });
+    assert.equal(r.msg.stopReason, 'stop');
+    assert.deepEqual([r.msg.usage.input, r.msg.usage.output, r.msg.usage.cacheRead, r.msg.usage.cacheWrite, r.msg.usage.totalTokens], [12, 40, 4000, 300, 4352], 'the tokens are as before');
+    close(r.msg.usage.cost, priced(listed('claude-sonnet-5-5')));
+    assert.ok(r.msg.usage.cost.total > 0);
+    for (const m of ['claude-sonnet-5-5', 'claude-haiku-5-5']) assert.deepEqual(claudeModel(m)!.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 'pi still sees a model at no cost');
+  } finally { await env.service.close(); }
+});
+
+test('API-equivalent cost on: a turn over the catalog\'s long-context threshold is priced with its tier, and every turn reports its own cost', async () => {
+  const model = listed('claude-haiku-5-5');
+  const tier = model.tiers![0]!;
+  const env = setup([{ steps: [{ text: 'a', usage: { input_tokens: 10, cache_read_input_tokens: tier.inputTokensAbove + 1000, output_tokens: 1_000_000 } }] }]);
+  try {
+    writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const r = await step(env, [user('Go')], { model: 'claude-haiku-5-5' });
+    close(r.msg.usage.cost, { output: tier.output, input: 10 * tier.input / 1e6, cacheRead: (tier.inputTokensAbove + 1000) * tier.cacheRead / 1e6 });
+  } finally { await env.service.close(); }
+});
+
+test('API-equivalent cost off (the default): cost stays 0 whether the setting is absent, false, or the settings file does not exist', async () => {
+  for (const apiCost of [undefined, false] as const) {
+    const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }] }], { settings: () => ({ claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', ...(apiCost === undefined ? {} : { apiCost }) }) });
+    try {
+      assert.deepEqual((await step(env, [user('Go')], { model: 'claude-sonnet-5-5' })).msg.usage.cost, NO_PRICE, `apiCost ${apiCost}`);
+    } finally { await env.service.close(); }
+  }
+  const file = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }] }]);
+  try {
+    assert.equal(existsSync(join(file.paths.data, 'settings.json')), false);
+    assert.deepEqual((await step(file, [user('Go')], { model: 'claude-sonnet-5-5' })).msg.usage.cost, NO_PRICE);
+  } finally { await file.service.close(); }
+});
+
+test('API-equivalent cost is read again for every turn: turned on it prices the next turn, turned off it stops', async () => {
+  const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }, { text: 'b', usage: USAGE_STEP }, { text: 'c', usage: USAGE_STEP }] }]);
+  try {
+    const messages: Message[] = [user('one')];
+    const save = (apiCost: boolean) => writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost });
+    const costs = [];
+    for (const [i, on] of [false, true, false].entries()) {
+      save(on);
+      const r = await step(env, messages, { model: 'claude-sonnet-5-5' });
+      costs.push(r.msg.usage.cost);
+      messages.push(r.msg, user(`next ${i}`));
+    }
+    assert.deepEqual(costs[0], NO_PRICE);
+    close(costs[1]!, priced(listed('claude-sonnet-5-5')));
+    assert.deepEqual(costs[2], NO_PRICE);
+    assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 1, 'the setting does not restart the warm process');
+  } finally { await env.service.close(); }
+});
+
+test('API-equivalent cost on, a model with no match in the catalog: its cost stays 0', async () => {
+  const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }] }]);
+  try {
+    writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const unlisted = { ...claudeModel('claude-sonnet-5-5')!, id: 'claude-not-in-the-catalog-9' };
+    const stream = env.service.streamSimple(unlisted, normalizeContext({ systemPrompt: 'You are pi.', messages: [user('Go')], tools }), { sessionId: 's1' });
+    for await (const _ of stream) { /* drain */ }
+    const msg = await stream.result();
+    assert.equal(msg.stopReason, 'stop');
+    assert.equal(msg.usage.totalTokens, 4352);
+    assert.deepEqual(msg.usage.cost, NO_PRICE);
   } finally { await env.service.close(); }
 });

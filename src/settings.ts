@@ -31,6 +31,11 @@ export interface ClaudeSettings {
    * `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`; absent reads as the default). See `src/idle-compaction.ts`.
    */
   idleCompaction?: IdleCompaction;
+  /**
+   * Price each turn's `usage.cost` (and each web call's) at Anthropic's API list price for the same model, from pi-ai's
+   * catalog: an API-equivalent estimate, not what the subscription bills (default false: cost stays 0; absent reads as off).
+   */
+  apiCost?: boolean;
 }
 
 export const CONTEXT_WINDOWS = ['400k', '1m'] as const;
@@ -55,15 +60,15 @@ const FILE = 'settings.json';
 export function readClaudeSettings(dataDir: string): ClaudeSettings {
   try {
     const saved = JSON.parse(readFileSync(join(dataDir, FILE), 'utf8'));
-    return { claudeCodeContext: saved?.claudeCodeContext === true, extraUsage: mode(saved?.extraUsage), webTools: saved?.webTools !== false, contextWindow: contextWindow(saved?.contextWindow), trace: saved?.trace === true, idleCompaction: idleCompaction(saved?.idleCompaction) };
+    return { claudeCodeContext: saved?.claudeCodeContext === true, extraUsage: mode(saved?.extraUsage), webTools: saved?.webTools !== false, contextWindow: contextWindow(saved?.contextWindow), trace: saved?.trace === true, idleCompaction: idleCompaction(saved?.idleCompaction), apiCost: saved?.apiCost === true };
   } catch {
-    return { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: false, idleCompaction: '200k' };
+    return { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: false, idleCompaction: '200k', apiCost: false };
   }
 }
 
 /** Saves the settings in `dataDir` (which must exist), readable by the owner only. */
-export function writeClaudeSettings(dataDir: string, settings: Pick<ClaudeSettings, 'claudeCodeContext' | 'extraUsage'> & Partial<Pick<ClaudeSettings, 'webTools' | 'contextWindow' | 'trace' | 'idleCompaction'>>): void {
+export function writeClaudeSettings(dataDir: string, settings: Pick<ClaudeSettings, 'claudeCodeContext' | 'extraUsage'> & Partial<Pick<ClaudeSettings, 'webTools' | 'contextWindow' | 'trace' | 'idleCompaction' | 'apiCost'>>): void {
   const temp = join(dataDir, `.${FILE}.${process.pid}`);
-  writeFileSync(temp, JSON.stringify({ claudeCodeContext: settings.claudeCodeContext, extraUsage: settings.extraUsage, webTools: settings.webTools !== false, contextWindow: contextWindow(settings.contextWindow), trace: settings.trace === true, idleCompaction: idleCompaction(settings.idleCompaction) }) + '\n', { mode: 0o600 });
+  writeFileSync(temp, JSON.stringify({ claudeCodeContext: settings.claudeCodeContext, extraUsage: settings.extraUsage, webTools: settings.webTools !== false, contextWindow: contextWindow(settings.contextWindow), trace: settings.trace === true, idleCompaction: idleCompaction(settings.idleCompaction), apiCost: settings.apiCost === true }) + '\n', { mode: 0o600 });
   renameSync(temp, join(dataDir, FILE));
 }

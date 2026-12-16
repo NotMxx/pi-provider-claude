@@ -8,9 +8,9 @@ import { scratch } from './fixtures/scratch.ts';
 
 test('a settings file without the trace field reads as trace off, and the other settings read as before', () => {
   const dir = scratch('ppc-settings-');
-  assert.deepEqual(readClaudeSettings(dir), { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: false, idleCompaction: '200k' }, 'no file');
+  assert.deepEqual(readClaudeSettings(dir), { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: false, idleCompaction: '200k', apiCost: false }, 'no file');
   writeFileSync(join(dir, 'settings.json'), JSON.stringify({ claudeCodeContext: true, extraUsage: 'strict', webTools: false, contextWindow: '1m' }));
-  assert.deepEqual(readClaudeSettings(dir), { claudeCodeContext: true, extraUsage: 'strict', webTools: false, contextWindow: '1m', trace: false, idleCompaction: '200k' });
+  assert.deepEqual(readClaudeSettings(dir), { claudeCodeContext: true, extraUsage: 'strict', webTools: false, contextWindow: '1m', trace: false, idleCompaction: '200k', apiCost: false });
   writeFileSync(join(dir, 'settings.json'), JSON.stringify({ trace: 'yes' }));
   assert.equal(readClaudeSettings(dir).trace, false, 'only true turns it on');
 });
@@ -47,4 +47,27 @@ test('idle compaction is saved and read back, and saving the others without it r
   assert.equal(readClaudeSettings(dir).idleCompaction, '300k');
   writeClaudeSettings(dir, { claudeCodeContext: false, extraUsage: 'ask' });
   assert.equal(readClaudeSettings(dir).idleCompaction, '200k');
+});
+
+test('API-equivalent cost: only true turns it on; an older file without the key, or an odd value, reads as off, and the other settings read as before (S2)', () => {
+  const dir = scratch('ppc-settings-');
+  assert.equal(readClaudeSettings(dir).apiCost, false, 'no file');
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({ claudeCodeContext: true, extraUsage: 'allow', webTools: false, contextWindow: '1m', trace: true, idleCompaction: '100k' }));
+  assert.deepEqual(readClaudeSettings(dir), { claudeCodeContext: true, extraUsage: 'allow', webTools: false, contextWindow: '1m', trace: true, idleCompaction: '100k', apiCost: false });
+  for (const odd of ['yes', 1, null, 'true']) {
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ apiCost: odd }));
+    assert.equal(readClaudeSettings(dir).apiCost, false, JSON.stringify(odd));
+  }
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({ apiCost: true }));
+  assert.equal(readClaudeSettings(dir).apiCost, true);
+});
+
+test('API-equivalent cost is saved and read back, and saving the others without it resets it to off', () => {
+  const dir = scratch('ppc-settings-');
+  writeClaudeSettings(dir, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+  assert.equal(readClaudeSettings(dir).apiCost, true);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).apiCost, true);
+  writeClaudeSettings(dir, { claudeCodeContext: false, extraUsage: 'ask' });
+  assert.equal(readClaudeSettings(dir).apiCost, false);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).apiCost, false);
 });
