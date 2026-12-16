@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "01aca9523ce41c2246dce8fb9f893c57e9c6c40a",
+  "packages": {
+    ".": {
+      "release-type": "node",
+      "package-name": "pi-provider-claude",
+      "include-component-in-tag": false,
+      "changelog-path": "CHANGELOG.md",
+      "draft": true,
+      "force-tag-creation": true,
+      "prerelease": true
+    }
+  }
+}
