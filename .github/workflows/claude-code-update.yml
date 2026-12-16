@@ -12,6 +12,13 @@
 # The open claude-code-update issues are closed by the PR's `Closes #n` when it merges. Run it by hand to pin a given
 # version. One-time setup: see "Claude Code updates" in the README.
 #
+# A pin that needs a human look is not merged by itself: when the CHANGELOG has no entry for the new version, or a line of
+# its entries touches what the provider depends on (SENSITIVE_TERMS in scripts/pin-claude-code.ts: the stream-json protocol and
+# the rate-limit report, and the flags passed, the system prompt, idle compaction and the config folder on a line that
+# changes, removes or deprecates them), the script reports `review`; the PR then gets the claude-code-review label,
+# auto-merge is not enabled (and is turned off if an earlier run had enabled it), and its body says which terms matched. The
+# decision is the script's (tested in test/pin-claude-code.test.ts); this file only acts on it.
+#
 # The pin job keeps the default token read-only and never runs the Claude Code binary; the new binary runs only in
 # ci.yml's read-only jobs. The App token exists only after the pin is verified and written, and is passed through
 # env, never into a script. Text from the changelog only reaches the PR body as a file.
@@ -49,6 +56,7 @@ jobs:
       changed: ${{ steps.pin.outputs.changed }}
       version: ${{ steps.pin.outputs.version }}
       failed: ${{ steps.pin.outputs.failed }}
+      review: ${{ steps.pin.outputs.review }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,8 +91,12 @@ jobs:
           echo "$result"
           changed=$(node -p "JSON.parse(process.argv[1]).changed" "$result")
           version=$(node -p "JSON.parse(process.argv[1]).to" "$result")
-          echo "changed=$changed" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          review=$(node -p "JSON.parse(process.argv[1]).review ? 'true' : 'false'" "$result")
+          {
+            echo "changed=$changed"
+            echo "version=$version"
+            echo "review=$review"
+          } >> "$GITHUB_OUTPUT"
           if [ "$changed" = true ]; then
             echo "Claude Code $(node -p "JSON.parse(process.argv[1]).from" "$result") → $version: signature and hashes checked." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -137,6 +149,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           SERVER: ${{ github.server_url }}
           VERSION: ${{ steps.pin.outputs.version }}
+          REVIEW: ${{ steps.pin.outputs.review }}
+          LABEL: claude-code-review
         run: |
           branch="claude-code/$VERSION"
           case "$branch" in claude-code/[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Unexpected branch $branch"; exit 1 ;; esac
@@ -154,9 +168,28 @@ jobs:
           else
             gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
           fi
-          # Merges itself, with a merge commit, once the checks main requires pass on the PR.
-          gh pr merge "$branch" --auto --merge
-          echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$REVIEW" != true ]; then
+            # Merges itself, with a merge commit, once the checks main requires pass on the PR.
+            gh pr merge "$branch" --auto --merge
+            # A label an earlier run put on this PR no longer applies.
+            gh pr edit "$branch" --remove-label "$LABEL" || true
+            echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
+          else
+            # Needs a human look (the PR body says why). Auto-merge goes off FIRST, even if an earlier run enabled it, and a
+            # failure to turn it off fails the step; it is then read back, and only a pull request seen with auto-merge off is
+            # labelled and reported as held. Anything else (the read fails too) fails the run: the gate fails closed.
+            armed() { gh pr view "$branch" --json autoMergeRequest --jq '.autoMergeRequest != null'; }
+            if [ "$(armed)" = true ]; then
+              gh pr merge "$branch" --disable-auto
+            fi
+            if [ "$(armed)" != false ]; then
+              echo "::error::Pull request $branch needs a review, but auto-merge could not be confirmed off. Turn it off by hand before anything else."
+              exit 1
+            fi
+            gh label create "$LABEL" --color FBCA04 --description 'A Claude Code pin that needs a human review before it merges' 2>/dev/null || true
+            gh pr edit "$branch" --add-label "$LABEL"
+            echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), labelled $LABEL, auto-merge verified off: it needs a review and does not merge by itself." >> "$GITHUB_STEP_SUMMARY"
+          fi
       # Older pins (claude-code/* branches of this repository) are superseded by the one just opened: close them and
       # delete their branches. Housekeeping only: a failure here warns and never fails the run or the pin.
       - if: steps.pin.outputs.changed == 'true'
