@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PROVIDER_ID } from '../../src/env.ts';
-import { fingerprint, sessionFile, toAnthropic, TOOL_PREFIX } from '../../src/provider/history.ts';
+import { fingerprint, sessionFile, toAnthropic, TOOL_PREFIX, toolId } from '../../src/provider/history.ts';
 
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const assistant = (content: any[], extra: Record<string, unknown> = {}): any =>
@@ -69,4 +69,22 @@ test('a fingerprint ignores what pi adds around a message: signatures, usage, ti
   const b = { ...assistant([{ type: 'thinking', thinking: 'x', thinkingSignature: 's2' }, { type: 'text', text: 'y' }]), timestamp: 99, usage: { ...usage, input: 5 } };
   assert.equal(fingerprint(a), fingerprint(b));
   assert.notEqual(fingerprint(a), fingerprint(assistant([{ type: 'text', text: 'y' }])));
+});
+
+test('tool ids are capped at 64 characters after the character replacement, the same on the call and its result; ids of 64 or fewer are unchanged', () => {
+  const long = `call|${'x'.repeat(100)}`;
+  const exact = 'y'.repeat(64);
+  const short = 'toolu_01-A_b';
+  const capped = `call_${'x'.repeat(59)}`;
+  const messages: any[] = [
+    { role: 'user', content: 'go', timestamp: 1 },
+    assistant([{ type: 'toolCall', id: long, name: 'read', arguments: {} }, { type: 'toolCall', id: exact, name: 'read', arguments: {} }, { type: 'toolCall', id: short, name: 'read', arguments: {} }]),
+    ...[long, exact, short].map((id) => ({ role: 'toolResult', toolCallId: id, toolName: 'read', content: [{ type: 'text', text: 'A' }], isError: false, timestamp: 1 })),
+  ];
+  const [, asked, answered] = toAnthropic(messages, {});
+  assert.deepEqual(asked!.content.map((b) => b.id), [capped, exact, short]);
+  assert.deepEqual(answered!.content.map((b) => b.tool_use_id), [capped, exact, short]);
+  assert.equal(capped.length, 64);
+  assert.equal(toolId('a'.repeat(65)), 'a'.repeat(64));
+  assert.equal(toolId('a|'.repeat(40)), 'a_'.repeat(32));
 });

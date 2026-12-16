@@ -28,8 +28,11 @@ export type Message =
 type Block = Record<string, unknown>;
 export type AnthropicMessage = { role: 'user' | 'assistant'; content: Block[] };
 
-/** Anthropic accepts tool ids made of letters, digits, `_` and `-`; other providers' ids are mapped the same way every time. */
-export const toolId = (id: string) => String(id).replace(/[^a-zA-Z0-9_-]/g, '_');
+/**
+ * Anthropic accepts tool ids made of letters, digits, `_` and `-`, up to 64 characters; other providers' ids are mapped the
+ * same way every time (as pi-ai's `normalizeToolCallId` does: replace, then cut), so a call and its result still pair.
+ */
+export const toolId = (id: string) => String(id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
 
 /** An answer that failed or was aborted is not part of the conversation Claude continues. */
 const failed = (m: Message) => m.role === 'assistant' && (m.stopReason === 'error' || m.stopReason === 'aborted');
