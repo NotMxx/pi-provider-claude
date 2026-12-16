@@ -35,4 +35,4 @@ What it means here, today: a turn of this extension is Claude Code run with `cla
 ## What you should check yourself
 
 - That your own use fits those pages and the Consumer Terms of Service. This project cannot say that for you.
-- The Help Center page above, from time to time: it is where Anthropic announces changes to what counts against a plan.
+- The Help Center page above, from time to time: it is where Anthropic announces changes to what counts against a plan. The maintainer is notified when it or the terms change (see [Anthropic policy changes](maintaining.md#anthropic-policy-changes)), but that is no substitute for reading it yourself.

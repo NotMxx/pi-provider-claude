@@ -1,0 +1,74 @@
+# The policy watch, once a week. This extension works only while Anthropic lets a plan be used through `claude -p`.
+# scripts/policy-watch.ts compares the pages docs/terms.md relies on with the copies in .github/policy/, the text the
+# maintainer last read. A change opens one issue (label policy-watch), or comments on the open one, with the lines
+# added and removed. A page that cannot be fetched fails the run; when the run before it failed too, an issue says so,
+# so a watch that stopped working does not stay silent. It never edits the repository: after reading the change, the
+# maintainer runs `node scripts/policy-watch.ts update` and commits the copies (see docs/maintaining.md).
+# The job runs no code from the pages: their text only goes into an issue body, through a file.
+name: policy-watch
+
+on:
+  schedule:
+    # Mondays. Odd minutes: GitHub delays or drops runs at the top of the hour.
+    - cron: '23 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: policy-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node scripts/policy-watch.ts check > "$RUNNER_TEMP/result.json"
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            import { report } from "./scripts/policy-watch.ts";
+            const [result, body] = process.argv.slice(1);
+            writeFileSync(body, report(JSON.parse(readFileSync(result, "utf8"))) + "\n\nRun: " + process.env.RUN + "\n");
+          ' "$RUNNER_TEMP/result.json" "$RUNNER_TEMP/body.md"
+          changed=$(jq '.changed | length' "$RUNNER_TEMP/result.json")
+          failed=$(jq '.failed | length' "$RUNNER_TEMP/result.json")
+          echo "changed pages: $changed, pages that could not be checked: $failed"
+
+          # One open issue per title: a later run comments on it instead of opening another.
+          post() {
+            gh label create policy-watch --color D93F0B --description 'Anthropic changed a page this extension relies on' 2>/dev/null || true
+            existing=$(gh issue list --label policy-watch --state open --limit 100 --json number,title |
+              jq -r --arg title "$1" '[.[] | select(.title == $title)][0].number // empty')
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body-file "$RUNNER_TEMP/body.md"
+            else
+              gh issue create --title "$1" --label policy-watch --body-file "$RUNNER_TEMP/body.md"
+            fi
+          }
+
+          if [ "$changed" -gt 0 ]; then post 'Anthropic changed a page this extension relies on'; fi
+          if [ "$failed" -gt 0 ]; then
+            # This run is still in progress, so the newest completed run is the one before it.
+            before=$(gh run list --workflow policy-watch.yml --status completed --limit 1 --json conclusion --jq '.[0].conclusion // empty')
+            if [ "$before" = failure ]; then post 'The policy watch could not check the pages twice in a row'; fi
+            echo "::error::Some pages could not be checked; see the log above."
+            exit 1
+          fi
