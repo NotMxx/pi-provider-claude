@@ -32,5 +32,15 @@ export function assertMode(file: string, expected: number, message?: string): vo
   assert.equal(statSync(file).mode & 0o777, expected, message);
 }
 
-/** Why a test that runs gpg for real (the pin script's) is skipped, or false when gpg is there: Windows runners may not have it on the PATH. */
-export const GPG: string | false = spawnSync('gpg', ['--version'], { stdio: 'ignore' }).status === 0 ? false : 'gpg is not installed';
+/**
+ * Why a test that runs gpg for real (the pin script's) is skipped, or false when gpg is there: Windows runners may not have it on the
+ * PATH. CI sets `PI_PROVIDER_CLAUDE_REQUIRE_GPG=1` where gpg is certain to be installed (the Linux jobs): there a missing gpg
+ * throws, so the test files fail instead of skipping the tests that need it.
+ */
+export function gpgSkip(env: NodeJS.ProcessEnv = process.env): string | false {
+  if (spawnSync('gpg', ['--version'], { stdio: 'ignore' }).status === 0) return false;
+  if (env.PI_PROVIDER_CLAUDE_REQUIRE_GPG) throw new Error('gpg is not installed, and PI_PROVIDER_CLAUDE_REQUIRE_GPG says it must be: the tests that run it would be skipped');
+  return 'gpg is not installed';
+}
+
+export const GPG: string | false = gpgSkip();

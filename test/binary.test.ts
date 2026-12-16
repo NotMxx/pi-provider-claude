@@ -136,9 +136,13 @@ test('an install removes a crashed download\'s temp file, but not one another pr
 test('ensureBinary gives up on a download that stalls', async () => {
   const paths = scratch();
   const pkg = fakePackage();
-  // A body that never ends, unless the request is cancelled.
+  // A body that never ends, unless the request is cancelled. A real stalled download holds its socket open, which keeps the process
+  // running; this one holds a timer, because `AbortSignal.timeout` does not (Node 22 ends the run, with the test still waiting).
   const stalled = (async (_url: string, init?: RequestInit) => new Response(new ReadableStream({
-    start(controller) { init?.signal?.addEventListener('abort', () => controller.error(init.signal!.reason)); },
+    start(controller) {
+      const open = setTimeout(() => {}, 60_000);
+      init?.signal?.addEventListener('abort', () => { clearTimeout(open); controller.error(init.signal!.reason); });
+    },
   }))) as typeof fetch;
   await assert.rejects(ensureBinary(paths, { fetch: stalled, platform: 'linux-x64', pinned: pinned(pkg.integrity), downloadTimeoutMs: 50 }),
     { message: 'The Claude Code download took longer than 0 minutes; try again' });

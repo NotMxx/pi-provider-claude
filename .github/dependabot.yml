@@ -1,9 +1,13 @@
-# Keeps the pinned actions of .github/workflows current: one weekly pull request for all of them, which runs ci.yml
-# like any other. github-actions only; npm dependencies are not updated by Dependabot.
+# Keeps the pinned actions current: one weekly pull request for all of them, which runs ci.yml like any other, and one for the
+# development tools that are not tied to pi.
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    # `/` is .github/workflows (and an action.yml at the root); the composite action under .github/actions is not read from there,
+    # so its folders are listed too. Its setup-node pin is the one every job of ci.yml uses.
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
     # A release has to be a week old before it is proposed, so a hijacked release is likelier to be pulled first.
@@ -11,4 +15,24 @@ updates:
       default-days: 7
     groups:
       github-actions:
+        patterns: ['*']
+  # The devDependencies that follow no other pin: the typecheck's TypeScript and the Node types. Not the pi packages and typebox,
+  # which pi-update.yml moves together with .github/pi-versions.json, the README's sentences and the lock file (a bump by
+  # Dependabot would leave those disagreeing, which a test refuses), and typebox is the exact version of the dev pi's own
+  # dependency. Majors stay by hand: @types/node follows the Node major of the CI jobs, and a new TypeScript major can change
+  # what the typecheck accepts.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: '@earendil-works/*'
+      - dependency-name: typebox
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
+    groups:
+      npm-dev:
+        dependency-type: development
         patterns: ['*']

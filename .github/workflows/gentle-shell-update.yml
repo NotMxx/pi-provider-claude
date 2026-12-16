@@ -14,7 +14,7 @@
 # The pull request edits a data file, never a workflow: the App's token holds only Contents and Pull requests write (no `Workflows`).
 # The jobs that run the new gentle-pi's code (contract) hold a read-only token and no secret; the App token exists only after they
 # passed, and is passed through env, never into a script. Nothing is ever pushed to main, and the default token never pushes. See
-# "Gentle Shell updates" in the README.
+# "Gentle Shell updates" in docs/maintaining.md (#gentle-shell-updates).
 name: gentle-shell-update
 
 on:
@@ -184,7 +184,7 @@ jobs:
           APP_KEY: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
         run: |
           if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
-            echo "::error::The contract tests passed but the change cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of the README's Claude Code updates section; it needs no extra permission for Gentle Shell updates). The workflow never pushes to main or uses the default token for this."
+            echo "::error::The contract tests passed but the change cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of docs/maintaining.md#one-time-setup-of-the-update-workflow-repository-admin; it needs no extra permission for Gentle Shell updates). The workflow never pushes to main or uses the default token for this."
             exit 1
           fi
       # The pull request body is written by the script from the versions it validated (X.Y.Z) and the issue numbers (digits only).
@@ -222,7 +222,7 @@ jobs:
             exit 1
           fi
           if [ "${required:-0}" -lt 1 ]; then
-            echo "::error::Branch main has no required status checks rule: the change is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in the README's Claude Code updates section."
+            echo "::error::Branch main has no required status checks rule: the change is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in docs/maintaining.md#one-time-setup-of-the-update-workflow-repository-admin."
             exit 1
           fi
       # One branch for every update: a retry or a newer release replaces it, and its open PR only gets the new description, so two
@@ -248,8 +248,8 @@ jobs:
           else
             gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
           fi
-          # Merges itself, with a merge commit, once the checks main requires pass on the PR.
-          gh pr merge "$branch" --auto --merge
+          # Merges itself, as a squash, once the checks main requires pass on the PR.
+          gh pr merge "$branch" --auto --squash
           echo "gentle-pi $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
 
   # The Gentle Shell issues the extension waits on. Independent of the rest: it needs no new release, only GitHub. One issue here per

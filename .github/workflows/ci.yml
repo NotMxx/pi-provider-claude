@@ -1,5 +1,13 @@
-# The typecheck and the tests on Linux x64 and arm64, the platforms whose Claude Code binary the extension pins.
-# The tests use fakes for Claude Code and the npm registry; nothing here signs in or downloads the real binary.
+# The typecheck and the tests on Linux (stable), macOS and Windows (experimental), x64 and arm64 each; the same tests on the
+# oldest Node the extension supports; and the real pinned Claude Code binary of each system (`smoke`, and `conformance` on Linux).
+# The `test` job uses fakes for Claude Code and the npm registry; nothing in it signs in or downloads the real binary.
+#
+# Runner labels, from the standard GitHub-hosted runners of public repositories that GitHub documents
+# (docs.github.com/en/actions/reference/runners/github-hosted-runners, read 2026-12-16; the labels table is
+# github/docs data/reusables/actions/supported-github-runners.md and actions/runner-images README):
+#   Linux x64 ubuntu-24.04, Linux arm64 ubuntu-24.04-arm, macOS arm64 macos-26 (macos-latest), macOS x64 macos-26-intel,
+#   Windows x64 windows-2025 (windows-latest), Windows arm64 windows-11-arm.
+# The check names are `<job> (<label>)`, and `main` requires the ones that exist: renaming a label renames its check.
 name: ci
 
 on:
@@ -20,22 +28,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
-      # The npm major this repository is developed with.
-      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
-      - run: npm ci --no-audit --no-fund
+      - uses: ./.github/actions/setup # zizmor: ignore[self-repository] actionlint 1.7.12 does not accept the $/ form yet; the checkout step is kept in every job
       - run: npm run typecheck
-      - run: npm test
+      # The tests of the pin script that run the real gpg skip where gpg is not installed (test/fixtures/platform.ts). On Linux
+      # they must run: with this set, a missing gpg fails the run there instead of hiding them.
+      - env:
+          PI_PROVIDER_CLAUDE_REQUIRE_GPG: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: npm test
+
+  # The same typecheck and tests on Node 22.19.0, the floor of `engines` in package.json (every other job runs Node 24). It keeps
+  # the npm that ships with that Node: npm 12 needs Node 22.22.2 or later.
+  node-floor:
+    name: node 22.19.0 (floor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup # zizmor: ignore[self-repository] actionlint 1.7.12 does not accept the $/ form yet; the checkout step is kept in every job
+        with:
+          node-version: 22.19.0
+          npm-version: ''
+      - run: npm run typecheck
+      - env:
+          PI_PROVIDER_CLAUDE_REQUIRE_GPG: '1'
+        run: npm test
 
   # The extension in a real pi, on the oldest pi it supports, the one its types come from, and the newest it was tested
   # with: it loads, lists its models and runs a turn with a tool call against the fake Claude Code. The checks are named
@@ -57,10 +82,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
+      - uses: ./.github/actions/setup # zizmor: ignore[self-repository] actionlint 1.7.12 does not accept the $/ form yet; the checkout step is kept in every job
       # The version of this role, from the data file; only X.Y.Z goes on to the install.
       - id: version
         env:
@@ -73,8 +95,6 @@ jobs:
           fi
           echo "pi $ROLE: $version" >> "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
-      - run: npm ci --no-audit --no-fund
       - env:
           PI_VERSION: ${{ steps.version.outputs.version }}
         run: npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" "@earendil-works/pi-coding-agent@$PI_VERSION" # zizmor: ignore[adhoc-packages] pi-versions.json pins the exact pi version under test
@@ -94,17 +114,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
-      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
-      - run: npm ci --no-audit --no-fund
+      - uses: ./.github/actions/setup # zizmor: ignore[self-repository] actionlint 1.7.12 does not accept the $/ form yet; the checkout step is kept in every job
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/claude-code/bin
           key: claude-code-${{ runner.arch }}-${{ hashFiles('src/binary.ts', 'src/env.ts') }}
       - run: PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE="$RUNNER_TEMP/claude-code" npm run conformance
+
+  # The extension on the real pinned Claude Code binary of each system (test/platform/smoke.platform.ts, no shell wrapper): its own
+  # checked download, a turn, a tool call, a follow-up, a clean stop, the web tools and an abort, against a scripted API on
+  # 127.0.0.1 with a made-up token in the environment. Nothing signs in, no secret is used and nothing leaves the runner but the
+  # download. It does not read a credentials file or the macOS Keychain: that stays with a person on each system. The binary is
+  # cached per pin, system and architecture (its own folder, like the conformance job's).
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup # zizmor: ignore[self-repository] actionlint 1.7.12 does not accept the $/ form yet; the checkout step is kept in every job
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/claude-code-smoke/bin
+          key: claude-code-smoke-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/binary.ts', 'src/env.ts') }}
+      - env:
+          PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE: ${{ runner.temp }}/claude-code-smoke
+        run: npm run smoke
 
   # What the extension's workarounds rely on in Gentle Shell (the npm package gentle-pi): test/gentle-shell runs this extension's
   # real usage snapshots, billing messages and agent overlay through the real code of the version pinned in
@@ -118,10 +158,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
+      - uses: ./.github/actions/setup # zizmor: ignore[self-repository] actionlint 1.7.12 does not accept the $/ form yet; the checkout step is kept in every job
       # The pinned version, from the data file; only X.Y.Z goes on to the install.
       - id: version
         run: |
@@ -132,8 +169,6 @@ jobs:
           fi
           echo "gentle-pi: $version" >> "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
-      - run: npm ci --no-audit --no-fund
       - env:
           GENTLE_SHELL_VERSION: ${{ steps.version.outputs.version }}
         run: npm install --no-save --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/gentle-shell" "gentle-pi@$GENTLE_SHELL_VERSION" # zizmor: ignore[adhoc-packages] gentle-shell-version.json pins the exact gentle-pi version under test
