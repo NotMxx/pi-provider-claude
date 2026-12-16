@@ -497,12 +497,15 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           decision: 'new-process', process: idOf(spawned), resume: native ? 'native' : 'rebuilt', resumedMessages, ...rebuilt, ...(nativeMiss ? { nativeMiss } : {}),
         });
         // This session's conversation went somewhere its idle processes cannot follow (a compaction, a branch): they
-        // would never be continued. Only those with the same settings and leading prompt: a reviewer or compaction call
-        // of the same session (no tools) has its own system prompt, or reuses it, and must not end a warm process with tools.
+        // would never be continued. Only those with the same settings, and between conversations with tools whatever
+        // their leading prompt (pi's compaction replaces the base prompt and the later system messages with one
+        // message that holds them all, so the leading prompt of the compacted conversation is not the old process's).
+        // A reviewer or compaction call of the same session (no tools) has its own system prompt, or reuses it, and must
+        // not end a warm process with tools; one-shot processes are only ended by a call with the same leading prompt.
         if (opts.sessionId !== undefined) {
           for (const p of pool) {
-            if (p.session === opts.sessionId && p.configKey === configKey && p.system[0] === spawned.system[0]
-              && (tools.length > 0 || p.oneShot) && !p.busy && !p.awaiting.length) retire(p, 'session-sibling');
+            const sameKind = tools.length > 0 && !p.oneShot || p.oneShot && p.system[0] === spawned.system[0];
+            if (p.session === opts.sessionId && p.configKey === configKey && sameKind && !p.busy && !p.awaiting.length) retire(p, 'session-sibling');
           }
         }
         if (pool.size >= maxProcesses) {
@@ -584,10 +587,11 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     // conversation with tools would retire as its sibling (`retire(p, 'session-sibling')` below, same conditions) is
     // retired now instead, so the new process waits for it to exit and resumes the transcript it keeps, cut at the last
     // answer pi's history shares with it, not rebuilt from pi's messages. Other sessions' processes, one-shot calls and
-    // processes with a tool call pending are left as they were.
+    // processes with a tool call pending are left as they were. The leading system message is not compared: after a
+    // compaction pi's one leading message holds the base prompt and every later system message, so it is not the one the
+    // process started with, and the process would be left to its idle timeout.
     const leftHistory = (p: Pooled) => {
-      if (session !== undefined && p.session === session && !oneShot && !p.oneShot && p.configKey === configKey
-        && p.system[0] === system.keys[0] && !p.awaiting.length) retire(p, 'session-sibling');
+      if (session !== undefined && p.session === session && !oneShot && !p.oneShot && p.configKey === configKey && !p.awaiting.length) retire(p, 'session-sibling');
     };
     for (const p of pool) {
       if (!p.alive) { skip(p, 'not-alive'); pool.delete(p); continue; }
@@ -613,17 +617,18 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       await guardLateBilling(p, billing);
       const rest = conversation.slice(p.seen.length);
       const fits = p.configKey === configKey && p.system.length <= system.keys.length && p.system.every((k, i) => k === system.keys[i]);
-      // The tool results the process awaits, which may be followed by user messages (a note pi or an extension adds, a
-      // steering message): the results answer Claude's calls and the messages, as one input in order, go to the same
-      // request. Without all the results, or past the reminder cap, it is a new process.
-      const lead = rest.findIndex((m) => m?.role !== 'toolResult');
-      const answers = lead < 0 ? rest : rest.slice(0, lead);
-      const following = lead < 0 ? [] : rest.slice(lead);
+      // The tool results the process awaits, with user messages among them or after them (a note pi or an extension adds,
+      // a steering message; an extension's message can land before the results): the results answer Claude's calls and the
+      // messages, as one input in the order they came, go to the same request. Without all the results, with anything
+      // else among them (an answer this process did not give), or past the reminder cap, it is a new process.
+      const answers = rest.filter((m) => m?.role === 'toolResult');
+      const following = rest.filter((m) => m?.role === 'user');
+      const onlyThose = answers.length + following.length === rest.length;
       const results = new Map<string, ToolResult>(answers.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
       const answered = p.awaiting.length > 0 && p.awaiting.every((a) => results.has(a.id));
       const toolReminder = fits && following.length ? systemReminder(system.messages.slice(p.system.length)) : '';
       const capped = following.length > 0 && !within(p.reminded, toolReminder.length);
-      if (fits && answered && following.every((m) => m?.role === 'user') && !capped) {
+      if (fits && answered && onlyThose && !capped) {
         p.busy = true;
         await updateOrRetire(p, want, skip);
         const input = following.length ? [...(toolReminder ? [{ type: 'text', text: toolReminder }] : []), ...(toAnthropic(following)[0]?.content ?? [])] : [];
@@ -661,7 +666,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       else if (!fits) skip(p, p.system[0] !== system.keys[0] ? 'system-prompt-changed' : 'system-messages-changed');
       else if (p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) skip(p, 'tool-results-missing');
       else if (!p.awaiting.length && rest.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: reminder.length, allowance: allowance() });
-      else if (answered && following.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: toolReminder.length, allowance: allowance() });
+      else if (answered && onlyThose) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: toolReminder.length, allowance: allowance() });
       else skip(p, 'new-input-not-continuable', { roles: rest.map((m) => m?.role) });
       retire(p, 'not-continuable');
     }
