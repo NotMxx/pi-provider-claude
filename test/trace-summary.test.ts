@@ -355,3 +355,17 @@ test('S4 summary: the median and the slowest process start are shown, from the n
   assert.equal(none.starts.count, 0);
   assert.ok(!formatTraceSummary(none, 'f').includes('Process start'));
 });
+
+test('T16 summary: the plan used is the last figures a turn carried, per window, and the line is absent when no turn has any', () => {
+  const ended = (i: number, fields: Record<string, unknown>) => [turn(`2026-12-16T08:0${i}:00.000Z`),
+    line(`2026-12-16T08:0${i}:05.000Z`, 'turn-end', { stopReason: 'stop', cacheRead: 1, cacheWrite: 1, ...fields })];
+  const s = summarizeTrace([...ended(1, { fiveHourPercent: 42, weekPercent: 10 }), ...ended(2, { fiveHourPercent: 50 }), ...ended(3, {})].join('\n') + '\n');
+  assert.deepEqual(s.plan, { fiveHourPercent: 50, weekPercent: 10 });
+  assert.match(formatTraceSummary(s, 'f'), /^Plan used at the last report: 5 hours 50%, week 10%$/m);
+  const week = summarizeTrace(ended(1, { weekPercent: 12.5 }).join('\n') + '\n');
+  assert.match(formatTraceSummary(week, 'f'), /^Plan used at the last report: week 12\.5%$/m);
+  const wrong = summarizeTrace(ended(1, { fiveHourPercent: 'lots', weekPercent: null }).join('\n') + '\n');
+  assert.deepEqual(wrong.plan, {});
+  assert.ok(!formatTraceSummary(wrong, 'f').includes('Plan used'));
+  assert.ok(!formatTraceSummary(summarizeTrace(TRACE), 'f').includes('Plan used'));
+});

@@ -411,3 +411,54 @@ test('a binary callback hands the binary\'s events to the turn\'s trace', async 
   const off = setup([{ steps: [{ text: 'a' }] }], { settings: () => settings({ trace: false }), binary: async (note) => { assert.equal(note, undefined, 'no callback with the trace off'); return FAKE; } });
   try { await step(off, [user('go')]); } finally { await off.service.close(); }
 });
+
+// ---------------------------------------------------------------- 6. plan usage per turn
+
+test('6: a turn-end says which model and effort answered and what the turn used: input, output, cache read and cache written', async () => {
+  const env = setup([{ steps: [{ text: 'a', usage: { input_tokens: 12, output_tokens: 40, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300 } }] }]);
+  try {
+    await step(env, [user('go')], { reasoning: 'high' });
+    const end = lastEnd(env);
+    assert.deepEqual([end.model, end.effort, end.input, end.output, end.cacheRead, end.cacheWrite], ['claude-haiku-5-5', 'high', 12, 40, 4000, 300]);
+  } finally { await env.service.close(); }
+});
+
+test('6: the cache written is split by lifetime (5 minutes, 1 hour) when Claude Code reports the split, and not otherwise', async () => {
+  const split = setup([{ steps: [{ text: 'a', usage: { cache_creation_input_tokens: 300, cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 } } }] }]);
+  try {
+    await step(split, [user('go')]);
+    assert.deepEqual([lastEnd(split).cacheWrite, lastEnd(split).cacheWrite5m, lastEnd(split).cacheWrite1h], [300, 100, 200]);
+  } finally { await split.service.close(); }
+  const plain = setup([{ steps: [{ text: 'a', usage: { cache_creation_input_tokens: 300 } }] }]);
+  try {
+    await step(plain, [user('go')]);
+    const end = lastEnd(plain);
+    assert.equal(end.cacheWrite, 300);
+    assert.ok(!('cacheWrite5m' in end) && !('cacheWrite1h' in end), 'no split is invented');
+  } finally { await plain.service.close(); }
+});
+
+test('6: a turn-end carries the latest 5-hour and weekly utilization Claude Code reported, also on a turn that came with no new report', async () => {
+  const report = (five: number, week: number) => ({
+    rateLimit: { status: 'allowed', rateLimitType: 'five_hour', utilization: five, resetsAt: 1797392400, unifiedWindows: {
+      five_hour: { utilization: five, resetsAt: 1797392400, status: 'allowed' }, seven_day: { utilization: week, resetsAt: 1797900000, status: 'allowed' },
+    } },
+  });
+  const env = setup([{ steps: [{ text: 'a', ...report(0.42, 0.1) }, { text: 'b', ...report(0.42, 0.1) }, { text: 'c', ...report(0.5, 0.125) }] }]);
+  try {
+    const messages: Message[] = [];
+    for (const text of ['one', 'two', 'three']) { messages.push(user(text)); messages.push((await step(env, messages)).msg); }
+    assert.deepEqual(named(env.trace(), 'turn-end').map((e) => [e.fiveHourPercent, e.weekPercent]), [[42, 10], [42, 10], [50, 12.5]]);
+    assert.equal(named(env.trace(), 'usage').length, 2, 'the second turn had no new report, and still carries the figures');
+  } finally { await env.service.close(); }
+});
+
+test('6: what Claude Code did not report is left out of the turn-end, and the new fields hold no text of the conversation', async () => {
+  const env = setup([{ steps: [{ text: `answer ${'SECRET-MARKER'}` }] }]);
+  try {
+    await step(env, [user('go SECRET-MARKER')]);
+    const end = lastEnd(env);
+    for (const field of ['effort', 'cacheWrite5m', 'cacheWrite1h', 'fiveHourPercent', 'weekPercent']) assert.ok(!(field in end), `${field} is not in a turn that did not report it`);
+    assert.ok(!env.raw().includes('SECRET-MARKER'));
+  } finally { await env.service.close(); }
+});
