@@ -61,21 +61,21 @@ test('several missing APIs are all named, pi-ai values first', () => {
 
 test('the minimum pi is the floor the manifest declares, read from one constant', () => {
   const manifest = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
-  assert.equal(MIN_PI_VERSION, '0.99.1');
+  assert.equal(MIN_PI_VERSION, '1.2.0');
   assert.equal(manifest.peerDependencies['@earendil-works/pi-coding-agent'], `>=${MIN_PI_VERSION}`);
 });
 
 test('the message names the minimum pi, the version, the missing APIs and how to update', () => {
   assert.equal(piTooOldMessage(['pi-ai createProvider', 'pi.registerTool'], '0.50.1'),
     'pi-provider-claude needs a newer pi and was not loaded. Your pi (version 0.50.1) lacks pi-ai createProvider and pi.registerTool; ' +
-    'pi 0.99.1 or later is supported. Update pi with `pi update` (or `gentle-shell update`) and start it again. ' +
+    'pi 1.2.0 or later is supported. Update pi with `pi update` (or `gentle-shell update`) and start it again. ' +
     `If pi is already the newest release, report it at ${ISSUES}.`);
 });
 
 test('the message says so when pi does not tell its version, and names one missing API alone', () => {
   assert.equal(piTooOldMessage(['pi.getActiveTools'], undefined),
     'pi-provider-claude needs a newer pi and was not loaded. Your pi (version unknown) lacks pi.getActiveTools; ' +
-    'pi 0.99.1 or later is supported. Update pi with `pi update` (or `gentle-shell update`) and start it again. ' +
+    'pi 1.2.0 or later is supported. Update pi with `pi update` (or `gentle-shell update`) and start it again. ' +
     `If pi is already the newest release, report it at ${ISSUES}.`);
 });
 

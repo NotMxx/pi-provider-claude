@@ -4,13 +4,15 @@
 # When it is newer, a read-only job runs the typecheck, the tests and the e2e in a real pi against it. If it passes, a
 # GitHub App (the one of claude-code-update.yml: CLAUDE_CODE_UPDATE_APP_ID / CLAUDE_CODE_UPDATE_APP_KEY) pushes the
 # branch pi/<version>, opens the PR (or updates the open one for that branch) that moves "newest" to it, and turns on
-# auto-merge; ci.yml then runs on the PR with `pi (newest)` on the new pi, and GitHub merges it only once the checks
+# auto-merge. The green canary is also the proof for the dev pi: the same PR moves `dev` of .github/pi-versions.json, the
+# two pi devDependencies of package.json (pi-ai, pi-coding-agent) and package-lock.json (written by `npm install
+# --package-lock-only`, never by hand) to that version, so the types and the tests of main follow pi; ci.yml then runs on the PR with `pi (newest)` on the new pi, and GitHub merges it only once the checks
 # main requires (a ruleset) pass. Before any push the run checks that main has such a rule, and fails without one:
 # auto-merge alone would merge at once. If it fails, one issue per version and reason is opened (label pi-update); the
 # open pi-update issues are closed by the PR's `Closes #n` when it merges. Nothing is ever pushed to main, and the
 # default token is never used to push. Run it by hand (a version, or none for the latest) to test a given release; the
 # same entry point serves anything that dispatches it later.
-# The pull request edits a data file and the README, never a workflow: the App's token holds only Contents and Pull
+# The pull request edits a data file, package.json, its lock file and the README, never a workflow: the App's token holds only Contents and Pull
 # requests write (no `Workflows`), so a leaked key could not rewrite the security workflows. See "pi updates" in the README.
 #
 # resolve and canary hold read-only tokens, and the canary has no secret: it runs the new pi's code. The App token
@@ -163,6 +165,7 @@ jobs:
           else
             echo '::warning::Could not list the open pi-update issues; the PR will not close them.'
           fi
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       # The tested version itself, not `latest` again: a pi released since the canary ran has not been tested.
       - id: pin
         env:
@@ -179,6 +182,10 @@ jobs:
             exit 0
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
+      # The lock file follows the devDependencies the pin just moved, written by npm itself (the same npm as ci.yml's), with
+      # no install scripts run: only the lock file changes.
+      - if: steps.pin.outputs.changed == 'true'
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
       - if: steps.pin.outputs.changed == 'true'
         env:
           APP_ID: ${{ vars.CLAUDE_CODE_UPDATE_APP_ID }}
@@ -199,7 +206,7 @@ jobs:
           case "$FROM $VERSION" in [0-9]*.[0-9]*.[0-9]*\ [0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Unexpected versions: $FROM $VERSION"; exit 1 ;; esac
           case "$CLOSES" in *[!0-9,]*) echo "::error::Unexpected issue numbers"; exit 1 ;; esac
           {
-            echo "Moves the newest tested pi from $FROM to $VERSION, written by the pi-update workflow after these checks passed with \`@earendil-works/pi-coding-agent\` and \`@earendil-works/pi-ai\` $VERSION installed over the dev ones:"
+            echo "Moves the newest tested pi, and the dev pi, from $FROM to $VERSION, written by the pi-update workflow after these checks passed with \`@earendil-works/pi-coding-agent\` and \`@earendil-works/pi-ai\` $VERSION installed over the dev ones:"
             cat <<'EOF'
 
           - `npm run typecheck`
@@ -210,7 +217,7 @@ jobs:
             echo "Release notes: https://github.com/earendil-works/pi/releases/tag/v$VERSION (not copied here)."
             cat <<'EOF'
 
-          Only the `newest` version in `.github/pi-versions.json` and the README sentence about the newest tested pi change; no workflow file does. The CI checks run on this pull request, `pi (newest)` on the new pi; it merges itself only when the checks `main` requires pass.
+          Only the `newest` and `dev` versions in `.github/pi-versions.json`, the two pi `devDependencies` of `package.json` (`@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`), `package-lock.json` (written by `npm install --package-lock-only`) and the README sentences about the newest tested pi and the dev pi change; no workflow file does. The CI checks run on this pull request, `pi (newest)` and `pi (dev)` on the new pi; it merges itself only when the checks `main` requires pass.
           EOF
             if [ -n "$CLOSES" ]; then
               echo
@@ -224,7 +231,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch -c "pi/$VERSION"
-          git commit -am "ci: test pi $VERSION as the newest pi" -m "Moved by the pi-update workflow after the typecheck, the tests and the e2e in a real pi passed on pi $VERSION."
+          git commit -am "ci: test pi $VERSION as the newest pi" -m "Moved by the pi-update workflow after the typecheck, the tests and the e2e in a real pi passed on pi $VERSION; the dev pi (devDependencies, lock file) moves with it."
       - if: steps.pin.outputs.changed == 'true'
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
