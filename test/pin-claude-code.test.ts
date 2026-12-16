@@ -317,7 +317,8 @@ const workflow = read('.github/workflows/claude-code-update.yml');
 
 test('the workflow takes the review decision from the pin script, turns auto-merge off and verifies it before labelling, and merges by itself only without a review', () => {
   assert.match(workflow, /review: \$\{\{ steps\.pin\.outputs\.review \}\}/, 'the job passes the decision on');
-  assert.match(workflow, /echo "review=\$\(node -p "JSON\.parse\(process\.argv\[1\]\)\.review \? 'true' : 'false'" "\$result"\)" >> "\$GITHUB_OUTPUT"/, 'read from the script\'s own output');
+  assert.match(workflow, /review=\$\(node -p "JSON\.parse\(process\.argv\[1\]\)\.review \? 'true' : 'false'" "\$result"\)\n/, 'read from the script\'s own output');
+  assert.match(workflow, /\{\n(\s+echo "\w+=\$\w+"\n)*\s+echo "review=\$review"\n(\s+echo "\w+=\$\w+"\n)*\s+\} >> "\$GITHUB_OUTPUT"/, 'and written to the step outputs');
   const merge = workflow.split('\n').flatMap((line, i, lines) => (/^\s*gh pr merge .*--auto/.test(line) ? [{ line, before: lines.slice(Math.max(0, i - 4), i).join('\n') }] : []));
   assert.equal(merge.length, 1, 'one place turns auto-merge on');
   assert.match(merge[0]!.before, /if \[ "\$REVIEW" != true \]; then/, 'only without a review');
