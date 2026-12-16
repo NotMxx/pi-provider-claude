@@ -1,0 +1,35 @@
+name: Feature request or question
+description: Suggest a change, or ask a question the documentation does not answer
+title: "feature: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Questions go here too: start the title with "Question:" and describe what you tried. Read the [documentation](https://github.com/NotMxx/pi-provider-claude/tree/main/docs) first.
+
+        Never paste credentials, the sign-in file or a full conversation.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you need, and why
+      description: The problem or the question, in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: Leave it empty for a question.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried or considered instead
+  - type: dropdown
+    id: help
+    attributes:
+      label: Would you send a pull request for it?
+      options:
+        - "No"
+        - Yes
+        - Maybe, if the idea is accepted
