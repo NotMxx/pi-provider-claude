@@ -76,8 +76,13 @@ export class UsageTracker {
    * replaces what was known of the windows it names and of no other: an allowed report of one window never clears the
    * rejection of another. Per-model windows are ignored (see `WINDOWS`).
    */
+  /** What the windows say, without when they were read: the same report read again later is not new usage. */
+  private shown(): string {
+    return JSON.stringify([...this.windows].map(([key, { at: _at, ...w }]) => [key, w]));
+  }
+
   record(info: RateLimitInfo, at: number = Date.now()): void {
-    const before = JSON.stringify([...this.windows]);
+    const before = this.shown();
     const reports: [string, { utilization?: unknown; resetsAt?: unknown; status?: unknown }][] = [];
     if (info.rateLimitType !== undefined) reports.push([info.rateLimitType, { utilization: info.utilization, resetsAt: info.resetsAt, status: info.status }]);
     // The per-window entries are more exact than the top-level fields for the window they repeat.
@@ -96,7 +101,7 @@ export class UsageTracker {
       seen = true;
     }
     if (seen) this.observedAt = at;
-    if (JSON.stringify([...this.windows]) !== before) this.version++;
+    if (this.shown() !== before) this.version++;
   }
 
   /**

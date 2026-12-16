@@ -110,6 +110,8 @@ test('version counts the reports that changed the snapshot, not the ones that re
   assert.equal(t.version, 1);
   t.record(first, T0);
   assert.equal(t.version, 1);
+  t.record(first, T0 + 60_000);
+  assert.equal(t.version, 1, 'the same report read later is not new usage');
   t.record(report('allowed', 'seven_day_opus', { seven_day_opus: win(0.9, OPUS_RESET) }), T0);
   assert.equal(t.version, 1);
   t.record(report('rejected', 'five_hour', {}, FIVE_HOUR_RESET), T0);
