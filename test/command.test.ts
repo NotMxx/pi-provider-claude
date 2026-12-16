@@ -833,6 +833,12 @@ nodeTest('B2: the folder that held a login says it was removed, and a macOS logo
   };
   assert.deepEqual(await run({ spawn: done(0), platform: 'darwin' }, true), ['Signed out; the Claude Code login is removed.']);
   assert.deepEqual(await run({ spawn: done(2), platform: 'darwin' }, false), ['There was no Claude Code folder of the extension to remove.', 'Claude Code\'s own sign-out failed (exit 2): a sign-in kept in the macOS Keychain may remain. Run /claude-logout again.']);
+  // A retry after a failed sign-out has no folder left, but Claude Code's own sign-out may just have cleared the Keychain.
+  assert.deepEqual(await run({ spawn: done(0), platform: 'darwin' }, false), ['Signed out; Claude Code\'s own sign-out finished.']);
+  // Elsewhere the login is only the folder: with none there was nothing to remove.
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-logout', '', owner, scratch(), { ...fakeDeps().deps, platform: 'linux' }), 0);
+  assert.deepEqual(owner.printed, ['Not signed in; there was no login to remove.']);
 });
 
 /** A Claude Code process that prints its code prompt and never ends by itself, and the `spawn` that hands it out, and then `taskkill`s. */

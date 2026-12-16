@@ -255,8 +255,11 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
     if (code === undefined) out.say(`Claude Code is not downloaded here, so its own sign-out could not run: ${remains}. Download Claude Code with /claude-login, then run /claude-logout again.`);
     else if (code === null) out.say(`Claude Code's own sign-out did not run: ${remains}. Run /claude-logout again.`);
     else out.say(`Claude Code's own sign-out failed (exit ${code}): ${remains}. Run /claude-logout again.`);
+  } else if (had) {
+    out.say('Signed out; the Claude Code login is removed.');
   } else {
-    out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
+    // On macOS a finished sign-out may have cleared a Keychain login even with no folder left (an earlier attempt removed it).
+    out.say(platform === 'darwin' ? 'Signed out; Claude Code\'s own sign-out finished.' : 'Not signed in; there was no login to remove.');
   }
   return 0;
 }
