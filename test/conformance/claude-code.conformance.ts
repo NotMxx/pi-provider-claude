@@ -622,6 +622,34 @@ test('an answer whose only call is to a tool pi lacks: Claude Code answers it it
   await goOn(t, made, s, messages, requests[1]!);
 });
 
+// An orphan tool call (pi's history has no result for it: a crash while tools run, or /tree to that assistant entry)
+// must reach the API paired with a result. Claude Code repairs the pairing itself ("ensureToolResultPairing").
+test('an orphan tool call in a rebuilt history reaches the API with a result', async (t) => {
+  const call = (id: string) => ({ type: 'toolCall', id, name: 'read_note', arguments: { name: 'a' } });
+  const asst = (content: any[], stopReason: string) => ({ role: 'assistant', api: MODEL.api, provider: MODEL.provider, model: MODEL.id, content, stopReason, timestamp: 1,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }) as any;
+  const result = { role: 'toolResult', toolCallId: 'c1', toolName: 'read_note', content: [{ type: 'text', text: 'A' }], isError: false, timestamp: 1 } as any;
+  const histories: Message[][] = [
+    [user('go'), asst([call('c1')], 'toolUse'), user('next')],
+    [user('go'), asst([call('c1')], 'toolUse'), user('next'), asst([{ type: 'text', text: 'ok' }], 'stop'), user('more')],
+    [user('go'), asst([call('c1'), call('c2')], 'toolUse'), result, user('next')],
+  ];
+  for (const messages of histories) {
+    const from = api.requests.length;
+    api.reply = () => ({ blocks: [{ type: 'text', text: 'fine' }] });
+    const answer = await turn(service(), messages);
+    assert.equal(answer.stopReason, 'stop', answer.errorMessage);
+    const sent = since(from)[0]!.body.messages;
+    t.diagnostic(JSON.stringify(sent.map((m: any) => [m.role, Array.isArray(m.content) ? m.content.map((b: any) => b.type === 'tool_result' ? [b.type, b.tool_use_id, b.is_error, b.content] : b.type) : m.content])));
+    sent.forEach((m: any, i: number) => {
+      for (const b of Array.isArray(m.content) ? m.content : []) {
+        if (b.type !== 'tool_use') continue;
+        assert.ok([sent[i + 1]?.content].flat().some((r: any) => r?.type === 'tool_result' && r.tool_use_id === b.id), `${b.id} has no result`);
+      }
+    });
+  }
+});
+
 test('nothing but the Messages API was asked for', () => {
   // count_tokens or another endpoint would be a request on the owner's plan that the extension does not account for.
   assert.deepEqual(api.others, []);
