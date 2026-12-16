@@ -30,7 +30,8 @@
     "test": "node --test 'test/**/*.test.ts'",
     "typecheck": "tsc",
     "conformance": "node --test --test-concurrency=1 test/conformance/*.conformance.ts",
-    "pin-claude-code": "node scripts/pin-claude-code.ts"
+    "pin-claude-code": "node scripts/pin-claude-code.ts",
+    "bench": "node bench/run.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
