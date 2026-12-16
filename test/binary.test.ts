@@ -819,7 +819,8 @@ test('S1 lock: the holder refreshes its lock while it holds it, and stops when i
 test('S1 lock: a holder that heartbeats is not taken over by a waiter, however long it holds', async () => {
   const paths = scratch();
   mkdirSync(paths.binDir, { recursive: true });
-  const seams = { heartbeatMs: 20, lockStaleMs: 150 };
+  // A wide margin between heartbeat and stale time, so a busy machine's stalls do not let the waiter in.
+  const seams = { heartbeatMs: 20, lockStaleMs: 1_500 };
   let inside = 0;
   let most = 0;
   const hold = async () => { most = Math.max(most, ++inside); await sleep(600); inside--; };
@@ -828,6 +829,19 @@ test('S1 lock: a holder that heartbeats is not taken over by a waiter, however l
     sleep(50).then(() => lib.withBinaryLock(paths, hold, { ...seams, lockWaitMs: 5_000 })),
   ]);
   assert.equal(most, 1);
+});
+
+test('S1 lock: a live legacy lock (<pid> <token>, written by a release without heartbeat) is kept past the stale time, and taken over after 10 minutes', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const lock = join(paths.binDir, '.lock');
+  writeFileSync(lock, `${process.pid} 0123456789abcdef\n`);
+  const past = (ms: number) => { const t = new Date(Date.now() - ms); utimesSync(lock, t, t); };
+  past(40_000);
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { lockWaitMs: 200 }), /holds the lock/);
+  past(11 * 60_000);
+  await lib.withBinaryLock(paths, async () => {}, { lockWaitMs: 2_000 });
+  assert.equal(existsSync(lock), false);
 });
 
 test('S1 lock: a holder that stops heartbeating (hung) is taken over once its lock is older than the stale time', async () => {

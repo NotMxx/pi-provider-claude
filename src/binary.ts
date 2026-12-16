@@ -530,6 +530,8 @@ const LOCK_STALE_MS = 30_000;
 const HEARTBEAT_MS = 5_000;
 /** A lock that holds no pid is being written (created, not yet filled) while it is younger than this; older, a crash left it. */
 const UNREADABLE_MS = 3_000;
+/** A lock written by an older release (`<pid> <token>`) is never touched: its live holder keeps it this long, as that release expects. */
+const LEGACY_STALE_MS = 10 * 60_000;
 const LOCK_WAIT_MS = 30_000;
 /** A takeover guard older than this was left by a crash. */
 const GUARD_STALE_MS = 10_000;
@@ -549,11 +551,12 @@ function lockContent(ctx: Context): string {
 }
 
 /** The pid and, when it is recorded, the start time of the holder named by a lock; undefined for a lock that names none. */
-function lockHolder(content: string): { pid: number; start?: string } | undefined {
+function lockHolder(content: string): { pid: number; start?: string; legacy: boolean } | undefined {
   const [first, second, token] = content.trim().split(/\s+/);
   const pid = Number(first);
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  return second && token && /^\d+$/.test(second) ? { pid, start: second } : { pid };
+  const legacy = !token;
+  return !legacy && second && /^\d+$/.test(second) ? { pid, start: second, legacy } : { pid, legacy };
 }
 
 /** Creates `file` holding `content`, failing when it exists. */
@@ -708,7 +711,7 @@ async function staleLock(lock: string, ctx: Context): Promise<JudgedLock | undef
     // No pid yet and young: being written. Older: a crash between creating it and writing it.
     if (!holder) return age > UNREADABLE_MS ? { content, mtimeMs, reason: 'unreadable' } : undefined;
     if (!isAlive(holder.pid, ctx.procRoot, holder.start)) return { content, mtimeMs, reason: 'holder-gone' };
-    return age > ctx.lockStaleMs ? { content, mtimeMs, reason: 'untouched' } : undefined;
+    return age > (holder.legacy ? LEGACY_STALE_MS : ctx.lockStaleMs) ? { content, mtimeMs, reason: 'untouched' } : undefined;
   } catch {
     // Gone between the attempt and the look: try again at once.
     return undefined;
