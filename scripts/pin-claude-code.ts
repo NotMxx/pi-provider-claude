@@ -9,6 +9,10 @@
 // `--body-file <path>` also writes the text of the pull request that lands the pin when it changed: what was verified,
 // then the release's CHANGELOG.md entries (unsigned text from anthropics/claude-code, in a code fence, bounded, and
 // never a reason for the pin to fail) and a `Closes #n` line for each number of `--close 1,2`.
+// A pin whose release needs a human look says so: when the CHANGELOG has no entry for the new version, or a line of the
+// entries (from the old pin up to the new version) touches what the provider depends on (`SENSITIVE_TERMS`), the printed
+// line also carries `review: { reason, terms }` and the body says why. The workflow then labels the pull request and does not
+// turn auto-merge on. Only a run with `--body-file` reads the changelog, so only it decides this.
 // Tests drive the same code through `run(argv, sources)` with `sources` pointing at a local server, a throwaway key
 // and a scratch copy of the files; the command line itself always uses the real addresses, key and fingerprint, and
 // no environment variable or flag can change what is trusted.
@@ -216,6 +220,77 @@ export function changelogBetween(changelog: string, from: string, to: string, ma
   return { status: 'found', text: (lineEnd > 0 ? cut.slice(0, lineEnd) : cut).trimEnd(), truncated: true };
 }
 
+/** A flag as a whole word: `--fork-session` is not found in `--fork-session-x` or `foo--fork-session`. */
+const flag = (name: string) => new RegExp(`(?<![\\w-])${name}(?![\\w-])`, 'i');
+/** A word or phrase (`_`, `-` or space between its words) as a whole. */
+const phrase = (source: string) => new RegExp(`(?<![\\w-])(?:${source})(?![\\w-])`, 'i');
+
+/**
+ * What the pin script asks a human to look at, as whole words and phrases matched case-insensitively in the changelog.
+ * Two kinds, both about what the provider depends on and a conformance run cannot prove for a release it has not seen:
+ *  - `wire`: the stream-json protocol and its control requests, and the plan's rate-limit report (`rate_limit_event`,
+ *    `usageScopes`, `unifiedWindows`). Any line that is not a fix and mentions one counts: a new message type or field
+ *    is a change though it is "added".
+ *  - the rest: the flags the provider passes (flags.conformance.ts), Claude Code's idle compaction and system prompt, the
+ *    settings, the config folder and plan rate limits. These count only on a line that says something was changed,
+ *    removed, deprecated, renamed or broken (`isChange`): the changelog mentions them in fixes and asides
+ *    (about 1 release in 2 mentions `--resume`, which is not listed for that reason, and 1 in 4 `--settings`, mostly in a
+ *    "Fixed"), and the conformance run (the flags, the turns, the resume, the usage) is there to catch those. `-p`,
+ *    `--verbose`, `--model` and `--resume` are the flags the provider passes that are not listed: they are in most entries.
+ * Not read: lines of surfaces the provider does not use (`isOtherSurface`).
+ */
+export const SENSITIVE_TERMS: readonly { term: string; pattern: RegExp; wire?: true }[] = [
+  { term: 'stream-json', pattern: phrase('stream[-_ ]json'), wire: true },
+  { term: 'control request', pattern: phrase('control[-_ ]requests?'), wire: true },
+  { term: 'rate_limit_event', pattern: phrase('rate_limit_(?:event|info)s?'), wire: true },
+  { term: 'usage scope', pattern: phrase('usage[-_ ]?scopes?'), wire: true },
+  { term: 'unified window', pattern: phrase('unified[-_ ]?windows?|ratelimit-unified(?:-[\\w-]+)?'), wire: true },
+  { term: 'rate limit', pattern: phrase('rate[-_ ]?limit(?:s|ed|ing)?') },
+  { term: 'system prompt', pattern: phrase('system[-_ ]prompts?') },
+  { term: 'idle compaction', pattern: phrase('idle[-_ ]?compaction') },
+  { term: 'CLAUDE_CONFIG_DIR', pattern: phrase('CLAUDE_CONFIG_DIR') },
+  ...[
+    '--system-prompt', '--system-prompt-snapshot', '--settings', '--setting-sources', '--fork-session', '--resume-session-at', '--session-id',
+    '--no-session-persistence', '--allowedTools', '--tools', '--mcp-config', '--strict-mcp-config', '--include-partial-messages',
+    '--input-format', '--output-format', '--thinking', '--thinking-display', '--effort', '--disable-slash-commands', '--no-chrome',
+  ].map((name) => ({ term: name, pattern: flag(name) })),
+];
+
+const VERB = /^(?:Fixed|Improved|Added|Changed|Removed|Deprecated|Renamed|Replaced|Reverted)\b/;
+/** The words of a changelog bullet after its `- ` and its label, if any (`[Surface] ` or `Surface: `, unless the bullet starts with a verb). */
+const head = (line: string) => (VERB.test(line.slice(2)) ? line.slice(2) : line.slice(2).replace(/^(?:\[[^\]]+\]|[A-Z][A-Za-z -]{2,30}:) /, ''));
+/** Bullets of surfaces the provider does not run on: the IDE and web clients, self-hosted runners, Remote Control, gateways, Windows. */
+const isOtherSurface = (line: string) => /^- (?:\[[^\]]+\]|(?:Self-hosted runner|Remote Control|Gateway|Windows):)/.test(line);
+const isFix = (line: string) => /^Fixed\b/.test(head(line));
+/** A bullet that says something was changed, removed, deprecated, renamed, reverted or broken (not one that adds, improves or fixes). */
+const isChange = (line: string) =>
+  /^(?:Changed|Removed|Deprecated|Renamed|Replaced|Reverted)\b/.test(head(line)) ||
+  (!/^(?:Fixed|Improved|Added)\b/.test(head(line)) && /\(breaking\b|\bbreaking change|\bdeprecated\b|\bno longer\b|\bremoved\b/i.test(line));
+
+/** Why a pin needs a human review: the changelog could not be fetched, has no entry for the new version, or mentions `terms`. */
+export interface Review {
+  reason: 'unavailable' | 'missing' | 'terms';
+  /** The `SENSITIVE_TERMS` the entries hit, in their order (also given when the entry is missing but older ones hit some). */
+  terms: string[];
+}
+
+/**
+ * Whether the pin from `from` to `to` needs a human review before it merges, given the text of anthropics/claude-code's
+ * CHANGELOG.md (`undefined` when it could not be fetched): yes when it has no `## <to>` entry (it can lag a release; no
+ * news is not good news), or when a line of an entry newer than `from` up to `to` hits a `SENSITIVE_TERMS` term as described
+ * there. Never throws.
+ */
+export function reviewOf(changelog: string | undefined, from: string, to: string): Review | undefined {
+  if (changelog === undefined) return { reason: 'unavailable', terms: [] };
+  const entries = changelogBetween(changelog, from, to, Infinity);
+  const text = entries.status === 'found' ? entries.text : '';
+  const lines = text.split('\n').filter((line) => line.startsWith('- ') && !isOtherSurface(line) && !isFix(line));
+  const changes = lines.filter(isChange);
+  const terms = SENSITIVE_TERMS.filter(({ pattern, wire }) => (wire ? lines : changes).some((line) => pattern.test(line))).map(({ term }) => term);
+  if (!new RegExp(`^## ${to.replace(/\./g, '\\.')}\\s*$`, 'm').test(text)) return { reason: 'missing', terms };
+  return terms.length ? { reason: 'terms', terms } : undefined;
+}
+
 /** A code fence longer than any run of backticks in `text`, so nothing in `text` can close it. */
 function fenced(text: string): string {
   const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((run) => run[0].length));
@@ -232,13 +307,21 @@ export function defuseReferences(text: string): string {
   return text.replace(/#(?=\d)|\bGH-(?=\d)|(?<=\/(?:issues|pull)\/)(?=\d)/gi, (m) => `${m}\u2060`);
 }
 
+/** One sentence on why `review` was asked for. */
+function reviewWhy(review: Review, to: string): string {
+  const terms = review.terms.map((t) => `\`${t}\``).join(', ');
+  if (review.reason === 'unavailable') return "The changelog could not be fetched from anthropics/claude-code, so what changed in this release is not known.";
+  if (review.reason === 'missing') return `The changelog has no entry for ${to} yet.${terms ? ` Entries before it mention: ${terms}.` : ''}`;
+  return `The changelog changes or mentions what the provider depends on: ${terms}.`;
+}
+
 /**
  * The body of the pull request that lands a pin: what was verified, then the changelog as unsigned text from
  * anthropics/claude-code in a code fence (so mentions, links and HTML in it stay inert), then a `Closes #n` line per
  * issue number.
  */
-export function renderBody(args: { from: string; to: string; pin: Pin; changelog: Changelog; closes?: number[] }): string {
-  const { from, to, pin, changelog } = args;
+export function renderBody(args: { from: string; to: string; pin: Pin; changelog: Changelog; closes?: number[]; review?: Review }): string {
+  const { from, to, pin, changelog, review } = args;
   const lines = [
     `Pins Claude Code ${from} → ${to}, written by the claude-code-update workflow after these checks:`,
     '',
@@ -249,7 +332,13 @@ export function renderBody(args: { from: string; to: string; pin: Pin; changelog
     '| --- | --- | --- |',
     ...Object.entries(pin.platforms).map(([platform, p]) => `| \`${platform}\` | \`${p.integrity}\` | ${p.sha256 ? `\`${p.sha256}\`` : 'n/a'} |`),
     '',
-    'The checks of `ci.yml` run on this pull request, the conformance run on the real new binary included; it merges itself only when they all pass.',
+    ...(review
+      ? [
+          '**Needs a human review: auto-merge is not enabled on this pull request.** ' + reviewWhy(review, to),
+          '',
+          'The checks of `ci.yml` run on this pull request, the conformance run on the real new binary included. Read the changelog, and merge it by hand when you are satisfied and they pass.',
+        ]
+      : ['The checks of `ci.yml` run on this pull request, the conformance run on the real new binary included; it merges itself only when they all pass.']),
     '',
     `## Changelog ${from} → ${to}`,
     '',
@@ -271,18 +360,18 @@ export function renderBody(args: { from: string; to: string; pin: Pin; changelog
   return `${lines.join('\n')}\n`;
 }
 
-/** The changelog entries for a pin; a failure to fetch is a result, never a throw. */
-async function fetchChangelog(from: string, to: string, url: string): Promise<Changelog> {
+/** The text of the changelog, or `undefined` when it cannot be fetched: a failure is a result, never a throw. */
+async function fetchChangelog(url: string): Promise<string | undefined> {
   try {
     // A slow changelog must not push the job past its timeout: it is extra, the pin is not.
-    return changelogBetween((await get(url, 16 * 1024 * 1024, 30_000)).toString('utf8'), from, to);
+    return (await get(url, 16 * 1024 * 1024, 30_000)).toString('utf8');
   } catch {
-    return { status: 'unavailable' };
+    return undefined;
   }
 }
 
 /** The command: `argv` as given after the script name. Returns what it prints; throws what makes it fail. */
-export async function run(argv: string[], sources: Sources = SOURCES): Promise<{ from: string; to: string; changed: boolean }> {
+export async function run(argv: string[], sources: Sources = SOURCES): Promise<{ from: string; to: string; changed: boolean; review?: Review }> {
   const { releases: RELEASES, root } = sources;
   const { values, positionals } = parseArgs({
     args: argv,
@@ -306,7 +395,11 @@ export async function run(argv: string[], sources: Sources = SOURCES): Promise<{
   writeFileSync(files.readme, out.readme);
   if (values['body-file']) {
     const closes = values.close ? values.close.split(',').map(Number) : [];
-    writeFileSync(values['body-file'], renderBody({ from: current, to: version, pin, changelog: await fetchChangelog(current, version, sources.changelog), closes }));
+    const text = await fetchChangelog(sources.changelog);
+    const changelog: Changelog = text === undefined ? { status: 'unavailable' } : changelogBetween(text, current, version);
+    const review = reviewOf(text, current, version);
+    writeFileSync(values['body-file'], renderBody({ from: current, to: version, pin, changelog, closes, review }));
+    if (review) return { from: current, to: version, changed: true, review };
   }
   return { from: current, to: version, changed: true };
 }
