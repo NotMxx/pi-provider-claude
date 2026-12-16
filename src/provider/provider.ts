@@ -29,6 +29,9 @@
 // cached prefix stays valid. The reminders one process takes stay within the larger of `maxReminderChars` and the size of the
 // conversation a new process would rewrite (a reminder costs its own size once; the new process rewrites the whole
 // conversation under the new prompt); past that, a new process starts from the whole current prompt.
+// A new process that resumes natively starts with the prompt the process before it had (the saved marks count the system messages it
+// started with and was told), and takes the later ones as the same reminder, so the prompt cache is read; the cap counts the reminders
+// the earlier processes took, and a prompt that cannot be shown to be the same one (counts missing, other messages) is the current one.
 //
 // pi-ai's request hooks on a process-backed provider: Claude Code builds and sends the HTTP request itself, so
 // `onPayload` is called once per turn with what goes to Claude Code (model, prompt, tools, effort, the resumed history
@@ -56,8 +59,8 @@ import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { openTrace, type Trace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
 import {
-  inspectContext, inspectTranscript, keepContext, keepTranscript, loggedOutSince, markOf, notesOf, pruneContext, pruneTranscripts, restoreTranscript, touchContext,
-  type Mark, type NativeMiss,
+  inspectContext, inspectTranscript, keepContext, keepTranscript, keptSystem, loggedOutSince, markOf, notesOf, pruneContext, pruneTranscripts, restoreTranscript, touchContext,
+  type Mark, type NativeMiss, type SystemMiss,
 } from './context.ts';
 import {
   apiFailure, CacheWatch, checkpoints, classifyFailure, endedBy, failure, impliedSignal, PLATEAU_STREAK, reasoned, toolUseAccounting,
@@ -212,6 +215,8 @@ const isAlive = (pid: number) => {
  */
 type Pooled = ClaudeProcess & {
   configKey: string; config: Config; session?: string; oneShot: boolean; system: string[]; reminded: number; overage?: boolean;
+  /** How many of pi's system messages its system prompt was made from (the first ones of `system`): a native resume starts with that prompt again. */
+  spawned: number;
   /** The conversation key its context notes are kept under; `capture`: the conversation they follow, until they are read. */
   contextKey?: string; capture?: string[];
   /** Where pi's conversation stood after each of its answers and the answer's last transcript entry, for the next process to resume from. */
@@ -247,6 +252,8 @@ type Side = { proc?: Pooled; extraUsage?: boolean };
 /** How many sessions' last turns are kept at once; the oldest is forgotten first. */
 const MAX_RECORDED = 16;
 type SystemState = { messages: Message[]; keys: string[] };
+/** The system messages a new process has been told when it starts: their keys, how many its prompt is made of, and the reminder characters it took. */
+type Held = { keys: string[]; spawned: number; reminded: number };
 type Want = { model: string; effort?: string; tools: McpTool[] };
 
 export function openClaudeService(options: ServiceOptions): ClaudeService {
@@ -261,6 +268,18 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   const oneShotIdleMs = options.oneShotIdleMs ?? 30_000;
   const maxProcesses = options.maxProcesses ?? 8;
   const maxReminderChars = options.maxReminderChars ?? 32_000;
+  /**
+   * What a process may be told as reminders over its life: `within(reminded, added)` is whether it can take `added` more
+   * characters after `reminded`. What a new process would rewrite in the prompt cache is the conversation as it goes on the
+   * wire, measured as the character length of its JSON once converted to Anthropic messages (cheap, deterministic, counted
+   * once and only when a reminder passes `maxReminderChars`). The system prompt and the tool list are not part of it: they
+   * are the same either way.
+   */
+  const reminderCap = (conversation: Message[]) => {
+    let wire: number | undefined;
+    const allowance = () => Math.max(maxReminderChars, wire ??= JSON.stringify(toAnthropic(conversation)).length);
+    return { allowance, within: (reminded: number, added: number) => added === 0 || reminded + added <= maxReminderChars || reminded + added <= allowance() };
+  };
   const pool = new Set<Pooled>();
   // Processes that were stopped and have not exited yet: their transcripts are kept when they do (a new process waits for that).
   const retiring = new Set<Pooled>();
@@ -452,8 +471,10 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       }
       // A strict session already billed to Extra Usage is not sent again until the mode changes, allow-session or the plan window resets.
       try { assertNotBlocked(hooks, current, sessionKey); } catch (error) { throw reasoned(error as Error, 'extra-usage-blocked'); }
+      // What the process is started with: pi's current prompt, or the one the process before it had (a native resume).
+      let promptSent = systemPrompt;
       const payload = (input: unknown, history?: unknown) => opts.onPayload?.({
-        model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, effort, maxTokens, tools, ...(history ? { history } : {}), input,
+        model: model.id, systemPrompt: promptSent, claudeCodeContext: current.claudeCodeContext, effort, maxTokens, tools, ...(history ? { history } : {}), input,
       }, model);
 
       stage = 'continue';
@@ -474,7 +495,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           claudePath, env: claudeEnv(paths, maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens) } : {}, { ...process.env, ...opts.env }),
           model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, tools, effort, cwd, runDir,
         };
-        const launch = (extra: { session?: string; resume?: { id: string; at: string } }, capture?: string[]): Pooled => {
+        const launch = (extra: { session?: string; resume?: { id: string; at: string }; systemPrompt?: string }, capture?: string[],
+          held: Held = { keys: system.keys, spawned: system.keys.length, reminded: 0 }): Pooled => {
           const born = Date.now();
           const made: Pooled = Object.assign(new ClaudeProcess({
             ...base, ...extra,
@@ -487,7 +509,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
               }
             } : undefined,
           }), {
-            configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: system.keys, reminded: 0, marks: [] as Mark[],
+            configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: held.keys, spawned: held.spawned, reminded: held.reminded, marks: [] as Mark[],
             contextKey: tools.length ? conversationKey : undefined, capture, born,
           });
           return made;
@@ -495,7 +517,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         // A transcript kept for this conversation is resumed natively at the last answer pi's history shares with it;
         // what comes after goes in live: the user messages, or the answers to its tool calls and then the messages.
         let nativeMiss: NativeMiss | undefined;
-        let native: { proc: Pooled; input: unknown[]; messages: number } | undefined;
+        let native: { proc: Pooled; input: unknown[]; messages: number; system: { reminderChars: number } | { miss: SystemMiss | 'reminder-cap' } } | undefined;
         if (tools.length) {
           // A process of this conversation stopped a moment ago keeps its transcript when it exits; another conversation's does not matter.
           await Promise.allSettled([...retiring].filter((p) => p.contextKey === conversationKey).map((p) => p.exited));
@@ -507,10 +529,27 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           else if (!input) nativeMiss = 'history-mismatch';
           else if (restoreFailed) nativeMiss = restoreFailed;
           else {
-            const attempt = launch({ resume: { id: found.saved.session, at: found.mark.uuid } });
+            // The process starts with the system prompt the one before it had, when the system messages it was told are still the
+            // conversation's first ones and the rest fit as a reminder; the rest goes in with this input (after the tool results,
+            // before the user messages), or with the next user input of the process when there is none to go with.
+            const told = keptSystem(found.mark, system.keys);
+            const cap = reminderCap(conversation);
+            const already = 'miss' in told ? '' : systemReminder(system.messages.slice(told.spawn, told.told));
+            const later = 'miss' in told ? '' : systemReminder(system.messages.slice(told.told));
+            const kept = !('miss' in told) && cap.within(already.length, later.length) ? told : undefined;
+            const at = (input as Array<{ type?: string }>).findIndex((b) => b?.type !== 'tool_result');
+            const carried = later && at >= 0;
+            const sent = kept && carried ? [...input.slice(0, at), { type: 'text', text: later }, ...input.slice(at)] : input;
+            const keptPrompt = kept ? piAi.getCurrentSystemPrompt(system.messages.slice(0, kept.spawn)) : undefined;
+            const attempt = kept
+              ? launch({ resume: { id: found.saved.session, at: found.mark.uuid }, systemPrompt: keptPrompt }, undefined,
+                { keys: carried || !later ? system.keys : system.keys.slice(0, kept.told), spawned: kept.spawn, reminded: already.length + (carried ? later.length : 0) })
+              : launch({ resume: { id: found.saved.session, at: found.mark.uuid } });
             try {
               await attempt.ready;
-              native = { proc: attempt, input, messages: found.mark.messages };
+              native = { proc: attempt, input: sent, messages: found.mark.messages,
+                system: kept ? { reminderChars: carried ? later.length : 0 } : { miss: 'miss' in told ? told.miss : 'reminder-cap' } };
+              if (keptPrompt !== undefined) promptSent = keptPrompt;
             } catch {
               // Claude Code would not take the resume (the transcript lost the entry): the turn goes on with a rebuilt session file.
               attempt.endCause = 'native-refused';
@@ -557,8 +596,12 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
             by, ...(implied ? { impliedSignal: implied } : {}),
           });
         });
+        // Which system prompt the process started with: the previous process's (`kept`) or pi's current one, and why not on a native resume.
+        const used = native ? native.system : undefined;
         tr('decision', {
           decision: 'new-process', process: idOf(spawned), resume: native ? 'native' : 'rebuilt', resumedMessages, ...rebuilt, ...(nativeMiss ? { nativeMiss } : {}),
+          system: used && !('miss' in used) ? 'kept' : 'current', ...(used && 'miss' in used ? { systemMiss: used.miss } : {}),
+          ...(used && !('miss' in used) && used.reminderChars ? { reminderChars: used.reminderChars } : {}),
         });
         // This session's conversation went somewhere its idle processes cannot follow (a compaction, a branch): they
         // would never be continued. Only those with the same settings, and between conversations with tools whatever
@@ -594,7 +637,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       // Where this answer is in Claude Code's transcript (its last entry), for the next process to resume from.
       if (proc.contextKey !== undefined && reported.entry) {
         proc.entry = reported.entry;
-        proc.marks.push(markOf(proc.seen, reported.entry, output.content.flatMap((c) => c.type === 'toolCall' ? [toolId(c.id)] : [])));
+        proc.marks.push(markOf(proc.seen, reported.entry, output.content.flatMap((c) => c.type === 'toolCall' ? [toolId(c.id)] : []), proc.spawned, proc.system));
       }
       if (proc.contextKey !== undefined) {
         if (proc.capture) { if (!loggedOutSince(paths.data, proc.born)) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.config.claudeCodeContext, proc.capture, notesOf(proc.transcript())); }
@@ -641,13 +684,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     observe: { tr: TraceFn; config: Config }) {
     const { tr, config } = observe;
     const skip = (p: Pooled, reason: string, fields: Record<string, unknown> = {}) => tr('skip', { process: idOf(p), reason, ...fields });
-    // What a new process would rewrite in the prompt cache: the conversation as it goes on the wire, measured as the character
-    // length of its JSON once converted to Anthropic messages (cheap, deterministic, counted once and only when a reminder
-    // passes `maxReminderChars`). The system prompt and the tool list are not part of it: they are the same either way.
-    let wire: number | undefined;
-    const allowance = () => Math.max(maxReminderChars, wire ??= JSON.stringify(toAnthropic(conversation)).length);
-    // Whether a process that has taken `reminded` characters of reminders can take `added` more.
-    const within = (reminded: number, added: number) => added === 0 || reminded + added <= maxReminderChars || reminded + added <= allowance();
+    const { allowance, within } = reminderCap(conversation);
     // The index of the first message the process saw that is not the conversation's, or -1.
     const firstDiff = (p: Pooled) => p.seen.findIndex((f, i) => i < fps.length && f !== fps[i]);
     // pi's history is not what this process has seen (it holds a turn pi's history lacks, as after a side turn pi did not

@@ -69,7 +69,7 @@ export interface TraceSummary {
   truncated: boolean;
 }
 
-/** `resume`: how a new process got its conversation: `native resume`, or `rebuilt: <why no native resume>`. */
+/** `resume`: how a new process got its conversation: `native resume` (and which system prompt it started with), or `rebuilt: <why no native resume>`. */
 interface Turn { skips: string[]; decision?: string; miss?: string; resume?: string }
 
 const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : 0;
@@ -145,7 +145,11 @@ export function summarizeTrace(text: string): TraceSummary {
         turn.decision = str(e.decision);
         if (typeof e.contextMiss === 'string') turn.miss = e.contextMiss;
         // Enumerated values only: anything else is not ours to show.
-        if (e.resume === 'native') turn.resume = 'native resume';
+        if (e.resume === 'native') {
+          // Which system prompt the resumed process started with (`kept`: the previous process's), and why the current one.
+          const miss = typeof e.systemMiss === 'string' && /^[a-z-]{1,32}$/.test(e.systemMiss) ? `: ${e.systemMiss}` : '';
+          turn.resume = `native resume${e.system === 'kept' ? ', system prompt kept' : e.system === 'current' ? `, system prompt current${miss}` : ''}`;
+        }
         else if (e.resume === 'rebuilt') turn.resume = typeof e.nativeMiss === 'string' && /^[a-z-]{1,32}$/.test(e.nativeMiss) ? `rebuilt: ${e.nativeMiss}` : 'rebuilt';
         if (e.decision === 'new-process') created.push({ t, process: str(e.process), turn });
         break;

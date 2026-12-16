@@ -64,6 +64,28 @@ test('a new process says whether it resumed natively or was rebuilt, and why not
   assert.ok(!formatTraceSummary(s, 'f').includes('Secret'));
 });
 
+test('a native resume says which system prompt it started with, and why the current one; anything not enumerated is left out', () => {
+  const text = [
+    turn('2026-12-14T06:00:00.000Z'),
+    line('2026-12-14T06:00:00.100Z', 'decision', { decision: 'new-process', process: 'aaaaaaaa', resume: 'native', system: 'kept', reminderChars: 40 }),
+    turn('2026-12-14T06:01:00.000Z'),
+    line('2026-12-14T06:01:00.100Z', 'decision', { decision: 'new-process', process: 'bbbbbbbb', resume: 'native', system: 'current', systemMiss: 'reminder-cap' }),
+    turn('2026-12-14T06:02:00.000Z'),
+    line('2026-12-14T06:02:00.100Z', 'decision', { decision: 'new-process', process: 'cccccccc', resume: 'native', system: 'current', systemMiss: 'Secret Text!' }),
+    turn('2026-12-14T06:03:00.000Z'),
+    line('2026-12-14T06:03:00.100Z', 'decision', { decision: 'new-process', process: 'dddddddd', resume: 'native', system: 'Secret Text!' }),
+    turn('2026-12-14T06:04:00.000Z'),
+    line('2026-12-14T06:04:00.100Z', 'decision', { decision: 'new-process', process: 'eeeeeeee', resume: 'rebuilt', nativeMiss: 'none-saved', system: 'current' }),
+  ].join('\n') + '\n';
+  const s = summarizeTrace(text);
+  assert.deepEqual(s.newProcesses.map((p) => p.reasons), [
+    ['no warm process (native resume, system prompt kept)'], ['no warm process (native resume, system prompt current: reminder-cap)'],
+    ['no warm process (native resume, system prompt current)'], ['no warm process (native resume)'], ['no warm process (rebuilt: none-saved)'],
+  ]);
+  assert.match(formatTraceSummary(s, 'f'), /aaaaaaaa {2}no warm process \(native resume, system prompt kept\)/);
+  assert.ok(!formatTraceSummary(s, 'f').includes('Secret'));
+});
+
 test('a rebuilt process whose kept context notes were saved with the other Claude Code context setting shows context-changed', () => {
   const s = summarizeTrace([
     turn('2026-12-14T06:00:00.000Z'),
