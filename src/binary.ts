@@ -7,14 +7,16 @@
 // it; and `bin/<version>/.last-used`, when). The cleanup after an install removes a version other than its pin only
 // when no live process uses it and it was last used more than 24 hours ago; a folder without a mark (left by code that
 // did not write them) is marked when first seen, which starts its day. The cleaning takes the lock `bin/.lock` (holding
-// the pid and a random token of its owner, which alone releases it), and a folder is renamed to `bin/.trash-*` before it
-// is removed, so nobody sees half of one. A use is recorded without depending on the lock (the lock is waited for, but
+// the pid, the process start time and a random token of its owner, which alone releases it; its holder touches it every
+// few seconds, and one that is not touched for 30 s, or whose process is gone, is stale), and a folder is renamed to
+// `bin/.trash-*` before it is removed, so nobody sees half of one. The records of processes that are gone are swept
+// from `.users` when a use is recorded and when the cleaning looks at a folder. A use is recorded without depending on the lock (the lock is waited for, but
 // a busy one does not stop the record): the entry is written only where the version folder still exists, never
 // recreating one, and the cleanup looks for users again after its rename and puts the folder back when one appeared.
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { chmod, link, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, open, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
@@ -72,11 +74,28 @@ interface Context {
   now: () => number;
   procRoot: string;
   lockWaitMs: number;
+  /** How often the holder of the lock touches it. */
+  heartbeatMs: number;
+  /** How long a lock may go without a touch before it is stale. */
+  lockStaleMs: number;
+  /** Puts a lock that was set aside back (a hard link); tests make it fail, as on a file system without links. */
+  link: (existing: string, path: string) => Promise<void>;
   /** For tests: runs once a lock was judged stale, before it is taken over. */
   afterJudgedStale?: () => Promise<void>;
+  /** For tests: runs under the takeover guard, after the judgement and before the lock is set aside. */
+  beforeSetAside?: () => Promise<void>;
+  /** For tests: runs once the lock was set aside, before it is checked. */
+  afterSetAside?: () => Promise<void>;
 }
 
-const context = (options: BinaryOptions): Context => ({ now: options.now ?? Date.now, procRoot: options.procRoot ?? '/proc', lockWaitMs: options.lockWaitMs ?? LOCK_WAIT_MS });
+const context = (options: BinaryOptions): Context => ({
+  now: options.now ?? Date.now,
+  procRoot: options.procRoot ?? '/proc',
+  lockWaitMs: options.lockWaitMs ?? LOCK_WAIT_MS,
+  heartbeatMs: HEARTBEAT_MS,
+  lockStaleMs: LOCK_STALE_MS,
+  link,
+});
 
 export interface EnsureOptions extends BinaryOptions {
   fetch?: typeof fetch;
@@ -329,6 +348,9 @@ function octal(field: Buffer): number {
 /** How old a temp file must be before an install removes it as left behind by a crash. */
 const STALE_MS = 3600_000;
 
+/** How old a lock a takeover set aside must be before a cleaning removes it as left behind by a crash. */
+const ASIDE_MS = 10 * 60_000;
+
 /** How long a version unused by any live process is kept after its last use. */
 const GRACE_MS = 24 * 3600_000;
 
@@ -357,14 +379,20 @@ async function install(paths: DataPaths, bin: string, binary: Buffer, version: s
 
 /** Removes what is not in use: stale trash and temp files, and the versions other than `pin` that nothing uses. Under the lock. */
 async function clean(paths: DataPaths, pin: string, ctx: Context): Promise<void> {
-  for (const entry of await readdir(paths.binDir, { withFileTypes: true })) {
+  for (const entry of (await readdir(paths.binDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
     const path = join(paths.binDir, entry.name);
-    if (entry.isDirectory() && entry.name.startsWith('.trash-')) await rm(path, { recursive: true, force: true });
-    else if (entry.isDirectory() && entry.name !== pin) await removeIfUnused(path, ctx);
-    // A download that crashed left its temp file; one younger than this may still be another process's.
-    else if (entry.isFile() && entry.name.startsWith('.claude-') && Date.now() - (await stat(path)).mtimeMs > STALE_MS) await rm(path, { force: true });
-    // A lock a takeover set aside and a crash kept: gone once it is as old as a lock must be to be taken over.
-    else if (entry.isFile() && entry.name.startsWith('.lock.stale-') && Date.now() - (await stat(path)).mtimeMs > LOCK_STALE_MS) await rm(path, { force: true });
+    // One entry that cannot be cleaned (a folder in use that cannot be removed, a file that vanished) waits for the next
+    // install and does not stop the cleaning of the others.
+    try {
+      if (entry.isDirectory() && entry.name.startsWith('.trash-')) await rm(path, { recursive: true, force: true });
+      else if (entry.isDirectory() && entry.name !== pin) await removeIfUnused(path, ctx);
+      // A download that crashed left its temp file; one younger than this may still be another process's.
+      else if (entry.isFile() && entry.name.startsWith('.claude-') && Date.now() - (await stat(path)).mtimeMs > STALE_MS) await rm(path, { force: true });
+      // A lock a takeover set aside and a crash kept: gone once it is old enough that nobody can still be waiting on it.
+      else if (entry.isFile() && entry.name.startsWith('.lock.stale-') && Date.now() - (await stat(path)).mtimeMs > ASIDE_MS) await rm(path, { force: true });
+    } catch {
+      // Judged again at the next cleaning.
+    }
   }
 }
 
@@ -452,6 +480,8 @@ async function registerUse(paths: DataPaths, version: string, ctx: Context): Pro
       const start = processInfo(process.pid, ctx.procRoot)?.start;
       await writeFile(entry, `${process.pid}${start ? ` ${start}` : ''}\n`);
       await writeFile(join(folder, '.last-used'), String(ctx.now()));
+      // The records of processes that are gone (this process's own is alive) are of no use to anyone.
+      await hasLiveUser(folder, ctx).catch(() => {});
     } catch {
       // A removed folder fails here too (ENOENT), and then its binary is gone as well.
       return existsSync(bin);
@@ -468,49 +498,90 @@ async function registerUse(paths: DataPaths, version: string, ctx: Context): Pro
   }
 }
 
-const LOCK_STALE_MS = 10 * 60_000;
+/** A lock whose holder has not touched it for this long is stale, whatever its process: a holder that hangs does not block for ever. */
+const LOCK_STALE_MS = 30_000;
+/** The holder touches its lock this often, several times within `LOCK_STALE_MS`. */
+const HEARTBEAT_MS = 5_000;
+/** A lock that holds no pid is being written (created, not yet filled) while it is younger than this; older, a crash left it. */
+const UNREADABLE_MS = 3_000;
 const LOCK_WAIT_MS = 30_000;
 /** A takeover guard older than this was left by a crash. */
 const GUARD_STALE_MS = 10_000;
 
-/** What `withBinaryLock` takes besides the data folder: the test seams of `BinaryOptions`, and a pause after a stale judgement. */
-export type LockSeams = Pick<BinaryOptions, 'procRoot' | 'lockWaitMs'> & Pick<Context, 'afterJudgedStale'>;
+/** What `withBinaryLock` takes besides the data folder: the test seams of `BinaryOptions` and of the lock itself. */
+export type LockSeams = Pick<BinaryOptions, 'procRoot' | 'lockWaitMs'> & Partial<Pick<Context, 'afterJudgedStale' | 'beforeSetAside' | 'afterSetAside' | 'link' | 'heartbeatMs' | 'lockStaleMs'>>;
 
 /** The lock of `bin/`, for the tests: runs `fn` holding it. */
-export const withBinaryLock = <T>(paths: DataPaths, fn: () => Promise<T>, seams: LockSeams = {}): Promise<T> => withLock(paths, fn, { ...context(seams), ...(seams.afterJudgedStale ? { afterJudgedStale: seams.afterJudgedStale } : {}) });
+export const withBinaryLock = <T>(paths: DataPaths, fn: () => Promise<T>, seams: LockSeams = {}): Promise<T> => {
+  const { procRoot, lockWaitMs, ...rest } = seams;
+  return withLock(paths, fn, { ...context({ ...(procRoot ? { procRoot } : {}), ...(lockWaitMs !== undefined ? { lockWaitMs } : {}) }), ...rest });
+};
+
+/** What a lock says of its holder: `<pid> <start time or -> <token>`. An older lock has `<pid> <token>`: no start time to compare. */
+function lockContent(ctx: Context): string {
+  return `${process.pid} ${processInfo(process.pid, ctx.procRoot)?.start ?? '-'} ${randomBytes(8).toString('hex')}\n`;
+}
+
+/** The pid and, when it is recorded, the start time of the holder named by a lock; undefined for a lock that names none. */
+function lockHolder(content: string): { pid: number; start?: string } | undefined {
+  const [first, second, token] = content.trim().split(/\s+/);
+  const pid = Number(first);
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  return second && token && /^\d+$/.test(second) ? { pid, start: second } : { pid };
+}
+
+/** Creates `file` holding `content`, failing when it exists. */
+async function createExclusive(file: string, content: string): Promise<void> {
+  const handle = await open(file, 'wx', 0o600);
+  try {
+    await handle.writeFile(content);
+  } finally {
+    await handle.close();
+  }
+}
 
 /**
- * Runs `fn` holding `bin/.lock` (created exclusively, holding the pid and a random token of this holder), waiting for
- * another holder unless it is gone or took over ten minutes. Only the holder that still owns the lock releases it.
+ * Runs `fn` holding `bin/.lock` (created exclusively, naming its holder by pid, process start time and a random token).
+ * The holder touches the lock every few seconds, and a waiter takes over one whose process is gone (or is another
+ * process with that pid) or that was not touched for 30 s. Only the holder that still owns the lock releases it.
  */
 async function withLock<T>(paths: DataPaths, fn: () => Promise<T>, ctx: Context): Promise<T> {
   const lock = join(paths.binDir, '.lock');
-  const mine = `${process.pid} ${randomBytes(8).toString('hex')}\n`;
+  const mine = lockContent(ctx);
   const deadline = Date.now() + ctx.lockWaitMs;
   for (;;) {
     try {
-      const file = await open(lock, 'wx', 0o600);
-      try {
-        await file.writeFile(mine);
-      } finally {
-        await file.close();
-      }
+      await createExclusive(lock, mine);
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     if ((await staleLock(lock, ctx)) !== undefined) {
       await ctx.afterJudgedStale?.();
-      if (await takeOver(lock, ctx)) continue;
+      if (await takeOver(lock, mine, ctx)) continue;
     }
     if (Date.now() > deadline) throw new Error('Another pi session holds the lock on the Claude Code folder');
     await new Promise((r) => setTimeout(r, 25));
   }
+  const heartbeat = setInterval(() => void touch(lock, mine), ctx.heartbeatMs);
+  heartbeat.unref();
   try {
     return await fn();
   } finally {
+    clearInterval(heartbeat);
     // A holder that hung and was taken over finds its successor's lock here: that one is not its to remove.
     await removeIfContent(lock, mine);
+  }
+}
+
+/** Marks the lock as alive, when it is still the holder's own. */
+async function touch(lock: string, content: string): Promise<void> {
+  try {
+    if ((await readFile(lock, 'utf8')) !== content) return;
+    const now = new Date();
+    await utimes(lock, now, now);
+  } catch {
+    // Gone or taken over: the release finds out.
   }
 }
 
@@ -522,19 +593,15 @@ async function removeIfContent(file: string, content: string): Promise<void> {
 /**
  * Takes a stale lock away, true when it did. One taker at a time, under the guard `bin/.lock.takeover` (created
  * exclusively), which looks at the lock again: two takers that judged the same lock stale must not both remove it, the
- * second would remove the lock the first one's successor made. What was set aside is checked to be what was judged stale,
- * and put back when it is not.
+ * second would remove the lock the first one's successor made. What was set aside is checked to be what was judged stale
+ * (the same content and not touched since), and when it is not, it is put back, never over a lock that is there by now
+ * and never deleted: a copy where hard links do not work, and when it cannot be put back it stays aside, as a
+ * `.lock.stale-*` file the cleaning removes later.
  */
-async function takeOver(lock: string, ctx: Context): Promise<boolean> {
+async function takeOver(lock: string, guardContent: string, ctx: Context): Promise<boolean> {
   const guard = `${lock}.takeover`;
-  const mine = `${process.pid} ${randomBytes(8).toString('hex')}\n`;
   try {
-    const file = await open(guard, 'wx', 0o600);
-    try {
-      await file.writeFile(mine);
-    } finally {
-      await file.close();
-    }
+    await createExclusive(guard, guardContent);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return false;
     // A guard a crashed taker left must not stop takeovers for ever.
@@ -544,28 +611,63 @@ async function takeOver(lock: string, ctx: Context): Promise<boolean> {
   try {
     const judged = await staleLock(lock, ctx);
     if (judged === undefined) return false;
+    await ctx.beforeSetAside?.();
     const aside = `${lock}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
     if (!(await rename(lock, aside).then(() => true, () => false))) return false;
-    if ((await readFile(aside, 'utf8').catch(() => undefined)) !== judged) {
-      // Not the lock that was judged: a holder's own, which must keep it.
-      await link(aside, lock).catch(() => {});
+    await ctx.afterSetAside?.();
+    const content = await readFile(aside, 'utf8').catch(() => undefined);
+    const touched = (await stat(aside).catch(() => undefined))?.mtimeMs;
+    if (content === judged.content && touched === judged.mtimeMs) {
+      await rm(aside, { force: true });
+      return true;
     }
-    await rm(aside, { force: true });
-    return true;
+    // Not the lock that was judged: a holder's own, which must keep it.
+    if (await putBack(aside, lock, content, ctx)) await rm(aside, { force: true });
+    return false;
   } finally {
-    await removeIfContent(guard, mine);
+    await removeIfContent(guard, guardContent);
   }
 }
 
-/** The content of the lock when it is stale (its process is gone, or it is older than ten minutes); undefined when it is not, or gone. */
-async function staleLock(lock: string, ctx: Context): Promise<string | undefined> {
+/** Puts the lock set aside back where it was, true when it is there again. Never replaces a lock that exists. */
+async function putBack(aside: string, lock: string, content: string | undefined, ctx: Context): Promise<boolean> {
   try {
-    const age = Date.now() - (await stat(lock)).mtimeMs;
+    await ctx.link(aside, lock);
+    return true;
+  } catch (error) {
+    // Someone made a lock in the gap: that one stands, and what was set aside stays.
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+  }
+  // No hard links here: the same content in a new file, which is as exclusive.
+  if (content === undefined) return false;
+  try {
+    await createExclusive(lock, content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The lock as it was judged stale: its content and time of last touch. */
+interface JudgedLock {
+  content: string;
+  mtimeMs: number;
+}
+
+/**
+ * The lock when it is stale: its holder's process is gone (or another process has its pid), or nobody touched it for 30
+ * s, or it names no holder and was left so a few seconds ago. Undefined when it is not, or is gone.
+ */
+async function staleLock(lock: string, ctx: Context): Promise<JudgedLock | undefined> {
+  try {
+    const { mtimeMs } = await stat(lock);
     const content = await readFile(lock, 'utf8');
-    if (age > LOCK_STALE_MS) return content;
-    const pid = Number(content.trim().split(/\s+/)[0]);
-    // Being written: no pid yet, and young.
-    return Number.isInteger(pid) && pid > 0 && !isAlive(pid, ctx.procRoot) ? content : undefined;
+    const age = Date.now() - mtimeMs;
+    const holder = lockHolder(content);
+    // No pid yet and young: being written. Older: a crash between creating it and writing it.
+    if (!holder) return age > UNREADABLE_MS ? { content, mtimeMs } : undefined;
+    if (!isAlive(holder.pid, ctx.procRoot, holder.start)) return { content, mtimeMs };
+    return age > ctx.lockStaleMs ? { content, mtimeMs } : undefined;
   } catch {
     // Gone between the attempt and the look: try again at once.
     return undefined;

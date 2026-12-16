@@ -719,3 +719,231 @@ test('S10: where /proc cannot be read, a pid that answers kill 0 counts as alive
   assert.equal(await installedBinary(paths, { version: NEW, now: time.now, procRoot: noProc }), binaryPathOf(paths, NEW));
   assert.equal(readFileSync(join(folderOf(paths, NEW), '.users', String(process.pid)), 'utf8'), `${process.pid}\n`);
 });
+
+// --- Review hardening S1: the lock names its holder (pid, start time, token), is kept alive by a heartbeat, and a takeover never destroys a live lock. ---
+
+const ago = (ms: number) => new Date(Date.now() - ms);
+const age = (file: string, ms: number) => utimesSync(file, ago(ms), ago(ms));
+const emptyProc = () => tempDir('ppc-noproc-');
+const eperm = () => Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+const hexToken = '[0-9a-f]{16}';
+
+test('S1 lock: it records the pid, the process start time and a random token of its holder, a different token each time', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const seen: string[] = [];
+  for (let i = 0; i < 2; i++) await lib.withBinaryLock(paths, async () => { seen.push(readFileSync(lockOf(paths), 'utf8')); });
+  for (const content of seen) assert.match(content, new RegExp(`^${process.pid} ${startOf(process.pid)} ${hexToken}\\n$`));
+  assert.notEqual(seen[0], seen[1]);
+  assert.equal(existsSync(lockOf(paths)), false);
+});
+
+test('S1 lock: where there is no /proc the start time is recorded as unknown', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  await lib.withBinaryLock(paths, async () => { assert.match(readFileSync(lockOf(paths), 'utf8'), new RegExp(`^${process.pid} - ${hexToken}\\n$`)); }, { procRoot: emptyProc() });
+});
+
+test('S1 lock: a lock whose pid is alive but started at another time (a reused pid) is stale', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  // Fresh, and its pid is this very live process; only the start time says it is not the holder.
+  writeFileSync(lockOf(paths), `${process.pid} 1 ${'a'.repeat(16)}\n`);
+  let ran = false;
+  await lib.withBinaryLock(paths, async () => { ran = true; }, { lockWaitMs: 300 });
+  assert.equal(ran, true);
+  assert.deepEqual(readdirSync(paths.binDir), [], 'taken over, and nothing left behind');
+});
+
+test('S1 lock: a lock whose pid and start time match a live process is kept while its heartbeat is fresh', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const content = `${process.pid} ${startOf(process.pid)} ${'b'.repeat(16)}\n`;
+  writeFileSync(lockOf(paths), content);
+  age(lockOf(paths), 5_000);
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { lockWaitMs: 200 }), /holds the lock/);
+  assert.equal(readFileSync(lockOf(paths), 'utf8'), content);
+});
+
+test('S1 lock: a lock of a live holder with no heartbeat for over 30 seconds is stale', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  writeFileSync(lockOf(paths), `${process.pid} ${startOf(process.pid)} ${'c'.repeat(16)}\n`);
+  age(lockOf(paths), 2 * 60_000);
+  let ran = false;
+  await lib.withBinaryLock(paths, async () => { ran = true; }, { lockWaitMs: 300 });
+  assert.equal(ran, true, 'two minutes without a heartbeat is not a 10-minute wait any more');
+  assert.deepEqual(readdirSync(paths.binDir), []);
+});
+
+test('S1 lock: an empty or unparseable lock is stale after a few seconds, and left alone while it is young (being written)', async () => {
+  for (const content of ['', '   \n', 'not a lock\n', '0 x\n']) {
+    const paths = scratch();
+    mkdirSync(paths.binDir, { recursive: true });
+    writeFileSync(lockOf(paths), content);
+    await assert.rejects(lib.withBinaryLock(paths, async () => {}, { lockWaitMs: 150 }), /holds the lock/, `young ${JSON.stringify(content)}`);
+    assert.equal(readFileSync(lockOf(paths), 'utf8'), content);
+    age(lockOf(paths), 10_000);
+    let ran = false;
+    await lib.withBinaryLock(paths, async () => { ran = true; }, { lockWaitMs: 300 });
+    assert.equal(ran, true, `old ${JSON.stringify(content)}`);
+    assert.deepEqual(readdirSync(paths.binDir), []);
+  }
+});
+
+test('S1 lock: a crash between creating the lock and writing it does not block registration', async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  writeFileSync(lockOf(paths), '');
+  age(lockOf(paths), 10_000);
+  assert.equal(await installedBinary(paths, { version: OLD, lockWaitMs: 300 }), join(folderOf(paths, OLD), 'claude'));
+  assert.equal(existsSync(lockOf(paths)), false, 'the empty lock was taken over, not waited for');
+});
+
+test('S1 lock: the holder refreshes its lock while it holds it, and stops when it lets go', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  let first = 0;
+  let last = 0;
+  await lib.withBinaryLock(paths, async () => {
+    age(lockOf(paths), 60_000);
+    first = statSync(lockOf(paths)).mtimeMs;
+    await sleep(400);
+    last = statSync(lockOf(paths)).mtimeMs;
+  }, { heartbeatMs: 20 });
+  assert.ok(last > first + 50_000, `the mtime moved from ${first} to ${last}`);
+  await sleep(100);
+  assert.equal(existsSync(lockOf(paths)), false, 'no heartbeat recreates the lock after the release');
+});
+
+test('S1 lock: a holder that heartbeats is not taken over by a waiter, however long it holds', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const seams = { heartbeatMs: 20, lockStaleMs: 150 };
+  let inside = 0;
+  let most = 0;
+  const hold = async () => { most = Math.max(most, ++inside); await sleep(600); inside--; };
+  await Promise.all([
+    lib.withBinaryLock(paths, hold, seams),
+    sleep(50).then(() => lib.withBinaryLock(paths, hold, { ...seams, lockWaitMs: 5_000 })),
+  ]);
+  assert.equal(most, 1);
+});
+
+test('S1 lock: a holder that stops heartbeating (hung) is taken over once its lock is older than the stale time', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  // The heartbeat is slower than the stale time, which stands for a holder whose event loop is stuck.
+  const seams = { heartbeatMs: 60_000, lockStaleMs: 150 };
+  let release!: () => void;
+  const hung = lib.withBinaryLock(paths, () => new Promise<void>((r) => { release = r; }), seams);
+  await sleep(50);
+  let ran = false;
+  await lib.withBinaryLock(paths, async () => { ran = true; }, { ...seams, lockWaitMs: 2_000 });
+  assert.equal(ran, true);
+  release();
+  await hung;
+  assert.deepEqual(readdirSync(paths.binDir), []);
+});
+
+test('S1 takeover: when hard links are not supported, a live lock that was set aside by mistake is put back whole, not destroyed', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  writeFileSync(lockOf(paths), `${deadPid()}\n`);
+  const live = `${process.pid} - ${'d'.repeat(16)}\n`;
+  // Between the judgement and the set-aside the stale lock is released and a live holder makes its own.
+  const beforeSetAside = async () => { rmSync(lockOf(paths)); writeFileSync(lockOf(paths), live); };
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { procRoot: emptyProc(), lockWaitMs: 200, beforeSetAside, link: async () => { throw eperm(); } }), /holds the lock/);
+  assert.equal(readFileSync(lockOf(paths), 'utf8'), live, 'the live holder still has its lock');
+  assert.deepEqual(readdirSync(paths.binDir), ['.lock'], 'and nothing is left aside');
+});
+
+test('S1 takeover: a live lock set aside by mistake is put back with a hard link when they work', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  writeFileSync(lockOf(paths), `${deadPid()}\n`);
+  const live = `${process.pid} - ${'e'.repeat(16)}\n`;
+  const beforeSetAside = async () => { rmSync(lockOf(paths)); writeFileSync(lockOf(paths), live); };
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { procRoot: emptyProc(), lockWaitMs: 200, beforeSetAside }), /holds the lock/);
+  assert.equal(readFileSync(lockOf(paths), 'utf8'), live);
+  assert.deepEqual(readdirSync(paths.binDir), ['.lock']);
+});
+
+test('S1 takeover: a lock another process created in the gap is not overwritten, and the one set aside is not deleted', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  writeFileSync(lockOf(paths), `${deadPid()}\n`);
+  const displaced = `${process.pid} - ${'f'.repeat(16)}\n`;
+  const newcomer = `${process.pid} - ${'9'.repeat(16)}\n`;
+  const beforeSetAside = async () => { rmSync(lockOf(paths)); writeFileSync(lockOf(paths), displaced); };
+  // The displaced live lock is set aside; before it is put back, someone else finds no lock and creates one.
+  const afterSetAside = async () => { writeFileSync(lockOf(paths), newcomer, { flag: 'wx' }); };
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { procRoot: emptyProc(), lockWaitMs: 200, beforeSetAside, afterSetAside }), /holds the lock/);
+  assert.equal(readFileSync(lockOf(paths), 'utf8'), newcomer, 'the newcomer\'s lock is not displaced');
+  const aside = readdirSync(paths.binDir).filter((n) => n.startsWith('.lock.stale-'));
+  assert.equal(aside.length, 1);
+  assert.equal(readFileSync(join(paths.binDir, aside[0]!), 'utf8'), displaced, 'what was set aside is kept, not removed');
+});
+
+test('S1 takeover: a lock whose holder heartbeat between the judgement and the set-aside is put back, not taken', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const content = `${process.pid} ${startOf(process.pid)} ${'1'.repeat(16)}\n`;
+  writeFileSync(lockOf(paths), content);
+  age(lockOf(paths), 2 * 60_000);
+  const beforeSetAside = async () => age(lockOf(paths), 0);
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { lockWaitMs: 200, beforeSetAside }), /holds the lock/);
+  assert.equal(readFileSync(lockOf(paths), 'utf8'), content);
+  assert.deepEqual(readdirSync(paths.binDir), ['.lock']);
+});
+
+test('S1 clean: a folder whose check fails does not stop the cleaning of the others', async () => {
+  const paths = scratch();
+  const time = clock();
+  const versions = ['2.1.330', '2.1.331', '2.1.332', '2.1.333', '2.1.334', '2.1.335'];
+  for (const version of versions) {
+    place(paths, version);
+    markUsed(paths, version, time.now() - 5 * DAY);
+  }
+  // `.users/<pid>` is a folder with something in it: reading it as an entry fails, and removing it as a dead one fails.
+  mkdirSync(join(folderOf(paths, '2.1.330'), '.users', '777'), { recursive: true });
+  writeFileSync(join(folderOf(paths, '2.1.330'), '.users', '777', 'x'), 'x');
+  await installPin(paths, NEW, time.now);
+  assert.ok(existsSync(join(folderOf(paths, '2.1.330'), 'claude')), 'the failing folder is kept');
+  assert.deepEqual(readdirSync(paths.binDir).sort(), ['2.1.330', NEW], 'every other unused folder was removed');
+});
+
+test('S1 sweep: a use registration removes the records of dead processes and of reused pids from its version folder, keeping live ones', { skip: NO_PROC }, async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  const dead = deadPid();
+  userEntry(paths, OLD, dead, `${dead} 12345`);
+  userEntry(paths, OLD, 1_999_999_999, '1999999999 1');
+  userEntry(paths, OLD, process.ppid, `${process.ppid} ${startOf(process.ppid)}`);
+  const reused = process.ppid === 1 ? 2 : 1;
+  userEntry(paths, OLD, reused, `${reused} 1`);
+  writeFileSync(join(folderOf(paths, OLD), '.users', 'junk'), 'not a record');
+  assert.equal(await installedBinary(paths, { version: OLD }), join(folderOf(paths, OLD), 'claude'));
+  assert.deepEqual(readdirSync(join(folderOf(paths, OLD), '.users')).sort(), [String(process.pid), String(process.ppid)].sort(), 'only the live users remain');
+});
+
+test('S1 sweep: where there is no /proc a registration still removes the records of dead pids', async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  const dead = deadPid();
+  userEntry(paths, OLD, dead, `${dead}`);
+  await installedBinary(paths, { version: OLD, procRoot: emptyProc() });
+  assert.deepEqual(readdirSync(join(folderOf(paths, OLD), '.users')), [String(process.pid)]);
+});
+
+test('S1 sweep: the cleanup of an install removes the dead records of the versions it keeps', async () => {
+  const paths = scratch();
+  const time = clock();
+  place(paths, '2.1.340');
+  markUsed(paths, '2.1.340', time.now() - HOUR);
+  const dead = deadPid();
+  userEntry(paths, '2.1.340', dead, `${dead} 12345`);
+  await installPin(paths, NEW, time.now);
+  assert.ok(existsSync(join(folderOf(paths, '2.1.340'), 'claude')));
+  assert.deepEqual(readdirSync(join(folderOf(paths, '2.1.340'), '.users')), []);
+});
