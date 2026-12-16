@@ -37,9 +37,7 @@ test('the extension uses from pi-ai only values pi 1.2.0 gives extensions, and t
 
 test('the extension calls on `pi` only the methods the load check lists', () => {
   const used = new Set<string>();
-  for (const [f, text] of sources()) {
-    if (f === 'extension.ts' || f === 'idle-compaction.ts') for (const m of text.matchAll(/\bpi\.(\w+)\(/g)) used.add(m[1]!);
-  }
+  for (const [, text] of sources()) for (const m of text.matchAll(/\bpi\.(\w+)\(/g)) used.add(m[1]!);
   assert.deepEqual([...used].sort(), [...PI_METHODS].sort());
 });
 

@@ -105,6 +105,32 @@ test('a pi with every API loads as before: synchronously, the provider, the two 
   assert.ok(registered.includes('registerCommand(claude-login)'));
 });
 
+test('a complete pi gets exactly the registrations the extension made before the check existed, in order', () => {
+  // Every property of this pi is a recording function, so a call to anything the check does not list is seen too.
+  const calls: string[] = [];
+  let handlers = 0;
+  const pi = new Proxy({}, {
+    get: (_target, method) => (...args: unknown[]) => {
+      if (method === 'on') { handlers++; return; }
+      const first = args[0] as { name?: string } | string;
+      calls.push(`${String(method)}(${typeof first === 'string' ? first : first.name ?? ''})`);
+      return [];
+    },
+  });
+  assert.equal(createExtension({ paths: dataPaths(scratch('ppc-check-')), gentleConfigHome: null })(pi as never), undefined);
+  assert.deepEqual(calls, [
+    'registerProvider(Claude (subscription, through Claude Code))',
+    'registerTool(claude_web_search)',
+    'registerTool(claude_web_fetch)',
+    'registerCommand(claude-login)',
+    'registerCommand(claude-logout)',
+    'registerCommand(claude-status)',
+    'registerCommand(claude-settings)',
+    'registerCommand(claude-trace)',
+  ]);
+  assert.equal(handlers, 15); // 7 in extension.ts, 8 in idle-compaction.ts
+});
+
 test('the context members idle compaction calls are listed when a pi lacks them', () => {
   const ctx = { isIdle: () => true, compact: () => {}, getContextUsage: () => undefined, sessionManager: { getBranch: () => [] } };
   assert.deepEqual(missingContextApis(ctx), []);

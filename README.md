@@ -13,7 +13,7 @@ Status: early (0.1.0). Linux x64 and arm64, where Claude Code's pinned binary is
 
 ## Install
 
-Supported: pi 0.99.1 or later. Recommended: the newest pi it was tested with, 1.10.0. Checked to load and run a turn with a tool call on 0.99.1, 1.0.0, 1.0.4, 1.1.0, 1.2.0, 1.3.0, 1.4.0, 1.5.2 and 1.10.0; CI checks 0.99.1, 1.5.2 (the version its types come from) and 1.10.0 on every change (`test/e2e/pi.test.ts`).
+Supported: pi 0.99.1 or later. Recommended: the newest pi it was tested with, 1.10.0. Checked to load and run a turn with a tool call on 0.99.1, 1.0.0, 1.0.4, 1.1.0, 1.2.0, 1.3.0, 1.4.0 and 1.5.2, and on the newest tested pi; CI checks the oldest supported (0.99.1), 1.5.2 (the version its types come from) and the newest tested pi on every change (`test/e2e/pi.test.ts`). The newest tested pi is kept current by a [canary that runs twice a day](#pi-updates).
 
 From a local checkout or a git URL:
 
@@ -219,7 +219,7 @@ This is an unofficial extension, not made or endorsed by Anthropic or by pi's au
 
 ## Claude Code updates
 
-The pin follows Claude Code's `latest` channel, its own default. Every 6 hours the `claude-code-update` workflow looks for a newer release and pins it only when it checks out:
+The pin follows Claude Code's `latest` channel, its own default. Six times a day (every 2 hours from 17:41 to 23:41 UTC, when Claude Code usually publishes, and at 05:41 and 11:41 UTC) the `claude-code-update` workflow looks for a newer release and pins it only when it checks out:
 
 1. Its release manifest carries Anthropic's signature, made with the Claude Code release key kept in this repository (`scripts/claude-code-release-key.asc`, fingerprint `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, as Anthropic's setup docs give it).
 2. Each npm package matches the integrity npm publishes, and the binary inside is the one the signed manifest names.
@@ -230,11 +230,20 @@ Then a GitHub App opens a pull request with the pin (branch `claude-code/<versio
 
 The default `GITHUB_TOKEN` cannot start CI on a pull request it opens, so the workflow uses a GitHub App's installation token (one hour, minted per run):
 
-1. Create a private GitHub App with the repository permissions Contents and Pull requests set to Read and write (nothing else), and install it only on this repository.
+1. Create a private GitHub App with the repository permissions Contents and Pull requests set to Read and write, and install it only on this repository. Nothing else: the [pi updates](#pi-updates) need no extra permission.
 2. Add the App's ID as the repository variable `CLAUDE_CODE_UPDATE_APP_ID` and a private key of the App as the repository secret `CLAUDE_CODE_UPDATE_APP_KEY`.
 3. In the repository settings, allow auto-merge, and add a ruleset on `main` that requires the `ci` checks (every job of `.github/workflows/ci.yml`) and blocks force pushes and deletion.
 
 Without the variable and the secret, or without that ruleset on `main` (the run reads `repos/<repo>/rules/branches/main` and needs a required status checks rule in it, because auto-merge merges at once when `main` requires no checks), a verified pin fails the run with a message saying so, and opens an issue; the workflow never falls back to the default token or to a push to `main`, and never merges without required checks.
+
+## pi updates
+
+pi is chosen by the user and runs the extension in-process, so it is tested, never pinned for you. Twice a day (13:37 and 23:37 UTC; pi publishes about every 6 days) the `pi-update` workflow looks at the `latest` dist-tag of `@earendil-works/pi-coding-agent` on npm and, when it is newer than the newest tested pi, runs the typecheck, the tests and `test/e2e/pi.test.ts` (a real pi that loads the extension and runs a turn with a tool call) with that pi and its `@earendil-works/pi-ai` installed. The job is read-only and has no secret. Run it by hand from the Actions tab to test a given release (`version`: X.Y.Z, never older than the newest tested).
+
+- **It breaks.** The workflow opens one issue per version, labelled `pi-update` ("pi 1.11.0 breaks the extension: typecheck, tests"), and nothing else changes: `main` keeps the newest tested pi it had. A run that could not check (npm, the network) or could not open the pull request opens its own issue the same way.
+- **It passes.** The GitHub App of [Claude Code updates](#claude-code-updates) opens a pull request, branch `pi/<version>`, that moves `newest` in `.github/pi-versions.json` (the file the `pi (oldest)`, `pi (dev)` and `pi (newest)` jobs of CI read their versions from) and the "newest pi it was tested with" version above to it, and turns on auto-merge. CI runs on it (`pi (newest)` on the new pi) and GitHub merges it only when the checks `main` requires pass; its `Closes #n` lines close the open `pi-update` issues. The body says what passed and links the release notes without copying them. The older `pi/*` pull requests are closed and their branches deleted. Nothing pushes to `main`, and like the Claude Code workflow it fails without a required-checks rule on `main`.
+
+It reuses the same App, variable and secret (`CLAUDE_CODE_UPDATE_APP_ID`, `CLAUDE_CODE_UPDATE_APP_KEY`) and needs no extra permission: the pull request changes a data file and the README, never a workflow, so the App holds only Contents and Pull requests (Read and write) and no Workflows permission. A leaked App key therefore cannot rewrite the security workflows. The versions CI tests live in `.github/pi-versions.json` (`oldest` is the peer floor and `dev` the dev dependency of `package.json`, which a test keeps in step).
 
 ## Troubleshooting
 

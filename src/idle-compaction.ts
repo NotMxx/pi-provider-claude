@@ -117,18 +117,20 @@ export function registerIdleCompaction(pi: ExtensionAPI, deps: IdleCompactionDep
     timer = undefined;
   };
 
-  /** Whether idle compaction is on for `ctx`: the setting, a pi with a UI (not a subagent), and a model of this provider. */
+  /** The setting (read once) and the model when idle compaction is on for `ctx`: the setting, a pi with a UI (not a subagent), and a model of this provider. */
   const wanted = (ctx: ExtensionContext) => {
     const setting = deps.settings().idleCompaction ?? '200k';
+    const model = ctx.model;
     // gentle-pi runs its subagents as `pi --mode rpc`, where pi reports a UI; it marks them with GENTLE_PI_AGENTS_CHILD.
-    return setting !== 'off' && ctx.hasUI && process.env.GENTLE_PI_AGENTS_CHILD !== '1' && ctx.model?.provider === PROVIDER_ID;
+    if (setting === 'off' || !ctx.hasUI || process.env.GENTLE_PI_AGENTS_CHILD === '1' || model?.provider !== PROVIDER_ID) return undefined;
+    return { setting, model };
   };
 
   /** Whether an idle compaction applies to `ctx`'s session now, and with what context size and recorded answer. */
   const applies = (ctx: ExtensionContext): { session: string; tokens: number; end: ConversationEnd } | undefined => {
-    const setting = deps.settings().idleCompaction ?? '200k';
-    const model = ctx.model;
-    if (setting === 'off' || !model || !wanted(ctx)) return undefined;
+    const on = wanted(ctx);
+    if (!on) return undefined;
+    const { setting, model } = on;
     const tokens = ctx.getContextUsage()?.tokens;
     if (typeof tokens !== 'number' || tokens < IDLE_COMPACTION_TOKENS[setting]) return undefined;
     const session = ctx.sessionManager.getSessionId();

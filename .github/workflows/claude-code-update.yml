@@ -19,7 +19,10 @@ name: claude-code-update
 
 on:
   schedule:
-    - cron: '23 */6 * * *'
+    # Claude Code publishes about once a day, mostly between 17:00 and 21:00 UTC on weekdays (npm, 2026-10..12): every
+    # 2 hours in that window, every 6 hours otherwise. Odd minutes: GitHub delays or drops runs at the top of the hour.
+    - cron: '41 17,19,21,23 * * *'
+    - cron: '41 5,11 * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -203,5 +206,5 @@ jobs:
           title="Claude Code ${VERSION:-update}: $STAGE"
           body="The claude-code-update workflow did not pin Claude Code ${VERSION:-(unknown version)}: $STAGE. The pin on main is unchanged. Run: $RUN"
           existing=$(gh issue list --label claude-code-update --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
-          # One issue per version and reason; the runs every 6 hours do not add to it.
+          # One issue per version and reason; the scheduled runs do not add to it.
           if [ -z "$existing" ]; then gh issue create --title "$title" --label claude-code-update --body "$body"; fi

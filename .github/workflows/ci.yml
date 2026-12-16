@@ -39,19 +39,18 @@ jobs:
 
   # The extension in a real pi, on the oldest pi it supports, the one its types come from, and the newest it was tested
   # with: it loads, lists its models and runs a turn with a tool call against the fake Claude Code. The checks are named
-  # by role (pi (oldest), pi (dev), pi (newest)) so the required checks on main stay stable when a version changes:
+  # by role (pi (oldest), pi (dev), pi (newest)) so the required checks on main stay stable when a version changes. The
+  # versions live in .github/pi-versions.json, not here, so the pull request pi-update.yml opens to move "newest" edits
+  # a data file and the GitHub App needs no Workflows permission (a leaked key could not rewrite a workflow):
   #   oldest = the peer floor in package.json (peerDependencies, @earendil-works/pi-coding-agent)
   #   dev    = the version in devDependencies, the one the types come from
-  #   newest = the newest pi tested (a later workflow bumps this line automatically: keep it a single line)
+  #   newest = the newest pi tested (scripts/pin-pi.ts rewrites it, with the README's sentence)
   pi:
     name: pi (${{ matrix.role }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { role: oldest, pi: '0.99.1' }
-          - { role: dev, pi: '1.5.2' }
-          - { role: newest, pi: '1.10.0' }
+        role: [oldest, dev, newest]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -62,11 +61,23 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      # The version of this role, from the data file; only X.Y.Z goes on to the install.
+      - id: version
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          version=$(jq -r --arg role "$ROLE" '.[$role] // empty' .github/pi-versions.json)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::.github/pi-versions.json has no release version (X.Y.Z) for $ROLE"
+            exit 1
+          fi
+          echo "pi $ROLE: $version" >> "$GITHUB_STEP_SUMMARY"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       - run: npm ci --no-audit --no-fund
       - env:
-          PI_VERSION: ${{ matrix.pi }}
-        run: npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" "@earendil-works/pi-coding-agent@$PI_VERSION" # zizmor: ignore[adhoc-packages] the matrix pins the exact pi version under test
+          PI_VERSION: ${{ steps.version.outputs.version }}
+        run: npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" "@earendil-works/pi-coding-agent@$PI_VERSION" # zizmor: ignore[adhoc-packages] pi-versions.json pins the exact pi version under test
       - run: PI_CLI="$RUNNER_TEMP/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" node --test test/e2e/pi.test.ts
 
   # What the extension depends on in Claude Code, on the real binary of the pin (test/conformance): the extension's own
