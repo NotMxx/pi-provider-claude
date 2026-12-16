@@ -23,8 +23,8 @@ When pi is older than that, the extension does not load and says so: see [Troubl
 From npm:
 
 ```sh
-pi install npm:pi-provider-claude
-gentle-shell install npm:pi-provider-claude
+pi install npm:pi-provider-claude@next
+gentle-shell install npm:pi-provider-claude@next
 ```
 
 From git, a git URL or a local checkout:

@@ -4,7 +4,7 @@ An extension for [pi](https://github.com/earendil-works/pi) and [Gentle Shell](h
 
 It is for people who pay for a Claude plan and want to use it inside pi, with the prompt cache kept warm across a long conversation.
 
-Status: version 0.1.0. The first stable release (1.0.0) is being prepared, and the npm package is published with it. Until then, install from git.
+Status: release candidate (1.0.0-rc). Linux is ready for daily use. macOS and Windows work is new and still being tested on real machines: version 1.0.0 comes after that. Testers are welcome: [report what you find](https://github.com/NotMxx/pi-provider-claude/issues/new/choose).
 
 ## Requirements
 
@@ -23,8 +23,10 @@ Run the one command for your shell:
 
 | | From npm | From git |
 |---|---|---|
-| pi | `pi install npm:pi-provider-claude` | `pi install git:github.com/NotMxx/pi-provider-claude` |
-| Gentle Shell | `gentle-shell install npm:pi-provider-claude` | `gentle-shell install git:github.com/NotMxx/pi-provider-claude` |
+| pi | `pi install npm:pi-provider-claude@next` | `pi install git:github.com/NotMxx/pi-provider-claude` |
+| Gentle Shell | `gentle-shell install npm:pi-provider-claude@next` | `gentle-shell install git:github.com/NotMxx/pi-provider-claude` |
+
+`@next` is the npm tag of the release candidates.
 
 Install it as a package in Gentle Shell, not with `-e`, so subagents load it too.
 
@@ -61,9 +63,9 @@ Install the pi extension pi-provider-claude for me. Do not change anything until
    version); Linux x64 or arm64 (macOS and Windows are experimental); about 300 MB
    of free disk space.
 2. Show me the one command you will run, and wait for my answer. It is either
-     pi install npm:pi-provider-claude
+     pi install npm:pi-provider-claude@next
    or, for Gentle Shell,
-     gentle-shell install npm:pi-provider-claude
+     gentle-shell install npm:pi-provider-claude@next
 3. After I say yes, run only that command and tell me whether it worked.
 4. Then tell me to start pi (or Gentle Shell) and run /claude-login myself. Do not
    run /claude-login, do not sign in to anything for me, and never ask me for a
