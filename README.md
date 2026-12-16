@@ -313,6 +313,20 @@ pi is chosen by the user and runs the extension in-process, so it is tested, nev
 
 It reuses the same App, variable and secret (`CLAUDE_CODE_UPDATE_APP_ID`, `CLAUDE_CODE_UPDATE_APP_KEY`) and needs no extra permission: the pull request changes a data file, `package.json`, its lock file and the README, never a workflow, so the App holds only Contents and Pull requests (Read and write) and no Workflows permission. A leaked App key therefore cannot rewrite the security workflows. The versions CI tests live in `.github/pi-versions.json` (`oldest` is the peer floor and `dev` the dev dependency of `package.json`, which a test keeps in step).
 
+## Gentle Shell updates
+
+Gentle Shell (the npm package `gentle-pi`) is chosen by the user, like pi, and the extension has workarounds that rely on it: how it reads the plan usage of this extension's usage source and turns a spent window into a model cooldown, which error messages it classifies as a quota (so a subagent falls back instead of retrying), the markers it sets (`PI_PROGRAM_STATUS_APP=gentle-shell` in the pi it starts, `GENTLE_PI_AGENTS_CHILD=1` in its subagents) and where it reads the agent overlay that adds the web tools to `gentle-ai-explore`. `test/gentle-shell` checks them by running this extension's real output (the snapshots of its `UsageTracker`, its billing messages, the overlay it writes) through Gentle Shell's real code. Every assertion says which workaround breaks, and what to change.
+
+- **Where the code comes from.** `GENTLE_SHELL_DIR` names the directory of an installed `gentle-pi`; without it the tests are skipped and say so (`npm test` needs nothing). To run them: `npm install --no-save --ignore-scripts --prefix "$(mktemp -d)" gentle-pi@$(jq -r '.["gentle-pi"]' .github/gentle-shell-version.json)`, then `GENTLE_SHELL_DIR=<that folder>/node_modules/gentle-pi node --test test/gentle-shell/*.test.ts`. Node refuses to strip the types of a `.ts` file under `node_modules`, so `test/gentle-shell/strip-types-hook.mjs` (a module hook) does it for those files. `gentle-pi` is not a `devDependency`: it would pull pi and more into every install.
+- **The pin.** `.github/gentle-shell-version.json` is the version CI tests (the `gentle-shell` job installs it and runs the tests).
+- **Every Monday** (06:23 UTC) the `gentle-shell-update` workflow looks at the `latest` dist-tag of `gentle-pi` on npm. When it is newer than the pin, it runs the tests with it installed (a read-only job with no secret, installing without scripts). Run it by hand from the Actions tab to test a given release (`version`: X.Y.Z, never older than the pin).
+  - **They pass.** The GitHub App of [Claude Code updates](#claude-code-updates) opens one pull request (branch `gentle-shell/update`, replaced by the next release) that moves the pin and turns on auto-merge; CI runs on it and GitHub merges it only when the checks `main` requires pass. Like the other workflows, it fails without a required-checks rule on `main`, and the pull request changes a data file only, so the App needs no extra permission.
+  - **They fail.** One issue, labelled `gentle-shell-update` and titled "Gentle Shell breaks a workaround of the extension", lists the failing assertions of the newest release (its body is replaced by each run, never duplicated). The pin does not move.
+- **Issues Gentle Shell has to fix.** The same run reads the Gentle Shell issues the extension waits on, and opens one issue here (label `gentle-shell-upstream`, once for each, titled "Gentle Shell #n is closed: ...") when one is closed, naming the workaround that can then go:
+  - [#3954](https://github.com/Gentleman-Programming/gentle-shell/issues/3954): the pending note is shown instead of `undefined`, so the pending snapshot no longer needs its workaround.
+  - [#3955](https://github.com/Gentleman-Programming/gentle-shell/issues/3955): a reached window can be reported as `limitReached` with its reset, and the `claude` limit need not always be present, so "100% with its reset" and the always-present empty `claude` limit can go.
+  - [#3933](https://github.com/Gentleman-Programming/gentle-shell/issues/3933) and [#3952](https://github.com/Gentleman-Programming/gentle-shell/issues/3952): informational, nothing is removed by them alone.
+
 ## Troubleshooting
 
 ### "pi-provider-claude needs a newer pi and was not loaded"
@@ -328,6 +342,8 @@ A pi that has these APIs but lacks a later one used by [idle compaction](#idle-c
 ## Tests
 
 `npm test` runs the tests against fake Claude Code binaries and a fake npm registry. Nothing signs in or downloads the real binary. `npm run typecheck` checks the types.
+
+`GENTLE_SHELL_DIR=<an installed gentle-pi> node --test test/gentle-shell/*.test.ts` runs the [contract tests with Gentle Shell](#gentle-shell-updates) (skipped without it; CI runs them in the `gentle-shell` job).
 
 CI also lints the workflows themselves (the `lint` job: actionlint and zizmor, with every action pinned by SHA), and Dependabot proposes one weekly pull request that updates those pins.
 

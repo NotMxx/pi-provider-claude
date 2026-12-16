@@ -106,6 +106,42 @@ jobs:
           key: claude-code-${{ runner.arch }}-${{ hashFiles('src/binary.ts', 'src/env.ts') }}
       - run: PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE="$RUNNER_TEMP/claude-code" npm run conformance
 
+  # What the extension's workarounds rely on in Gentle Shell (the npm package gentle-pi): test/gentle-shell runs this extension's
+  # real usage snapshots, billing messages and agent overlay through the real code of the version pinned in
+  # .github/gentle-shell-version.json (scripts/pin-gentle-shell.ts moves it; gentle-shell-update.yml runs the same tests against
+  # the latest release every week). Not a devDependency, which would add pi and more to every install: it is installed here, outside
+  # the repository, without running its scripts. Nothing signs in and nothing is a secret.
+  gentle-shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # The pinned version, from the data file; only X.Y.Z goes on to the install.
+      - id: version
+        run: |
+          version=$(jq -r '.["gentle-pi"] // empty' .github/gentle-shell-version.json)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::.github/gentle-shell-version.json has no release version (X.Y.Z) for gentle-pi"
+            exit 1
+          fi
+          echo "gentle-pi: $version" >> "$GITHUB_STEP_SUMMARY"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
+      - run: npm ci --no-audit --no-fund
+      - env:
+          GENTLE_SHELL_VERSION: ${{ steps.version.outputs.version }}
+        run: npm install --no-save --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/gentle-shell" "gentle-pi@$GENTLE_SHELL_VERSION" # zizmor: ignore[adhoc-packages] gentle-shell-version.json pins the exact gentle-pi version under test
+      # GENTLE_SHELL_VERSION makes the run fail when the version installed is not the one the file pins.
+      - env:
+          GENTLE_SHELL_VERSION: ${{ steps.version.outputs.version }}
+        run: GENTLE_SHELL_DIR="$RUNNER_TEMP/gentle-shell/node_modules/gentle-pi" node --test test/gentle-shell/*.test.ts
+
   # The workflows themselves: actionlint (checks syntax, expressions and the shell in run: steps) and zizmor (security
   # audit: unpinned actions, template injection, excess permissions, credential persistence). Both fail the run on a
   # finding; nothing is uploaded and the job can only read the repository.

@@ -1,0 +1,347 @@
+# The weekly check of Gentle Shell (the npm package gentle-pi). The extension has workarounds that rely on how Gentle Shell reads its
+# usage, classifies errors, sets its markers and reads agent overlays; test/gentle-shell runs this extension's real output through
+# Gentle Shell's real code to prove they still hold. ci.yml runs those tests against the version pinned in
+# .github/gentle-shell-version.json; this workflow runs them against the latest release (the `latest` dist-tag of gentle-pi). Every
+# decision lives in scripts/pin-gentle-shell.ts (tested in test/pin-gentle-shell.test.ts); this file only moves data around.
+#  - Newer and the tests pass: the same GitHub App as pi-update.yml (CLAUDE_CODE_UPDATE_APP_ID / CLAUDE_CODE_UPDATE_APP_KEY) pushes
+#    the branch gentle-shell/update, opens the PR (or updates the open one) that moves the pin, and turns on auto-merge; CI runs on
+#    it and GitHub merges it only once the checks main requires pass. Before any push the run checks that main has such a rule.
+#  - Newer and the tests fail: one issue (label gentle-shell-update), updated and never duplicated, names the failing assertions;
+#    each says which workaround breaks. The pin does not move.
+#  - Every run also reads the Gentle Shell issues the extension waits on (#3933, #3952, #3954, #3955) and, for each one that is
+#    closed, opens one issue here (label gentle-shell-upstream, once per issue, even after it is closed) naming the workaround it
+#    makes removable.
+# The pull request edits a data file, never a workflow: the App's token holds only Contents and Pull requests write (no `Workflows`).
+# The jobs that run the new gentle-pi's code (contract) hold a read-only token and no secret; the App token exists only after they
+# passed, and is passed through env, never into a script. Nothing is ever pushed to main, and the default token never pushes. See
+# "Gentle Shell updates" in the README.
+name: gentle-shell-update
+
+on:
+  schedule:
+    # Gentle Shell releases often; a week is a calm pace for a pull request. An odd minute: GitHub delays or drops runs at the top
+    # of the hour.
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'A gentle-pi release (X.Y.Z), or latest (default). Never older than the pinned version.'
+        required: false
+        default: latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gentle-shell-update
+  cancel-in-progress: false
+
+jobs:
+  # What there is to test: { from, to, changed }. It writes nothing that outlives the job (the rewrite is on the runner's scratch
+  # checkout, only to learn whether there is a newer gentle-pi).
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.resolve.outputs.changed }}
+      from: ${{ steps.resolve.outputs.from }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: resolve
+        env:
+          WANTED: ${{ inputs.version || 'latest' }}
+        run: |
+          if ! result=$(node scripts/pin-gentle-shell.ts pin "$WANTED"); then
+            echo "::error::$(node -p "JSON.parse(process.argv[1]).message" "$result" 2>/dev/null || echo 'scripts/pin-gentle-shell.ts failed')"
+            exit 1
+          fi
+          echo "$result"
+          changed=$(node -p "JSON.parse(process.argv[1]).changed" "$result")
+          from=$(node -p "JSON.parse(process.argv[1]).from" "$result")
+          version=$(node -p "JSON.parse(process.argv[1]).to" "$result")
+          # The script only prints releases (X.Y.Z); anything else must not travel on as a version.
+          case "$from $version" in [0-9]*.[0-9]*.[0-9]*\ [0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Unexpected versions: $from $version"; exit 1 ;; esac
+          { echo "changed=$changed"; echo "from=$from"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+          if [ "$changed" = true ]; then
+            echo "gentle-pi $from → $version: a newer Gentle Shell than the pin, to be tested." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Nothing to test: gentle-pi $version is not newer than the pin ($from)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # The contract tests against the new gentle-pi. No secret, read-only token: the new gentle-pi is third-party code, and is installed
+  # without its scripts. A failure of the install is a run that could not check; a failed assertion is a break, and the report output
+  # (the issue's title and body from the script, base64 of JSON, so it is one safe line) says which.
+  contract:
+    needs: resolve
+    if: needs.resolve.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      report: ${{ steps.verdict.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
+      - run: npm ci --no-audit --no-fund
+      - id: install
+        env:
+          GENTLE_SHELL_VERSION: ${{ needs.resolve.outputs.version }}
+        run: npm install --no-save --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/gentle-shell" "gentle-pi@$GENTLE_SHELL_VERSION" # zizmor: ignore[adhoc-packages] the exact gentle-pi version under test
+      # TAP, so the script can name the failing assertions; the output is also shown in the log.
+      - id: tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          GENTLE_SHELL_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          status=0
+          GENTLE_SHELL_DIR="$RUNNER_TEMP/gentle-shell/node_modules/gentle-pi" node --test --test-reporter=tap test/gentle-shell/*.test.ts > "$RUNNER_TEMP/tap.txt" || status=$?
+          cat "$RUNNER_TEMP/tap.txt"
+          exit "$status"
+      # Also a gate on its own: tests that were all skipped, or output that stops short, are not a pass.
+      - id: verdict
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if ! result=$(node scripts/pin-gentle-shell.ts verdict "$RUNNER_TEMP/tap.txt" --version "$VERSION" --run "$RUN"); then
+            echo "::error::scripts/pin-gentle-shell.ts could not read the test output"
+            exit 1
+          fi
+          if [ "$(node -p "JSON.parse(process.argv[1]).ok" "$result")" != true ]; then
+            echo "report=$(node -p "Buffer.from(JSON.stringify(JSON.parse(process.argv[1]).report)).toString('base64')" "$result")" >> "$GITHUB_OUTPUT"
+            echo "::error::The contract tests do not pass against gentle-pi $VERSION"
+            exit 1
+          fi
+
+  # The tested gentle-pi lands as the pin, through a pull request. The App is what lets ci.yml run on the PR; without its
+  # credentials the run fails here and the report job opens the issue.
+  pr:
+    needs: [resolve, contract]
+    if: needs.resolve.outputs.changed == 'true' && needs.contract.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Read only: the numbers of the open gentle-shell-update issues, which the PR closes when it merges.
+      issues: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if closes=$(gh issue list --label gentle-shell-update --state open --limit 100 --json number --jq '[.[].number] | join(",")'); then
+            echo "closes=$closes" >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Could not list the open gentle-shell-update issues; the PR will not close them.'
+          fi
+      # The tested version itself, not `latest` again: a gentle-pi released since the tests ran has not been tested.
+      - id: pin
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          if ! result=$(node scripts/pin-gentle-shell.ts pin "$VERSION"); then
+            echo "::error::Could not write gentle-pi $VERSION as the pin"
+            exit 1
+          fi
+          echo "$result"
+          if [ "$(node -p "JSON.parse(process.argv[1]).changed" "$result")" != true ]; then
+            echo "::notice::gentle-pi $VERSION is already the pin on main; nothing to land."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          APP_ID: ${{ vars.CLAUDE_CODE_UPDATE_APP_ID }}
+          APP_KEY: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
+        run: |
+          if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
+            echo "::error::The contract tests passed but the change cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of the README's Claude Code updates section; it needs no extra permission for Gentle Shell updates). The workflow never pushes to main or uses the default token for this."
+            exit 1
+          fi
+      # The pull request body is written by the script from the versions it validated (X.Y.Z) and the issue numbers (digits only).
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          FROM: ${{ needs.resolve.outputs.from }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          CLOSES: ${{ steps.issues.outputs.closes }}
+        run: node scripts/pin-gentle-shell.ts pr-body --from "$FROM" --version "$VERSION" --closes "$CLOSES" > "$RUNNER_TEMP/pr-body.md"
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c gentle-shell/update
+          git commit -am "ci: test gentle-pi $VERSION in the Gentle Shell contract tests" -m "Moved by the gentle-shell-update workflow after test/gentle-shell passed against gentle-pi $VERSION."
+      - if: steps.pin.outputs.changed == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.CLAUDE_CODE_UPDATE_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      # Fail closed: `gh pr merge --auto` merges at once when main requires no checks, so the change could land before ci.yml ran if
+      # the ruleset is missing. Nothing is pushed, opened or merged unless main has a required_status_checks rule.
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! required=$(gh api "repos/$GH_REPO/rules/branches/main" --jq '[.[] | select(.type == "required_status_checks" and ((.parameters.required_status_checks // []) | length > 0))] | length'); then
+            echo "::error::Could not read the rules of branch main, so the change is not opened: it must not merge without required checks."
+            exit 1
+          fi
+          if [ "${required:-0}" -lt 1 ]; then
+            echo "::error::Branch main has no required status checks rule: the change is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in the README's Claude Code updates section."
+            exit 1
+          fi
+      # One branch for every update: a retry or a newer release replaces it, and its open PR only gets the new description, so two
+      # releases in a row never leave two pull requests that conflict on the one line they change.
+      - if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          branch="gentle-shell/update"
+          # The token reaches git through its environment (not the command line or the remote URL), and stays masked.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$SERVER/.extraheader" GIT_CONFIG_VALUE_0="Authorization: basic $auth"
+          # Only this branch is ever pushed, never main.
+          git push --force origin "refs/heads/$branch:refs/heads/$branch"
+          title="ci: test gentle-pi $VERSION in the Gentle Shell contract tests"
+          number=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
+          # Merges itself, with a merge commit, once the checks main requires pass on the PR.
+          gh pr merge "$branch" --auto --merge
+          echo "gentle-pi $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
+
+  # The Gentle Shell issues the extension waits on. Independent of the rest: it needs no new release, only GitHub. One issue here per
+  # closed one (label gentle-shell-upstream), found by its fixed title among the open and the closed, so closing ours does not bring
+  # it back. Nothing of the Gentle Shell issues is copied: the script writes the text.
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! reports=$(node scripts/pin-gentle-shell.ts upstream); then
+            echo "::error::Could not read the tracked Gentle Shell issues"
+            exit 1
+          fi
+          echo "$reports" | jq -r '.[] | "Gentle Shell #\(.number) is closed"'
+          gh label create gentle-shell-upstream --color 5319E7 --description 'A Gentle Shell issue this extension waits on was closed' 2>/dev/null || true
+          existing=$(gh issue list --label gentle-shell-upstream --state all --limit 200 --json title)
+          while read -r report; do
+            [ -n "$report" ] || continue
+            title=$(jq -r '.title' <<< "$report")
+            if jq -e --arg title "$title" 'any(.[]; .title == $title)' <<< "$existing" > /dev/null; then
+              echo "::notice::Already opened: $title"
+              continue
+            fi
+            jq -r '.body' <<< "$report" > "$RUNNER_TEMP/body.md"
+            gh issue create --title "$title" --label gentle-shell-upstream --body-file "$RUNNER_TEMP/body.md"
+          done < <(jq -c '.[]' <<< "$reports")
+
+  # One issue per reason (label gentle-shell-update); the scheduled runs do not add to it. A break is updated with the latest failing
+  # assertions (its title is fixed), the others are found by their title. The pull request that lands a passing release closes
+  # whatever is open here.
+  report:
+    needs: [resolve, contract, pr, upstream]
+    if: always() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          REPORT: ${{ needs.contract.outputs.report }}
+          RESOLVE: ${{ needs.resolve.result }}
+          CONTRACT: ${{ needs.contract.result }}
+          PR: ${{ needs.pr.result }}
+          UPSTREAM: ${{ needs.upstream.result }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # The version is only known once resolve succeeded, and only X.Y.Z goes into a title.
+          case "$VERSION" in [0-9]*.[0-9]*.[0-9]*) ;; *) VERSION="" ;; esac
+          gh label create gentle-shell-update --color 1D76DB --description 'A Gentle Shell release the update workflow could not test or land, or a break' 2>/dev/null || true
+          if ! open=$(gh issue list --label gentle-shell-update --state open --limit 100 --json number,title); then
+            echo "::error::Could not list the open gentle-shell-update issues."
+            exit 1
+          fi
+          # file TITLE BODY [update]: opens the issue, or (with update) replaces the body of the open one with that title.
+          file() {
+            number=$(jq -r --arg title "$1" '[.[] | select(.title == $title)][0].number // empty' <<< "$open")
+            if [ -z "$number" ]; then
+              gh issue create --title "$1" --label gentle-shell-update --body "$2"
+            elif [ "${3:-}" = update ]; then
+              gh issue edit "$number" --body "$2"
+            fi
+          }
+          if [ "$RESOLVE" = failure ]; then
+            file "Gentle Shell update: it could not be checked (network or setup)" "The gentle-shell-update workflow could not find out whether there is a newer Gentle Shell than the pin. The pin is unchanged. Run: $RUN"
+          elif [ "$CONTRACT" = failure ] && [ -n "$REPORT" ]; then
+            # The title and body come from scripts/pin-gentle-shell.ts (bounded, with no control characters and no backtick).
+            title=$(base64 -d <<< "$REPORT" | jq -r '.title')
+            body=$(base64 -d <<< "$REPORT" | jq -r '.body')
+            file "$title" "$body" update
+          elif [ "$CONTRACT" = failure ]; then
+            file "Gentle Shell $VERSION could not be checked (network or setup)" "The gentle-shell-update workflow could not run the contract tests against gentle-pi $VERSION. The pin is unchanged. Run: $RUN"
+          elif [ "$PR" = failure ]; then
+            file "Gentle Shell $VERSION could not be opened as a pull request (the GitHub App credentials, or GitHub)" "The contract tests passed against gentle-pi $VERSION, but it could not be opened as a pull request (the GitHub App credentials, or GitHub). The pin is unchanged. Run: $RUN"
+          fi
+          if [ "$UPSTREAM" = failure ]; then
+            file "Gentle Shell update: its tracked issues could not be read (network or GitHub)" "The gentle-shell-update workflow could not read the Gentle Shell issues it waits on (#3933, #3952, #3954, #3955). Run: $RUN"
+          fi
