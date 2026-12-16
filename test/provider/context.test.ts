@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { CONTEXT_TTL_MS, inspectTranscript, keepContext, keepTranscript, keptContext, markOf, notesOf, pruneContext, restoreTranscript, touchContext } from '../../src/provider/context.ts';
 import { sessionFile, toAnthropic } from '../../src/provider/history.ts';
+import { assertMode } from '../fixtures/platform.ts';
 
 const roots: string[] = [];
 after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -45,7 +46,7 @@ test('kept notes are used for the conversation they follow while it goes on, and
   const now = noon.getTime();
   keepContext(d, 'k', 'm', false, ['a'], [note('date', 'x')], now);
   touchContext(d, 'k', now);
-  assert.equal(statSync(readdirSync(d).map((n) => join(d, n))[0]!).mode & 0o777, 0o600, 'the notes name the account: only the owner reads them');
+  assertMode(readdirSync(d).map((n) => join(d, n))[0]!, 0o600, 'the notes name the account: only the owner reads them');
   assert.deepEqual(keptContext(d, 'k', 'm', false, conversation, now), { messages: 1, entries: [note('date', 'x')] });
   assert.equal(keptContext(d, 'other', 'm', false, conversation, now), undefined, 'another conversation');
   assert.equal(keptContext(d, 'k', 'another model', false, conversation, now), undefined, 'they name the model that answered');
@@ -94,7 +95,7 @@ test('a transcript is restored where Claude Code finds it; what cannot be restor
   keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
   assert.equal(restoreTranscript(root, 'k', config, saved), undefined);
   assert.equal(readFileSync(join(config, 'projects', '-work', `${SESSION}.jsonl`), 'utf8'), `{"uuid":"${ENTRY}"}\n`);
-  assert.equal(statSync(join(config, 'projects', '-work', `${SESSION}.jsonl`)).mode & 0o777, 0o600);
+  assertMode(join(config, 'projects', '-work', `${SESSION}.jsonl`), 0o600);
   // The transcript went away after it was inspected: nothing saved.
   for (const name of readdirSync(root)) if (name.endsWith('.jsonl')) rmSync(join(root, name));
   assert.equal(restoreTranscript(root, 'k', config, saved), 'none-saved');

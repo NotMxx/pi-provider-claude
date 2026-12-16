@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { billedToExtraUsage, classifiedMessage, EXTRA_USAGE_REJECTION, limitMessage, type RateLimitInfo } from '../billing.ts';
 import type { Usage } from '@earendil-works/pi-ai';
 import { claudeEnv, type DataPaths } from '../env.ts';
+import { killTree } from '../process-tree.ts';
 import { hideAccountEmail } from '../privacy.ts';
 
 export interface ClaudeRun {
@@ -76,7 +77,11 @@ export function toUsage(u: ResultUsage): Usage {
  * a conversation's process does; on, it is left for the conversations that keep Claude Code's context. `onRateLimit` is
  * given every rate-limit report of a run (the plan's usage windows; see usage.ts).
  */
-export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false, onRateLimit?: (info: RateLimitInfo, model?: string) => void): RunClaude {
+export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false, onRateLimit?: (info: RateLimitInfo, model?: string) => void,
+  system: { platform?: string; spawn?: typeof spawn } = {}): RunClaude {
+  const platform = system.platform ?? process.platform;
+  const start = system.spawn ?? spawn;
+  const windows = platform === 'win32';
   return async (run) => {
     let file: string;
     try {
@@ -88,7 +93,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--tools', tools, ...(tools ? ['--allowedTools', tools] : []),
       '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--no-chrome',
       '--model', run.model, '--system-prompt', run.system];
-    const env = claudeEnv(paths);
+    const env = claudeEnv(paths, {}, process.env, platform);
     if (!claudeCodeContext()) hideAccountEmail(paths.configDir);
     await mkdir(paths.tmpDir, { recursive: true, mode: 0o700 });
     const cwd = await mkdtemp(join(paths.tmpDir, 'web-')); // mode 0700
@@ -96,8 +101,10 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
     let stderr = '';
     try {
       await new Promise<void>((resolve, reject) => {
-        // Its own process group, so a stop also ends anything Claude Code started.
-        const child = spawn(file, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+        // Its own process group, so a stop also ends anything Claude Code started. Not on Windows, where a detached console program
+        // opens a window of its own and there are no groups to signal: there `killTree` ends the tree. `windowsHide` keeps it from
+        // having a window either way.
+        const child = start(file, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(windows ? {} : { detached: true }) });
         let pending = '';
         let size = 0;
         let settled = false;
@@ -108,7 +115,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
           settled = true;
           clearTimeout(timer);
           run.signal?.removeEventListener('abort', onAbort);
-          try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* already gone, or never started */ }
+          killTree(child, { group: !windows, platform, spawn: start });
           if (error) reject(error); else resolve();
         };
         // A stop settles at once: a helper holding the pipes open must not keep the run waiting.
@@ -171,7 +178,8 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
       if (run.requireTool && !used.includes(run.requireTool)) throw new ClaudeRunError('failed', `Claude Code answered without using ${run.requireTool}`);
       return result.result;
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      // A moment's retry: on Windows a folder is busy while the process that was in it is still ending.
+      await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   };
 }

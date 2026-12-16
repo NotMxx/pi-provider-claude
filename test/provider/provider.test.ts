@@ -7,7 +7,8 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, mock, test as nodeTest } from 'node:test';
+import { after, mock } from 'node:test';
+import { scriptTest as nodeTest } from '../fixtures/platform.ts';
 import { isRetryableAssistantError, normalizeContext, renderSystemMessageUpdate, type AssistantMessageEvent, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID } from '../../src/env.ts';
 import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';

@@ -2,12 +2,17 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock } from 'node:test';
+import { POSIX_ONLY, scriptTest as test } from './fixtures/platform.ts';
+import { test as nodeTest } from 'node:test';
 import { spawnSync } from 'node:child_process';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import * as lib from '../src/binary.ts';
-import { binaryPath, DownloadDeclined, claudePlatform, ensureBinary, installedBinary, newerVersion, PinReplaced, PINNED, previousBinary, replacedMessage } from '../src/binary.ts';
+import { PLATFORMS } from '../scripts/pin-claude-code.ts';
+import { binaryName, binaryPath, DownloadDeclined, claudePlatform, ensureBinary, experimentalNote, startTimeOf, installedBinary, newerVersion, PinReplaced, PINNED, previousBinary, replacedMessage } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths } from '../src/env.ts';
-import { fakeClaudeSource, fakePackage, tar } from './fixtures/tarball.ts';
+import { fakeClaudeSource, fakePackage, fakeWindowsSource, tar } from './fixtures/tarball.ts';
 import { gzipSync } from 'node:zlib';
 import { scratch as tempDir } from './fixtures/scratch.ts';
 
@@ -32,23 +37,65 @@ const pinned = (integrity: string) => ({ 'linux-x64': { integrity } });
 
 // The values themselves are checked where they matter: `npm run conformance` downloads the pin and checks it against
 // them, and the pin script (scripts/pin-claude-code.ts) writes them from Anthropic's signed manifest.
-test('PINNED holds an npm integrity and the sizes of both Linux packages of the pinned Claude Code', () => {
+nodeTest('PINNED holds an npm integrity and the sizes of every platform package of the pinned Claude Code: Linux, macOS and Windows', () => {
   assert.match(CLAUDE_CODE_VERSION, /^\d+\.\d+\.\d+$/);
-  assert.deepEqual(Object.keys(PINNED).sort(), ['linux-arm64', 'linux-x64']);
+  assert.deepEqual(Object.keys(PINNED).sort(), [...PLATFORMS].sort(), 'the platforms the pin script pins');
   for (const pin of Object.values(PINNED)) {
     assert.match(pin.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/);
     assert.ok(Number.isSafeInteger(pin.bytes) && pin.bytes! > 0 && Number.isSafeInteger(pin.unpacked) && pin.unpacked! > pin.bytes!);
   }
 });
 
-test('claudePlatform names x64 and arm64 Linux and refuses anything else', () => {
+nodeTest('claudePlatform names x64 and arm64 Linux, macOS and Windows, and refuses anything else', () => {
   assert.equal(claudePlatform('linux', 'x64', false), 'linux-x64');
   assert.equal(claudePlatform('linux', 'arm64', false), 'linux-arm64');
-  assert.throws(() => claudePlatform('darwin', 'arm64', false), /darwin-arm64.*linux-x64, linux-arm64/);
+  assert.equal(claudePlatform('darwin', 'arm64', false), 'darwin-arm64');
+  assert.equal(claudePlatform('darwin', 'x64', false), 'darwin-x64');
+  assert.equal(claudePlatform('win32', 'x64', false), 'win32-x64');
+  assert.equal(claudePlatform('win32', 'arm64', false), 'win32-arm64');
   assert.throws(() => claudePlatform('linux', 'x64', true), /musl.*linux-x64, linux-arm64/);
 });
 
-test('binaryPath is the pinned version folder under binDir', () => {
+nodeTest('claudePlatform refuses what has no package (musl, 32-bit, other systems) with a clear error naming what is supported', () => {
+  const supported = /this extension supports linux-x64, linux-arm64, darwin-arm64, darwin-x64, win32-x64, win32-arm64$/;
+  assert.throws(() => claudePlatform('linux', 'arm64', true), (e: Error) => /^Claude Code is not available for linux-arm64-musl; /.test(e.message) && supported.test(e.message));
+  assert.throws(() => claudePlatform('win32', 'ia32', false), (e: Error) => /not available for win32-ia32;/.test(e.message) && supported.test(e.message));
+  assert.throws(() => claudePlatform('freebsd', 'x64', false), (e: Error) => /not available for freebsd-x64;/.test(e.message) && supported.test(e.message));
+  assert.throws(() => claudePlatform('darwin', 'x64', true), /darwin-x64-musl/, 'musl names a Linux libc: it never counts for macOS');
+});
+
+nodeTest('macOS and Windows are one short line of "experimental" where install is reported; Linux says nothing', () => {
+  assert.equal(experimentalNote('linux-x64'), undefined);
+  assert.equal(experimentalNote('linux-arm64'), undefined);
+  assert.equal(experimentalNote('darwin-arm64'), 'macOS support is experimental (Linux is the stable platform): please report problems.');
+  assert.equal(experimentalNote('darwin'), experimentalNote('darwin-x64'), 'a Node platform names it too');
+  assert.equal(experimentalNote('win32-x64'), 'Windows support is experimental (Linux is the stable platform): please report problems.');
+  for (const platform of ['darwin-arm64', 'win32-arm64']) assert.ok(!experimentalNote(platform)!.includes('\n') && experimentalNote(platform)!.length < 100);
+});
+
+test('ensureBinary says a platform is experimental before it asks for the download, once, and only for macOS and Windows', async () => {
+  for (const [platform, note] of [['darwin-arm64', 'macOS support is experimental (Linux is the stable platform): please report problems.'], ['win32-arm64', 'Windows support is experimental (Linux is the stable platform): please report problems.'], ['linux-x64', undefined]] as const) {
+    const paths = scratch();
+    const pkg = fakePackage({ platform });
+    const said: string[] = [];
+    const asked: string[] = [];
+    await ensureBinary(paths, { fetch: stubFetch(pkg.tgz).fetch, platform, pinned: { [platform]: { integrity: pkg.integrity } }, say: (t) => said.push(t), confirm: async (q) => { asked.push(said.join('|')); return true; } });
+    assert.deepEqual(said, [...(note ? [note] : []), `Downloading Claude Code ${CLAUDE_CODE_VERSION} (${platform})…`, `Claude Code ${CLAUDE_CODE_VERSION} is ready.`], platform);
+    assert.deepEqual(asked, [note ?? ''], 'the line is out before the question');
+  }
+});
+
+nodeTest('the binary is claude.exe on Windows and claude elsewhere', () => {
+  const paths = dataPaths('/data');
+  assert.equal(binaryName('win32'), 'claude.exe');
+  assert.equal(binaryName('win32-arm64'), 'claude.exe');
+  for (const platform of ['linux', 'linux-x64', 'darwin', 'darwin-arm64']) assert.equal(binaryName(platform), 'claude');
+  assert.equal(binaryName(), process.platform === 'win32' ? 'claude.exe' : 'claude');
+  assert.equal(binaryPath(paths, CLAUDE_CODE_VERSION, 'win32-x64'), join('/data', 'bin', CLAUDE_CODE_VERSION, 'claude.exe'));
+  assert.equal(binaryPath(paths, CLAUDE_CODE_VERSION, 'darwin-arm64'), join('/data', 'bin', CLAUDE_CODE_VERSION, 'claude'));
+});
+
+test('binaryPath is the pinned version folder under binDir', { skip: POSIX_ONLY }, () => {
   const paths = dataPaths('/data');
   assert.equal(binaryPath(paths), `/data/bin/${CLAUDE_CODE_VERSION}/claude`);
 });
@@ -1099,4 +1146,175 @@ test('S2 trace: a callback that throws never changes what the binary functions d
   const throwing = () => { throw new Error('observer broke'); };
   assert.equal(await installedBinary(paths, { version: OLD, note: throwing }), join(folderOf(paths, OLD), 'claude'));
   await lib.withBinaryLock(paths, async () => {}, { note: throwing });
+});
+
+// --- macOS and Windows (experimental) ---
+
+/** Installs the fake as the pin of `platform` from a stub registry, as `ensureBinary` would on that system. */
+async function installOn(paths: ReturnType<typeof scratch>, platform: string, extra: Partial<Parameters<typeof ensureBinary>[1]> = {}) {
+  const pkg = fakePackage({ platform });
+  return ensureBinary(paths, { fetch: stubFetch(pkg.tgz).fetch, platform, pinned: { [platform]: { integrity: pkg.integrity } }, ...extra });
+}
+
+test('on Windows the package\'s claude.exe is installed as claude.exe, found again by every lookup, and recorded as in use', async () => {
+  const paths = scratch();
+  const pkg = fakePackage({ platform: 'win32-x64' });
+  const { fetch, urls } = stubFetch(pkg.tgz);
+  const bin = await ensureBinary(paths, { fetch, platform: 'win32-x64', pinned: { 'win32-x64': { integrity: pkg.integrity } } });
+  assert.equal(bin, join(paths.binDir, CLAUDE_CODE_VERSION, 'claude.exe'));
+  assert.deepEqual(urls, [`https://registry.npmjs.org/@anthropic-ai/claude-code-win32-x64/-/claude-code-win32-x64-${CLAUDE_CODE_VERSION}.tgz`]);
+  assert.deepEqual(readdirSync(join(paths.binDir, CLAUDE_CODE_VERSION)).sort(), ['.last-used', '.users', 'claude.exe']);
+  assert.equal(await installedBinary(paths, { platform: 'win32-x64' }), bin);
+  assert.equal(await installedBinary(paths), undefined, 'a lookup for this system\'s own binary name does not find it (Linux here)');
+  place(paths, '2.1.300');
+  rmSync(join(paths.binDir, '2.1.300', 'claude'));
+  writeFileSync(join(paths.binDir, '2.1.300', 'claude.exe'), fakeWindowsSource('2.1.300'), { mode: 0o700 });
+  assert.equal(await previousBinary(paths, { platform: 'win32-x64' }), join(paths.binDir, '2.1.300', 'claude.exe'));
+  rmSync(join(paths.binDir, '2.1.300'), { recursive: true });
+  place(paths, '2.1.999');
+  rmSync(join(paths.binDir, '2.1.999', 'claude'));
+  writeFileSync(join(paths.binDir, '2.1.999', 'claude.exe'), fakeWindowsSource('2.1.999'), { mode: 0o700 });
+  assert.equal(await newerVersion(paths, { platform: 'win32-x64' }), '2.1.999');
+});
+
+test('on macOS the package\'s claude is installed as claude, as on Linux', async () => {
+  const paths = scratch();
+  assert.equal(await installOn(paths, 'darwin-arm64'), join(paths.binDir, CLAUDE_CODE_VERSION, 'claude'));
+  assert.equal(await installedBinary(paths, { platform: 'darwin-arm64' }), join(paths.binDir, CLAUDE_CODE_VERSION, 'claude'));
+});
+
+test('a Windows package that holds only package/claude (the other system\'s name) is refused, and nothing is left behind', async () => {
+  const paths = scratch();
+  const pkg = fakePackage();
+  await refuses(paths, { fetch: stubFetch(pkg.tgz).fetch, platform: 'win32-x64', pinned: { 'win32-x64': { integrity: pkg.integrity } } }, /no package\/claude\.exe/);
+});
+
+/** Windows will not rename a file over a binary that is running: `rename` onto an existing file fails with EPERM, as there. */
+function windowsRename() {
+  const original = fsp.rename;
+  const calls: [string, string][] = [];
+  mock.method(fsp, 'rename', async (from: string, to: string) => {
+    calls.push([from, to]);
+    if (existsSync(to) && !statSync(to).isDirectory()) throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    return original(from, to);
+  });
+  syncBuiltinESMExports();
+  return { calls, restore: () => { mock.restoreAll(); syncBuiltinESMExports(); } };
+}
+
+test('on Windows a binary that is running is replaced by moving it aside first, and the displaced file is removed (or left for the next install)', async () => {
+  const paths = scratch();
+  const folder = join(paths.binDir, CLAUDE_CODE_VERSION);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, 'claude.exe'), fakeWindowsSource('2.1.1'), { mode: 0o700 });
+  // A displaced file an earlier install could not remove (it was running then).
+  writeFileSync(join(folder, 'claude.exe.old-1-dead'), 'left');
+  const windows = windowsRename();
+  try {
+    const bin = await installOn(paths, 'win32-x64');
+    assert.equal(bin, join(folder, 'claude.exe'));
+    assert.equal(await lib.reportedVersion(bin, paths), CLAUDE_CODE_VERSION, 'the new binary is in place');
+    assert.match(windows.calls[0]![0], /\.claude-\d+-[0-9a-f]+\.exe$/, 'a downloaded file Windows can run is named for it: .exe');
+    assert.deepEqual(readdirSync(folder).sort(), ['.last-used', '.users', 'claude.exe'], 'the displaced files are gone');
+    // The same install on a system that does not move aside is the failure Windows would give.
+    const other = scratch();
+    mkdirSync(join(other.binDir, CLAUDE_CODE_VERSION), { recursive: true });
+    writeFileSync(join(other.binDir, CLAUDE_CODE_VERSION, 'claude'), fakeClaudeSource('2.1.1'), { mode: 0o700 });
+    await assert.rejects(installOn(other, 'linux-x64'), /operation not permitted/);
+  } finally {
+    windows.restore();
+  }
+});
+
+test('on Windows, a displaced binary that is still running and cannot be removed does not fail the install', async () => {
+  const paths = scratch();
+  const folder = join(paths.binDir, CLAUDE_CODE_VERSION);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, 'claude.exe'), fakeWindowsSource('2.1.1'), { mode: 0o700 });
+  const windows = windowsRename();
+  const originalRm = fsp.rm;
+  mock.method(fsp, 'rm', async (path: string, options?: object) => {
+    if (String(path).includes('.old-')) throw Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' });
+    return originalRm(path, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    const bin = await installOn(paths, 'win32-x64');
+    assert.equal(await lib.reportedVersion(bin, paths), CLAUDE_CODE_VERSION);
+    assert.equal(readdirSync(folder).filter((n) => n.startsWith('claude.exe.old-')).length, 1, 'kept for the next install to remove');
+  } finally {
+    windows.restore();
+  }
+});
+
+// Without /proc (macOS, Windows) a process's start time comes from the system, so a reused pid is told from the holder.
+const noProc = emptyProc;
+
+test('without /proc, a lock whose pid is alive but whose recorded start differs from the system\'s answer (a reused pid) is stale at once', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  writeFileSync(lockOf(paths), `${process.pid} 111 ${'a'.repeat(16)}\n`);
+  let ran = false;
+  await lib.withBinaryLock(paths, async () => { ran = true; }, { procRoot: noProc(), processStart: () => '222', lockWaitMs: 300 });
+  assert.equal(ran, true);
+  assert.deepEqual(readdirSync(paths.binDir), []);
+});
+
+test('without /proc, a lock whose pid and start time match what the system says is kept; one whose start time is unknown counts as alive', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  writeFileSync(lockOf(paths), `${process.pid} 111 ${'a'.repeat(16)}\n`);
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { procRoot: noProc(), processStart: () => '111', lockWaitMs: 200 }), /holds the lock/);
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { procRoot: noProc(), processStart: () => undefined, lockWaitMs: 200 }), /holds the lock/);
+});
+
+test('without /proc, the holder\'s own start time comes from the system and is written into its lock and its use record', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const options = { procRoot: noProc(), processStart: (pid: number) => (pid === process.pid ? '4242' : undefined) };
+  await lib.withBinaryLock(paths, async () => { assert.match(readFileSync(lockOf(paths), 'utf8'), new RegExp(`^${process.pid} 4242 ${hexToken}\\n$`)); }, options);
+  place(paths, OLD);
+  await installedBinary(paths, { version: OLD, ...options });
+  assert.equal(readFileSync(join(folderOf(paths, OLD), '.users', String(process.pid)), 'utf8'), `${process.pid} 4242\n`);
+});
+
+test('without /proc, a use record of a live pid with another start time (a reused pid) is no user, and one with the same start time is', async () => {
+  const paths = scratch();
+  const time = clock();
+  for (const version of ['2.1.340', '2.1.341']) {
+    place(paths, version);
+    markUsed(paths, version, time.now() - 5 * DAY);
+  }
+  userEntry(paths, '2.1.340', process.pid, `${process.pid} 1`);
+  userEntry(paths, '2.1.341', process.pid, `${process.pid} 2`);
+  await installPin(paths, NEW, time.now, { procRoot: noProc(), processStart: () => '2' });
+  assert.equal(existsSync(folderOf(paths, '2.1.340')), false, 'started at another time: the pid was reused');
+  assert.ok(existsSync(join(folderOf(paths, '2.1.341'), 'claude')), 'the same start: this process still uses it');
+});
+
+nodeTest('startTimeOf asks macOS\'s ps and Windows\'s PowerShell for a process\'s start, as digits, and says nothing it cannot read', () => {
+  const asked: [string, string[]][] = [];
+  const answer = (text: string | Error) => (file: string, args: string[]) => { asked.push([file, args]); if (text instanceof Error) throw text; return text; };
+  const at = Date.parse('2026-12-16T14:31:00');
+  assert.equal(startTimeOf(123, 'darwin', answer('Wed Dec 16 14:31:00 2026\n')), String(Math.floor(at / 1000)));
+  assert.deepEqual(asked[0], ['ps', ['-o', 'lstart=', '-p', '123']]);
+  assert.equal(startTimeOf(123, 'win32', answer('134100000000000000\r\n')), '134100000000000000');
+  assert.equal(asked[1]![0], 'powershell.exe');
+  assert.ok(asked[1]![1].includes('-NoProfile') && asked[1]![1].at(-1)!.includes('-Id 123') && asked[1]![1].at(-1)!.includes('StartTime'));
+  for (const bad of ['', '\n', 'not a date', 'Fri Foo 99 99:99:99 20xx']) assert.equal(startTimeOf(123, 'darwin', answer(bad)), undefined, JSON.stringify(bad));
+  assert.equal(startTimeOf(123, 'win32', answer('Get-Process : Cannot find a process\n')), undefined);
+  assert.equal(startTimeOf(123, 'darwin', answer(new Error('no ps'))), undefined);
+  assert.equal(startTimeOf(123, 'win32', answer(new Error('access denied'))), undefined);
+  const before = asked.length;
+  assert.equal(startTimeOf(123, 'linux', answer('x')), undefined, 'Linux reads /proc, never a command');
+  assert.equal(startTimeOf(0, 'darwin', answer('x')), undefined);
+  assert.equal(startTimeOf(1.5, 'win32', answer('x')), undefined, 'only a whole pid is ever put in a command');
+  assert.equal(asked.length, before);
+});
+
+test('startTimeOf with the real ps tells a live process from one that is gone (ps -o lstart= is the same on Linux)', { skip: spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)]).status !== 0 && 'ps cannot print a start time here' }, () => {
+  const mine = startTimeOf(process.pid, 'darwin');
+  assert.match(mine!, /^\d{9,}$/);
+  assert.equal(startTimeOf(process.pid, 'darwin'), mine, 'stable for one process');
+  assert.equal(startTimeOf(deadPid(), 'darwin'), undefined, 'a process that is gone has none');
 });

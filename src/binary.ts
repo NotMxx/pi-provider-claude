@@ -13,11 +13,16 @@
 // from `.users` when a use is recorded and when the cleaning looks at a folder. A use is recorded without depending on the lock (the lock is waited for, but
 // a busy one does not stop the record): the entry is written only where the version folder still exists, never
 // recreating one, and the cleanup looks for users again after its rename and puts the folder back when one appeared.
-import { execFile } from 'node:child_process';
+//
+// Linux is the stable platform; macOS and Windows (x64 and arm64) are experimental. There the binary is `claude.exe` on
+// Windows, a binary that is running is replaced by moving it aside first (Windows will not overwrite it), and a process's
+// start time, which Linux reads from /proc, comes from `ps` (macOS) or PowerShell (Windows), so a reused pid is still told
+// from the process that used a version or held the lock.
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { chmod, link, mkdir, open, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
 import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
@@ -32,12 +37,24 @@ const unzip = promisify(gunzip);
 export const PINNED: Record<string, { integrity: string; bytes?: number; unpacked?: number }> = {
   'linux-x64': { integrity: 'sha512-Iv4CYqkqq2qW5HaucNXZxc+iww//KiZqpgjoKRm/uT4NcXxSGJAdCUE5t2MCar7K9L5N+UuRb3G+L3Awvea9qQ==', bytes: 159_946_310, unpacked: 314_901_834 },
   'linux-arm64': { integrity: 'sha512-Kpsvt0sh+f5D6ooHtRpGaAMXiwgVCu1Kit99ru10BvZJ1AI/8Q5Od0GmBiGzPnr4Z82S+7ZfZ9Ts4NGU4e/i7A==', bytes: 164_173_868, unpacked: 337_504_490 },
+  'darwin-arm64': { integrity: 'sha512-+uju1PGv7rpsB/C+hRuYJrHVixI4n6nMIyuW2ntAz4bHUwvb5JNjBd9UJxwbqsub+hcgQZ74oh4ctNiLhd23wQ==', bytes: 154_501_187, unpacked: 327_151_745 },
+  'darwin-x64': { integrity: 'sha512-DH3Ou4/hNl1gvxG17jWcgOb5pABFpSajVwenRWIzy47SUw1VsxT5/DjkWgh5tgGXoRKZm5VXcxxF6vt86YLWvw==', bytes: 153_779_636, unpacked: 306_952_601 },
+  'win32-x64': { integrity: 'sha512-noGrZBB6olZ9wU5EFlxPm0qTivBCdvYiVfl3xVW6zHsdcSjz83R8w5JB/5kfcyaRCjke+/hg5VBCWO0/UyLkmg==', bytes: 162_176_865, unpacked: 316_988_633 },
+  'win32-arm64': { integrity: 'sha512-RhzXFunWlIybx1jFRHrmQLgP4HCXcDfDkXaNgX23rux4h3Q/GZ5Ty0rJuqWqIvysjfwt+iGdkexVaf3DFn4ZcQ==', bytes: 163_544_960, unpacked: 335_649_505 },
 };
 
 const MAX_BYTES = 400 * 1024 * 1024;
 // The unpacked package; the binary alone is under 300 MB.
 const MAX_UNPACKED = 1024 * 1024 * 1024;
-const ENTRY = 'package/claude';
+
+/** Whether `platform` (a Node platform, or a package suffix such as `win32-x64`) is Windows. */
+const isWindows = (platform: string) => platform.startsWith('win32');
+
+/** The file name of the Claude Code binary on `platform` (default: this system's): `claude.exe` on Windows, `claude` elsewhere. */
+export const binaryName = (platform: string = process.platform) => (isWindows(platform) ? 'claude.exe' : 'claude');
+
+/** Where the binary is in the platform package's tar archive. */
+export const tarEntry = (platform: string = process.platform) => `package/${binaryName(platform)}`;
 
 /** Whether this Linux runs on musl: glibc builds of Node report the glibc version they run on. */
 function isMusl(): boolean {
@@ -53,8 +70,18 @@ export function claudePlatform(platform: string = process.platform, arch: string
   throw new Error(`Claude Code is not available for ${name}; this extension supports ${Object.keys(PINNED).join(', ')}`);
 }
 
-export function binaryPath(paths: DataPaths, version: string = CLAUDE_CODE_VERSION): string {
-  return join(paths.binDir, version, 'claude');
+/** `platform` (a Node platform or a package suffix, default this system's) names the binary: `claude.exe` on Windows. */
+export function binaryPath(paths: DataPaths, version: string = CLAUDE_CODE_VERSION, platform: string = process.platform): string {
+  return join(paths.binDir, version, binaryName(platform));
+}
+
+/**
+ * The one line that says macOS and Windows are experimental (undefined on Linux), for where an install or the status is
+ * reported. `platform` is a Node platform or a package suffix such as `darwin-arm64`.
+ */
+export function experimentalNote(platform: string = process.platform): string | undefined {
+  const system = platform.startsWith('darwin') ? 'macOS' : isWindows(platform) ? 'Windows' : undefined;
+  return system && `${system} support is experimental (Linux is the stable platform): please report problems.`;
 }
 
 /** What the binary functions take besides the data folder: the pin they act for and the clock, which tests replace. */
@@ -63,8 +90,21 @@ export interface BinaryOptions {
   version?: string;
   /** The time, in milliseconds, for the marks of use and the day of grace (default: `Date.now`). */
   now?: () => number;
-  /** Where `/proc` is (default `/proc`); a test points it at an empty folder to run the fallback of systems without one. */
+  /**
+   * The system the binary is for: a Node platform or a package suffix such as `win32-x64` (default: this system's). It names
+   * the binary (`claude.exe` on Windows) and says how a process's start time is found without /proc.
+   */
+  platform?: string;
+  /**
+   * Where `/proc` is (default `/proc`); a test points it at an empty folder to run the fallback of systems without one. A
+   * test that gives one also gets no start time from the system, unless it gives `processStart` too.
+   */
   procRoot?: string;
+  /**
+   * The start time of a process, as a string of digits, when `/proc` cannot say (default: `startTimeOf` for this system,
+   * which asks `ps` on macOS and PowerShell on Windows). Undefined when it is not known: the pid is then taken as the holder.
+   */
+  processStart?: (pid: number) => string | undefined;
   /** How long a busy lock is waited for before a use is recorded without it (default 30 s); tests lower it. */
   lockWaitMs?: number;
   /**
@@ -81,7 +121,9 @@ export type BinaryNote = (event: string, fields: Record<string, unknown>) => voi
 /** The options the functions here act on, with their defaults. */
 interface Context {
   now: () => number;
+  platform: string;
   procRoot: string;
+  processStart: (pid: number) => string | undefined;
   lockWaitMs: number;
   /** How often the holder of the lock touches it. */
   heartbeatMs: number;
@@ -101,7 +143,9 @@ interface Context {
 
 const context = (options: BinaryOptions): Context => ({
   now: options.now ?? Date.now,
+  platform: options.platform ?? process.platform,
   procRoot: options.procRoot ?? '/proc',
+  processStart: options.processStart ?? (options.procRoot ? () => undefined : (pid) => ownedStartTime(pid, options.platform ?? process.platform)),
   lockWaitMs: options.lockWaitMs ?? LOCK_WAIT_MS,
   heartbeatMs: HEARTBEAT_MS,
   lockStaleMs: LOCK_STALE_MS,
@@ -111,7 +155,6 @@ const context = (options: BinaryOptions): Context => ({
 
 export interface EnsureOptions extends BinaryOptions {
   fetch?: typeof fetch;
-  platform?: string;
   pinned?: typeof PINNED;
   say?: (text: string) => void;
   /** Asked before a download, with its size; false downloads nothing and throws `DownloadDeclined`. */
@@ -142,7 +185,7 @@ export async function checkedVersion(paths: DataPaths, bin: string): Promise<str
 export async function reportedVersion(bin: string, paths: DataPaths): Promise<string | undefined> {
   for (let attempt = 0; ; attempt++) {
     try {
-      const { stdout } = await run(bin, ['--version'], { env: claudeEnv(paths), timeout: 15_000 });
+      const { stdout } = await run(bin, ['--version'], { env: claudeEnv(paths), timeout: 15_000, windowsHide: true });
       return /^(\S+) \(Claude Code\)/.exec(stdout.trim())?.[1];
     } catch (error) {
       // A file just written can be busy for a moment while another thread forks.
@@ -158,7 +201,7 @@ export async function reportedVersion(bin: string, paths: DataPaths): Promise<st
 /** The pinned binary's path when it is in place and reports the pin, recorded as in use; never downloads (the model's turns use this). */
 export async function installedBinary(paths: DataPaths, options: BinaryOptions = {}): Promise<string | undefined> {
   const version = options.version ?? CLAUDE_CODE_VERSION;
-  const bin = binaryPath(paths, version);
+  const bin = binaryPath(paths, version, options.platform);
   if (!existsSync(bin)) return undefined;
   if ((await checkedVersion(paths, bin)) !== version) return undefined;
   return (await registerUse(paths, version, context(options))) ? bin : undefined;
@@ -186,7 +229,7 @@ export async function previousBinary(paths: DataPaths, options: BinaryOptions = 
   const pin = options.version ?? CLAUDE_CODE_VERSION;
   // Only older than the pin: a pin moved back from a bad release does not keep running it.
   for (const version of versionFolders(paths).filter((n) => byNumber(n, pin) < 0)) {
-    const bin = binaryPath(paths, version);
+    const bin = binaryPath(paths, version, options.platform);
     if (existsSync(bin) && (await checkedVersion(paths, bin)) === version && (await registerUse(paths, version, context(options)))) return bin;
   }
   return undefined;
@@ -196,7 +239,7 @@ export async function previousBinary(paths: DataPaths, options: BinaryOptions = 
 export async function newerVersion(paths: DataPaths, options: BinaryOptions = {}): Promise<string | undefined> {
   const pin = options.version ?? CLAUDE_CODE_VERSION;
   for (const version of versionFolders(paths).filter((n) => byNumber(n, pin) > 0)) {
-    const bin = binaryPath(paths, version);
+    const bin = binaryPath(paths, version, options.platform);
     if (existsSync(bin) && (await checkedVersion(paths, bin)) === version) return version;
   }
   return undefined;
@@ -240,7 +283,7 @@ const inFlight = new Map<string, Promise<string>>();
  * When a newer version is installed (another session's pin), it downloads nothing and throws `PinReplaced`.
  */
 export function ensureBinary(paths: DataPaths, options: EnsureOptions = {}): Promise<string> {
-  const bin = binaryPath(paths, options.version);
+  const bin = binaryPath(paths, options.version, options.platform);
   let pending = inFlight.get(bin);
   if (!pending) {
     pending = ensure(paths, bin, options).finally(() => inFlight.delete(bin));
@@ -259,14 +302,17 @@ async function ensure(paths: DataPaths, bin: string, options: EnsureOptions): Pr
   const platform = options.platform ?? claudePlatform();
   const pin = (options.pinned ?? PINNED)[platform];
   if (!pin) throw new Error(`There is no pinned Claude Code for ${platform}`);
-  if (options.confirm && !(await options.confirm(downloadQuestion(pin, version)))) throw new DownloadDeclined();
   const say = options.say ?? (() => {});
+  // Before the question, so the owner knows what they are saying yes to.
+  const experimental = experimentalNote(platform);
+  if (experimental) say(experimental);
+  if (options.confirm && !(await options.confirm(downloadQuestion(pin, version)))) throw new DownloadDeclined();
   say(`Downloading Claude Code ${version} (${platform})…`);
   const tgz = await download(packageUrl(platform, version), options.fetch ?? fetch, options.maxBytes ?? MAX_BYTES, options.downloadTimeoutMs ?? DOWNLOAD_MS);
   const actual = `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
   if (actual !== pin.integrity) throw new Error(`The Claude Code download does not match its pin: expected ${pin.integrity}, got ${actual}`);
-  const binary = extract(await unzip(tgz, { maxOutputLength: MAX_UNPACKED }), ENTRY);
-  await install(paths, bin, binary, version, ctx);
+  const binary = extract(await unzip(tgz, { maxOutputLength: MAX_UNPACKED }), tarEntry(platform));
+  await install(paths, bin, binary, version, { ...ctx, platform });
   if (!(await registerUse(paths, version, ctx))) throw new Error(`Claude Code ${version} is installed, but its use could not be recorded in ${join(dirname(bin), '.users')}`);
   say(`Claude Code ${version} is ready.`);
   return bin;
@@ -369,7 +415,8 @@ const GRACE_MS = 24 * 3600_000;
 /** Writes the binary beside its place, checks it, moves it in and removes the versions nobody uses any more. */
 async function install(paths: DataPaths, bin: string, binary: Buffer, version: string, ctx: Context): Promise<void> {
   await mkdir(paths.binDir, { recursive: true, mode: 0o700 });
-  const temp = join(paths.binDir, `.claude-${process.pid}-${randomBytes(4).toString('hex')}`);
+  // Windows runs a file by its extension.
+  const temp = join(paths.binDir, `.claude-${process.pid}-${randomBytes(4).toString('hex')}${isWindows(ctx.platform) ? '.exe' : ''}`);
   const folder = dirname(bin);
   let made = false;
   try {
@@ -379,7 +426,9 @@ async function install(paths: DataPaths, bin: string, binary: Buffer, version: s
     if (reported !== version) throw new Error(`The downloaded Claude Code reports ${reported ?? 'no version'}, expected ${version}`);
     made = !existsSync(folder);
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    await rename(temp, bin);
+    // Files a former install moved aside and could not remove while they ran.
+    if (isWindows(ctx.platform)) for (const name of await readdir(folder).catch(() => [] as string[])) if (name.startsWith(`${basename(bin)}.old-`)) await rm(join(folder, name), { force: true }).catch(() => {});
+    await moveIn(temp, bin, isWindows(ctx.platform));
   } catch (error) {
     await rm(temp, { force: true });
     if (made) await rm(folder, { recursive: true, force: true });
@@ -387,6 +436,30 @@ async function install(paths: DataPaths, bin: string, binary: Buffer, version: s
   }
   // The install itself is done: a cleanup that cannot take the lock or remove a folder waits for the next install.
   await withLock(paths, () => clean(paths, version, ctx), ctx).catch(() => {});
+}
+
+/**
+ * Moves the downloaded `temp` to `bin`. Windows will not overwrite a binary that is running (EPERM, EBUSY or EACCES) but
+ * lets it be renamed, so there the old one is moved aside first and removed (a file still running stays, and the next
+ * install removes it). Elsewhere a rename over the old file is atomic and is all there is.
+ */
+async function moveIn(temp: string, bin: string, windows: boolean): Promise<void> {
+  const aside = `${bin}.old-${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    await rename(temp, bin);
+    return;
+  } catch (error) {
+    if (!windows || !existsSync(bin) || !['EPERM', 'EBUSY', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+  await rename(bin, aside);
+  try {
+    await rename(temp, bin);
+  } catch (error) {
+    // The old binary stays where it was.
+    await rename(aside, bin).catch(() => {});
+    throw error;
+  }
+  await rm(aside, { force: true }).catch(() => {});
 }
 
 /** Removes what is not in use: stale trash and temp files, and the versions other than `pin` that nothing uses. Under the lock. */
@@ -445,38 +518,81 @@ async function hasLiveUser(folder: string, ctx: Context, swept?: { sweptRecords:
   let live = false;
   for (const name of await readdir(dir).catch(() => [] as string[])) {
     const [pid, start] = (await readFile(join(dir, name), 'utf8').catch(() => '')).trim().split(/\s+/);
-    if (pid === name && isAlive(Number(pid), ctx.procRoot, start)) live = true;
+    if (pid === name && isAlive(Number(pid), ctx, start)) live = true;
     // An empty record of a live process is being written by it right now: kept, and that process counts as a user.
-    else if (!pid && /^\d+$/.test(name) && isAlive(Number(name), ctx.procRoot)) live = true;
+    else if (!pid && /^\d+$/.test(name) && isAlive(Number(name), ctx)) live = true;
     else { await rm(join(dir, name), { force: true }); if (swept) swept.sweptRecords++; }
   }
   return live;
 }
 
-/** The state and start time of a process (fields 3 and 22 of `/proc/<pid>/stat`); undefined where there is no /proc. */
-function processInfo(pid: number, procRoot: string): { state: string; start: string } | undefined {
+/**
+ * The state and start time of a process: fields 3 and 22 of `/proc/<pid>/stat` where there is a /proc (Linux), else the
+ * start time the system gives (`ctx.processStart`: `ps` on macOS, PowerShell on Windows). Undefined when neither knows.
+ */
+function processInfo(pid: number, ctx: Context): { state: string; start: string } | undefined {
   try {
-    const stat = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
+    const stat = readFileSync(join(ctx.procRoot, String(pid), 'stat'), 'utf8');
     // The command name (field 2) is in parentheses and may hold spaces and parentheses itself: the rest follows the last one.
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    return fields[19] ? { state: fields[0]!, start: fields[19] } : undefined;
+    if (fields[19]) return { state: fields[0]!, start: fields[19] };
   } catch {
-    return undefined;
+    // No /proc, or no such process in it.
   }
+  const start = ctx.processStart(pid);
+  return start ? { state: '', start } : undefined;
 }
 
 /** Whether `pid` is a live process, and, when `start` is given and known for it, the one that started then. */
-function isAlive(pid: number, procRoot: string, start?: string): boolean {
+function isAlive(pid: number, ctx: Context, start?: string): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
   }
-  // Without /proc (not Linux) a pid that answers is taken as the user: a version is kept rather than lost.
-  const info = processInfo(pid, procRoot);
+  // Where the start time is not known (no /proc, and no answer from the system) a pid that answers is taken as the user: a version is kept rather than lost.
+  const info = processInfo(pid, ctx);
   if (!info) return true;
   return info.state !== 'Z' && (start === undefined || start === info.start);
+}
+
+/** What a command prints, as `execFileSync` returns it. */
+type Exec = (file: string, args: string[], options: { encoding: 'utf8'; timeout: number; windowsHide: boolean; stdio: ['ignore', 'pipe', 'ignore']; env: NodeJS.ProcessEnv }) => string;
+
+/**
+ * The start time of process `pid` on a system without /proc, as digits (epoch seconds on macOS, from `ps -o lstart=`; a
+ * Windows file time, from PowerShell's `Get-Process`), or undefined when it cannot be told: another platform (Linux
+ * reads /proc), a process that is gone or that the system will not describe, or an answer that is not a time. It only ever
+ * runs those two commands, with a whole pid.
+ */
+export function startTimeOf(pid: number, platform: string = process.platform, exec: Exec = execFileSync as Exec): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  const options = { encoding: 'utf8', timeout: 10_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env: { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), LC_ALL: 'C' } } as const;
+  try {
+    if (platform.startsWith('darwin')) {
+      const at = Date.parse(exec('ps', ['-o', 'lstart=', '-p', String(pid)], { ...options, stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+      return Number.isFinite(at) ? String(Math.floor(at / 1000)) : undefined;
+    }
+    if (isWindows(platform)) {
+      const out = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`], { ...options, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      return /^\d+$/.test(out) ? out : undefined;
+    }
+  } catch {
+    // The process is gone, or the system will not say.
+  }
+  return undefined;
+}
+
+// This process's own start time does not change: asked once.
+const own = new Map<string, string>();
+function ownedStartTime(pid: number, platform: string): string | undefined {
+  if (pid !== process.pid) return startTimeOf(pid, platform);
+  const known = own.get(platform);
+  if (known) return known;
+  const start = startTimeOf(pid, platform);
+  if (start) own.set(platform, start);
+  return start;
 }
 
 /** How often a process writes its entry and mark again for a version it keeps resolving (a turn does, every time). */
@@ -492,7 +608,7 @@ const refreshed = new Map<string, number>();
  */
 async function registerUse(paths: DataPaths, version: string, ctx: Context): Promise<boolean> {
   const folder = join(paths.binDir, version);
-  const bin = join(folder, 'claude');
+  const bin = join(folder, binaryName(ctx.platform));
   const entry = join(folder, '.users', String(process.pid));
   const last = refreshed.get(entry);
   if (last !== undefined && ctx.now() - last >= 0 && ctx.now() - last < REFRESH_MS && existsSync(entry) && existsSync(bin)) return true;
@@ -502,7 +618,7 @@ async function registerUse(paths: DataPaths, version: string, ctx: Context): Pro
       await mkdir(join(folder, '.users'), { mode: 0o700 }).catch((error) => {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       });
-      const start = processInfo(process.pid, ctx.procRoot)?.start;
+      const start = processInfo(process.pid, ctx)?.start;
       await writeFile(entry, `${process.pid}${start ? ` ${start}` : ''}\n`);
       await writeFile(join(folder, '.last-used'), String(ctx.now()));
       // The records of processes that are gone (this process's own is alive) are of no use to anyone.
@@ -537,17 +653,17 @@ const LOCK_WAIT_MS = 30_000;
 const GUARD_STALE_MS = 10_000;
 
 /** What `withBinaryLock` takes besides the data folder: the test seams of `BinaryOptions` and of the lock itself. */
-export type LockSeams = Pick<BinaryOptions, 'procRoot' | 'lockWaitMs' | 'note'> & Partial<Pick<Context, 'afterJudgedStale' | 'beforeSetAside' | 'afterSetAside' | 'link' | 'heartbeatMs' | 'lockStaleMs'>>;
+export type LockSeams = Pick<BinaryOptions, 'procRoot' | 'processStart' | 'platform' | 'lockWaitMs' | 'note'> & Partial<Pick<Context, 'afterJudgedStale' | 'beforeSetAside' | 'afterSetAside' | 'link' | 'heartbeatMs' | 'lockStaleMs'>>;
 
 /** The lock of `bin/`, for the tests: runs `fn` holding it. */
 export const withBinaryLock = <T>(paths: DataPaths, fn: () => Promise<T>, seams: LockSeams = {}): Promise<T> => {
-  const { procRoot, lockWaitMs, note, ...rest } = seams;
-  return withLock(paths, fn, { ...context({ ...(procRoot ? { procRoot } : {}), ...(lockWaitMs !== undefined ? { lockWaitMs } : {}), ...(note ? { note } : {}) }), ...rest });
+  const { procRoot, processStart, platform, lockWaitMs, note, ...rest } = seams;
+  return withLock(paths, fn, { ...context({ ...(procRoot ? { procRoot } : {}), ...(processStart ? { processStart } : {}), ...(platform ? { platform } : {}), ...(lockWaitMs !== undefined ? { lockWaitMs } : {}), ...(note ? { note } : {}) }), ...rest });
 };
 
 /** What a lock says of its holder: `<pid> <start time or -> <token>`. An older lock has `<pid> <token>`: no start time to compare. */
 function lockContent(ctx: Context): string {
-  return `${process.pid} ${processInfo(process.pid, ctx.procRoot)?.start ?? '-'} ${randomBytes(8).toString('hex')}\n`;
+  return `${process.pid} ${processInfo(process.pid, ctx)?.start ?? '-'} ${randomBytes(8).toString('hex')}\n`;
 }
 
 /** The pid and, when it is recorded, the start time of the holder named by a lock; undefined for a lock that names none. */
@@ -710,7 +826,7 @@ async function staleLock(lock: string, ctx: Context): Promise<JudgedLock | undef
     const holder = lockHolder(content);
     // No pid yet and young: being written. Older: a crash between creating it and writing it.
     if (!holder) return age > UNREADABLE_MS ? { content, mtimeMs, reason: 'unreadable' } : undefined;
-    if (!isAlive(holder.pid, ctx.procRoot, holder.start)) return { content, mtimeMs, reason: 'holder-gone' };
+    if (!isAlive(holder.pid, ctx, holder.start)) return { content, mtimeMs, reason: 'holder-gone' };
     return age > (holder.legacy ? LEGACY_STALE_MS : ctx.lockStaleMs) ? { content, mtimeMs, reason: 'untouched' } : undefined;
   } catch {
     // Gone between the attempt and the look: try again at once.

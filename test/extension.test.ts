@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test as nodeTest } from 'node:test';
+import { scriptTest as nodeTest } from './fixtures/platform.ts';
 import { normalizeContext, type AssistantMessageEvent, type Message, type Provider } from '@earendil-works/pi-ai';
 import { binaryPath, claudePlatform, DownloadDeclined, PINNED } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';
@@ -1564,4 +1564,55 @@ test('S2 footer: in plain pi the usage figure is shown only while our model is a
   await pi.emit('agent_start');
   assert.deepEqual(lastStatus(pi), [KEY, 'Claude 5h 42% · week 18%']);
   await pi.emit('session_shutdown');
+});
+
+// ---- macOS and Windows (experimental) ----
+
+/** Claude Code's `result` error for a turn: what it says when the owner is not signed in (as Claude Code words it, not this extension). */
+const CLAUDE_SAYS = 'Not logged in · Please run /login';
+
+test('on macOS a turn with no credentials file goes on to Claude Code, which reports a missing sign-in itself (the Keychain is never read); on Linux the extension stops it first', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ error: CLAUDE_SAYS }] }]);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const mac = await turn(load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'darwin' }).providers[0]!, [user('Hi')]);
+  assert.equal(mac.msg.stopReason, 'error');
+  assert.ok(mac.msg.errorMessage!.includes(CLAUDE_SAYS), mac.msg.errorMessage);
+  assert.ok(!mac.msg.errorMessage!.includes('Not signed in to Claude for pi-provider-claude'));
+  const linux = await turn(load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'linux' }).providers[0]!, [user('Hi')]);
+  assert.match(linux.msg.errorMessage!, /^Not signed in to Claude for pi-provider-claude\. Run \/claude-login/);
+});
+
+test('on macOS the footer does not say "not signed in" for a missing file, and says it on Linux, and with a token file neither does', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const mac = load(paths, {}, [], undefined, null, undefined, undefined, { ...PLAIN_PI, platform: 'darwin' });
+  await mac.emit('session_start');
+  assert.deepEqual(lastStatus(mac), undefined, 'nothing is shown: the owner is not told something that may be untrue');
+  const linux = load(paths, {}, [], undefined, null, undefined, undefined, { ...PLAIN_PI, platform: 'linux' });
+  await linux.emit('session_start');
+  assert.deepEqual(lastStatus(linux), [KEY, NOT_SIGNED_IN]);
+  await mac.emit('session_shutdown');
+  await linux.emit('session_shutdown');
+});
+
+test('on Windows the extension runs claude.exe, which is not the binary of a Linux system', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  const exe = join(paths.binDir, CLAUDE_CODE_VERSION, 'claude.exe');
+  copyFileSync(binaryPath(paths), exe);
+  rmSync(binaryPath(paths));
+  const windows = load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'win32' });
+  assert.equal((await turn(windows.providers[0]!, [user('Hi')])).msg.stopReason, 'stop');
+  await windows.emit('session_shutdown');
+  const linux = await turn(load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'linux' }).providers[0]!, [user('Hi')]);
+  assert.match(linux.msg.errorMessage!, /is not installed for pi-provider-claude/);
+});
+
+test('the /claude-status the extension runs says what platform is experimental (one line), for the platform it acts for', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const out = async (platform: string) => stdoutOf(() => load(paths, {}, [], undefined, null, undefined, undefined, { env: {} as NodeJS.ProcessEnv, platform }).commands.get('claude-status').handler('', { ...{ hasUI: false }, sessionManager: { getSessionId: () => 's' } }));
+  assert.match(await out('darwin'), /\nmacOS support is experimental \(Linux is the stable platform\): please report problems\.\nSigned in: unknown/);
+  assert.doesNotMatch(await out('linux'), /experimental/);
 });
