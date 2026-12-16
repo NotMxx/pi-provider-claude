@@ -71,9 +71,10 @@ export function toUsage(u: ResultUsage): Usage {
 /**
  * A runner on the extension's Claude Code; `binary` gives its path, or throws why it cannot (it never downloads).
  * `claudeCodeContext` is the setting of that name: off, the account email is removed from the shared config first, as
- * a conversation's process does; on, it is left for the conversations that keep Claude Code's context.
+ * a conversation's process does; on, it is left for the conversations that keep Claude Code's context. `onRateLimit` is
+ * given every rate-limit report of a run (the plan's usage windows; see usage.ts).
  */
-export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false): RunClaude {
+export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false, onRateLimit?: (info: RateLimitInfo) => void): RunClaude {
   return async (run) => {
     let file: string;
     try {
@@ -118,6 +119,9 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
           let e: Event;
           try { e = JSON.parse(line); } catch { return; }
           events.push(e);
+          if (e?.type === 'rate_limit_event') {
+            try { onRateLimit?.(e.rate_limit_info ?? {}); } catch { /* a listener never breaks a run */ }
+          }
           if (e?.type === 'rate_limit_event' && !billed && run.onBilled && billedToExtraUsage(e.rate_limit_info ?? {})) {
             billed = true;
             // Claude Code keeps going while the guard (and the owner) decides; a refusal stops it.

@@ -33,7 +33,7 @@
 // `overage` marks the response as drawn from usage credits (Extra Usage) with `isUsingOverage` (a plan window used up);
 // `overageInUse` marks it the way Anthropic reports third-party Extra Usage billing (`overageInUse`, `rateLimitType: overage`).
 // The billing state goes out as a `rate_limit_event` after the message ends, and only when it changed, as Claude Code does.
-// `resetsAt` adds the plan window's reset time to the billing report.
+// `resetsAt` adds the plan window's reset time to the billing report; `rateLimit` merges any other fields into it.
 // `limit` is a rate_limit_info sent with status `rejected`, followed by an error result, as when the plan limit is reached.
 // An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports; and `exitDelayMs`, how
 // long the process takes to exit once it is told to (an interrupt, or the end of its input): a slow retiring process.
@@ -161,6 +161,7 @@ async function respond() {
     ? { status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false }
     : { status: 'allowed', isUsingOverage: step.overage === true };
   if (step.resetsAt !== undefined) info.resetsAt = step.resetsAt; // when the plan window resets (seconds since the epoch)
+  if (step.rateLimit) Object.assign(info, step.rateLimit); // more of the report as Claude Code sends it (`unifiedWindows`, `utilization`, ...)
   if (step.syntheticNote) out({ type: 'assistant', message: { id: `synthetic_${msgN}`, type: 'message', role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: step.syntheticNote }] }, parent_tool_use_id: null });
   out({ type: 'stream_event', event: { type: 'message_start', message: { id, model: step.responseModel ?? model, usage: { ...usage, output_tokens: step.empty ? 0 : 1 }, ...(step.diagnostics !== undefined ? { diagnostics: step.diagnostics } : {}) } } });
   let index = 0;

@@ -86,6 +86,8 @@ export interface ServiceOptions {
   oneShotIdleMs?: number;
   /** How the owner is warned about, and asked to accept, a turn billed to Extra Usage (see `ExtraUsageHooks`). */
   extraUsage?: ExtraUsageHooks;
+  /** Given every rate-limit report Claude Code sends during a turn (the plan's usage windows; see usage.ts). */
+  onRateLimit?: (info: RateLimitInfo) => void;
   /**
    * The most characters of `<system-reminder>` blocks one warm process is sent for system prompt changes, unless the
    * conversation a new process would rewrite is larger: then that size is the limit. Past it, a new process starts with the
@@ -738,6 +740,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       signal?.throwIfAborted();
     };
     const billing = async (info: RateLimitInfo) => {
+      options.onRateLimit?.(info);
       proc.overage = billedToExtraUsage(info);
       if (proc.overage) await guard(info);
       limit = info.status === 'rejected' ? info : undefined;

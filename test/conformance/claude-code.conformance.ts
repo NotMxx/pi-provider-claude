@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { getSupportedThinkingLevels, normalizeContext, type AssistantMessage, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { claudeModel, claudeModels } from '../../src/models.ts';
+import { UsageTracker } from '../../src/usage.ts';
 import { openClaudeService, type ClaudeService } from '../../src/provider/provider.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { claudeRunner } from '../../src/web/run.ts';
@@ -497,6 +498,24 @@ test('the plan limit ends the turn with the window and when it resets', async ()
   const m = await turn(s, [user('Hello')]);
   assert.equal(m.stopReason, 'error');
   assert.match(String(m.errorMessage), /^Claude subscription usage limit reached \(5-hour window\); it resets at /);
+});
+
+test('the plan windows\' utilization reaches the usage tracker: Claude Code reports `unifiedWindows` with the fraction used and the reset', async () => {
+  const made = install();
+  const tracker = new UsageTracker();
+  const s = openClaudeService({ paths: made.paths, binary: async () => made.binary, settings: () => SETTINGS, onRateLimit: (info) => tracker.record(info) });
+  services.push(s);
+  const reset5 = Math.floor(Date.now() / 1000) + 3600;
+  const reset7 = Math.floor(Date.now() / 1000) + 86_400;
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'OK' }], headers: {
+    'anthropic-ratelimit-unified-5h-utilization': '0.25', 'anthropic-ratelimit-unified-5h-reset': String(reset5),
+    'anthropic-ratelimit-unified-7d-utilization': '0.4', 'anthropic-ratelimit-unified-7d-reset': String(reset7),
+  } });
+  assert.equal((await turn(s, [user('Hello')])).stopReason, 'stop');
+  const usage = tracker.snapshot(Date.now());
+  assert.ok(usage, 'Claude Code reported the plan windows');
+  assert.deepEqual(usage.limits[0]!.windows.map((w) => [w.label, w.usedPercent, w.resetAt]), [['5h', 25, reset5 * 1000], ['week', 40, reset7 * 1000]]);
+  assert.equal(usage.limits[0]!.limitReached, false);
 });
 
 test('a web search runs Claude Code\'s WebSearch and its results come back', async () => {

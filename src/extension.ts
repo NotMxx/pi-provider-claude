@@ -22,6 +22,7 @@ import { missingPiApis, piTooOldMessage, runningPiVersion } from './pi-check.ts'
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
 import { openTrace, type Trace } from './trace.ts';
+import { UsageTracker, USAGE_SOURCE_EVENT, usageSource } from './usage.ts';
 import { formatResults } from './web/prompts.ts';
 import { forModel } from './web/errors.ts';
 import { ClaudeRunError, claudeRunner } from './web/run.ts';
@@ -176,12 +177,27 @@ export function createExtension(options: ExtensionOptions = {}) {
       },
     };
 
+    // The plan usage Claude Code reports with turns and web calls, offered to harnesses that show it (src/usage.ts).
+    const usage = new UsageTracker();
+    const source = usageSource(usage);
+    let announced = 0;
+    // pi's event bus does not replay, and a harness may load after this extension: the source is announced at load, at every
+    // session start, and again after a turn that brought new usage (Gentle Shell then refreshes its panel at once). A
+    // registration for the same provider replaces the last one. A harness that does not listen ignores it.
+    const announce = () => {
+      announced = usage.version;
+      try { pi.events?.emit(USAGE_SOURCE_EVENT, source); } catch { /* a listener never breaks pi */ }
+    };
+    announce();
+    pi.on('session_start', announce);
+    pi.on('agent_end', () => { if (usage.version !== announced) announce(); });
+
     let service: ClaudeService | undefined;
     // One trace for the extension, opened when it first has something to record, shared by the provider and idle compaction:
     // two writers would each count the size of a file on their own and not share its cap.
     let sharedTrace: Trace | undefined;
     const trace = () => sharedTrace ??= (options.openTrace ?? openTrace)(paths, () => readClaudeSettings(paths.data));
-    const open = () => service ??= openClaudeService({ paths, binary: () => usableBinary(paths), extraUsage, trace: trace() });
+    const open = () => service ??= openClaudeService({ paths, binary: () => usableBinary(paths), extraUsage, trace: trace(), onRateLimit: (info) => usage.record(info) });
     pi.on('session_shutdown', async () => {
       const closing = service;
       service = undefined;
@@ -221,7 +237,7 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
-    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext), options.limiter);
+    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext, (info) => usage.record(info)), options.limiter);
     // Whether the session may start a web run now: it throws the stop (declined, or blocked after its first Extra Usage charge).
     const checkWeb = (session: string) => {
       const current = readClaudeSettings(paths.data);

@@ -37,6 +37,12 @@ process.stdin.on('end', () => {
     useTool();
     return setTimeout(() => out({ type: 'result', is_error: false, result: 'the answer' }), 300);
   }
+  // The plan windows as Claude Code 2.1.348 reports them: `unifiedWindows`, utilization as a fraction, resets in seconds.
+  if (mode === 'usage') {
+    rateLimit({ status: 'allowed', resetsAt: 1797392400, rateLimitType: 'five_hour', isUsingOverage: false, unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: 1797392400, status: 'allowed' } } });
+    useTool();
+    return out({ type: 'result', is_error: false, result: 'the answer' });
+  }
   if (mode === 'plan') {
     rateLimit({ status: 'allowed', isUsingOverage: false });
     useTool();
