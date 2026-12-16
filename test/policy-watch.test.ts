@@ -3,6 +3,7 @@
 // reports what changed or what could not be fetched. No network: the pages come from a local server, and the copies
 // from a scratch folder.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -75,12 +76,18 @@ test('report names each changed page with its lines, and each page that could no
   assert.match(body, /node scripts\/policy-watch\.ts update/);
 });
 
-test('report fits a GitHub issue: at most 60 lines per page, each cut at 600 characters', () => {
+test('report fits a GitHub issue: at most 60 lines per page, each cut at 300 characters, even when every page changed', () => {
   const added = Array.from({ length: 500 }, (_, n) => `${n} ${'x'.repeat(2000)}`);
-  const body = report({ changed: [{ slug: 'a', url: 'https://x/a', added, removed: [] }], failed: [] });
-  assert.ok(body.length < 65_536, String(body.length));
-  assert.equal(body.match(/^\+ /gm)?.length, 60);
-  assert.match(body, /440 more changed lines/);
+  const one = report({ changed: [{ slug: 'a', url: 'https://x/a', added, removed: [] }], failed: [] });
+  assert.equal(one.match(/^\+ /gm)?.length, 60);
+  assert.match(one, /440 more changed lines/);
+  const changed = ['a', 'b', 'c', 'd', 'e'].map((slug) => ({ slug, url: `https://x/${slug}`, added, removed: added }));
+  const all = report({ changed, failed: [] });
+  assert.ok(all.length < 65_536, String(all.length));
+});
+
+test('pageText leaves unknown and out-of-range entities as they are', () => {
+  assert.equal(pageText('<body><p>&constructor; &#x110000; &#65;</p></body>'), '&constructor; &#x110000; A\n');
 });
 
 test('check reports no change when the pages match the saved copies, and writes nothing', async () => {
@@ -128,6 +135,23 @@ test('update saves the current text of every page that could be fetched', async 
   assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), pageText(pages['/a'].html));
   assert.deepEqual(readdirSync(dir), ['a.txt']);
   assert.deepEqual(result.failed.map((page) => page.slug), ['b']);
+});
+
+test('update saves a page that shrank a lot, since the maintainer reads what it saves', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'policy-'));
+  writeFileSync(join(dir, 'a.txt'), Array.from({ length: 50 }, (_, n) => `Rule number ${n}.\n`).join(''));
+  pages = { '/a': { status: 200, html: PAGE('<p>Short now.</p>') }, '/b': { status: 200, html: PAGE('<p>B.</p>') } };
+  const result = await run(['update'], sources(dir));
+  assert.deepEqual(result.failed, []);
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'Terms\nEffective Oct 8, 2025\nShort now.\n');
+});
+
+test('the command line exits 1 and prints the usage for an unknown command', () => {
+  const script = join(import.meta.dirname, '..', 'scripts', 'policy-watch.ts');
+  const bad = spawnSync(process.execPath, [script, 'publish'], { encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /usage:/);
+  assert.equal(bad.stdout, '');
 });
 
 test('an unknown command is refused', async () => {

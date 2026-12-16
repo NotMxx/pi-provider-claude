@@ -5,7 +5,8 @@
 // { changed, failed }, and never writes. The workflow turns a change into an issue. After reading the change, the
 // maintainer runs `update`, which saves the current text, reviews docs/terms.md, and commits the copies.
 // A page that cannot be fetched, or whose text shrank below a fifth of the saved copy (a bot check or an empty shell
-// page), counts as failed, never as a change, and its copy is left alone.
+// page), counts as failed, never as a change, and its copy is left alone. `update` saves any page with text, however
+// short, since the maintainer reads what it saves, and exits 1 when a page could not be saved.
 // Tests drive the same code through `run(argv, sources)` with `sources` pointing at a local server and a scratch
 // folder; the command line always uses the real pages and this repository.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -64,10 +65,9 @@ export function pageText(html: string): string {
     .replace(BLOCK, '\n')
     .replace(/<[^>]*>/g, ' ')
     .replace(/&(#\d+|#x[\da-f]+|[a-z]+);/gi, (entity, name: string) => {
-      if (ENTITIES[name.toLowerCase()] !== undefined) return ENTITIES[name.toLowerCase()];
-      if (/^#x/i.test(name)) return String.fromCodePoint(Number.parseInt(name.slice(2), 16));
-      if (name.startsWith('#')) return String.fromCodePoint(Number(name.slice(1)));
-      return entity;
+      if (Object.hasOwn(ENTITIES, name.toLowerCase())) return ENTITIES[name.toLowerCase()];
+      const code = /^#x/i.test(name) ? Number.parseInt(name.slice(2), 16) : name.startsWith('#') ? Number(name.slice(1)) : NaN;
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
     });
   const lines = text
     .split('\n')
@@ -84,15 +84,17 @@ export function lineChanges(before: string, after: string): { added: string[]; r
   return { added: split(after).filter((line) => !old.has(line)), removed: split(before).filter((line) => !now.has(line)) };
 }
 
-/** Changed lines shown per page; a GitHub issue body holds at most 65,536 characters. */
+/** Changed lines shown per page, and the length of each; a GitHub issue body holds at most 65,536 characters. */
 const SHOWN = 60;
+const WIDTH = 300;
+const BODY = 60_000;
 
 /** The issue body for a result with a change or a failure. */
 export function report(result: Result): string {
   const parts: string[] = [];
   for (const page of result.changed) {
     const lines = [...page.removed.map((line) => `- ${line}`), ...page.added.map((line) => `+ ${line}`)];
-    const shown = lines.slice(0, SHOWN).map((line) => (line.length > 600 ? `${line.slice(0, 600)}…` : line));
+    const shown = lines.slice(0, SHOWN).map((line) => (line.length > WIDTH ? `${line.slice(0, WIDTH)}…` : line));
     const more = lines.length > SHOWN ? `\n\n${lines.length - SHOWN} more changed lines: run \`node scripts/policy-watch.ts check\` to see them all.` : '';
     parts.push(`### ${page.url}\n\n\`\`\`diff\n${shown.join('\n')}\n\`\`\`${more}`);
   }
@@ -103,9 +105,11 @@ export function report(result: Result): string {
     'Read the change, update docs/terms.md (and the code, if it changes what is allowed), then run ' +
       '`node scripts/policy-watch.ts update` and commit `.github/policy/` so the next check starts from what you read.',
   );
-  return parts.join('\n\n');
+  const body = parts.join('\n\n');
+  return body.length > BODY ? `${body.slice(0, BODY)}\n\n(cut: run \`node scripts/policy-watch.ts check\` for the rest)` : body;
 }
 
+/** `saved` is the copy to compare with; `update` passes none, since the maintainer reads what it saves. */
 async function fetchText(page: Page, saved: string | undefined): Promise<string> {
   const response = await fetch(page.url, { headers: { 'user-agent': AGENT }, signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -125,7 +129,7 @@ export async function run(argv: string[], sources: Sources = SOURCES): Promise<R
     const saved = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
     let text: string;
     try {
-      text = await fetchText(page, saved);
+      text = await fetchText(page, command === 'check' ? saved : undefined);
     } catch (error) {
       result.failed.push({ ...page, error: error instanceof Error ? error.message : String(error) });
       continue;
@@ -143,7 +147,11 @@ export async function run(argv: string[], sources: Sources = SOURCES): Promise<R
 
 if (import.meta.main) {
   run(process.argv.slice(2)).then(
-    (result) => process.stdout.write(`${JSON.stringify(result)}\n`),
+    (result) => {
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      // check always exits 0 so the workflow can report; a partial update must not look like a full one.
+      if (process.argv[2] === 'update' && result.failed.length > 0) process.exitCode = 1;
+    },
     (error: unknown) => {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
       process.exitCode = 1;
