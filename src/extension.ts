@@ -215,7 +215,7 @@ export function createExtension(options: ExtensionOptions = {}) {
     // two writers would each count the size of a file on their own and not share its cap.
     let sharedTrace: Trace | undefined;
     const trace = () => sharedTrace ??= (options.openTrace ?? openTrace)(paths, () => readClaudeSettings(paths.data));
-    const open = () => service ??= openClaudeService({ paths, binary: (note) => usableBinary(paths, note), extraUsage, trace: trace(), onRateLimit: (info) => planUsage.record(info), ...(options.rates ? { rates: options.rates } : {}), onCostUnpriced: costUnpriced });
+    const open = () => service ??= openClaudeService({ paths, binary: (note) => usableBinary(paths, note), extraUsage, trace: trace(), onRateLimit: (info, model) => planUsage.record(info, Date.now(), model), ...(options.rates ? { rates: options.rates } : {}), onCostUnpriced: costUnpriced });
     pi.on('session_shutdown', async () => {
       const closing = service;
       service = undefined;
@@ -255,7 +255,7 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
-    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext, (info) => planUsage.record(info)), options.limiter);
+    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext, (info, model) => planUsage.record(info, Date.now(), model)), options.limiter);
     // Whether the session may start a web run now: it throws the stop (declined, or blocked after its first Extra Usage charge).
     const checkWeb = (session: string) => {
       const current = readClaudeSettings(paths.data);
