@@ -31,5 +31,5 @@ body:
       label: Would you send a pull request for it?
       options:
         - "No"
-        - Yes
+        - "Yes"
         - Maybe, if the idea is accepted
