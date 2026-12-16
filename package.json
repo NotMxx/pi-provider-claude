@@ -2,8 +2,22 @@
   "name": "pi-provider-claude",
   "version": "0.1.0",
   "private": true,
-  "description": "pi extension: the owner's Claude subscription through the unmodified, pinned Claude Code binary, as a model provider.",
+  "description": "Use your own Claude subscription as a model provider in pi and Gentle Shell, through the unmodified Claude Code binary.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "gentle-shell",
+    "claude",
+    "claude-code",
+    "claude-subscription",
+    "model-provider"
+  ],
   "type": "module",
+  "files": [
+    "src/",
+    "CHANGELOG.md"
+  ],
   "engines": {
     "node": ">=22.19.0"
   },
@@ -34,5 +48,12 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/NotMxx/pi-provider-claude.git"
+  },
+  "homepage": "https://github.com/NotMxx/pi-provider-claude#readme",
+  "bugs": {
+    "url": "https://github.com/NotMxx/pi-provider-claude/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
