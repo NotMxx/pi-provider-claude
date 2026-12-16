@@ -173,3 +173,84 @@ test('idle compactions are listed with their outcome, size, cache usage and dura
   assert.ok(!none.includes('Idle compactions'));
   assert.deepEqual(summarizeTrace(`${turn('2026-12-14T06:00:00.000Z')}\n`).idleCompactions, []);
 });
+
+// ---- S2: reasons, tool uses, plateaus, the binary's events and cost ----
+
+const OBSERVED = [
+  turn('2026-12-16T02:08:23.614Z'),
+  line('2026-12-16T02:08:23.615Z', 'turn-end', { stopReason: 'error', cacheRead: 0, cacheWrite: 0, reason: 'binary-missing', phase: 'binary', ms: 4 }),
+  turn('2026-12-16T02:09:00.000Z'),
+  line('2026-12-16T02:09:01.000Z', 'turn-end', { stopReason: 'error', cacheRead: 0, cacheWrite: 0, reason: 'process-exited', phase: 'stream', code: 129, signal: null }),
+  turn('2026-12-16T02:10:00.000Z'),
+  line('2026-12-16T02:10:01.000Z', 'turn-end', { stopReason: 'error', cacheRead: 0, cacheWrite: 0, reason: 'api-error', phase: 'stream', apiStatus: 529, apiType: 'overloaded_error' }),
+  turn('2026-12-16T02:11:00.000Z'),
+  line('2026-12-16T02:11:01.000Z', 'turn-end', { stopReason: 'error', cacheRead: 0, cacheWrite: 0, reason: 'Not enumerated: free text', phase: 'Secret Text!' }),
+  line('2026-12-16T02:12:00.000Z', 'tool-use', { process: 'aaaaaaaa', emitted: 3, answered: 2, unmatched: 1, orphans: 0, byId: 2, byArgs: 0, refused: 1 }),
+  line('2026-12-16T02:13:00.000Z', 'tool-use', { process: 'aaaaaaaa', emitted: 1, answered: 1, unmatched: 0, orphans: 2, byId: 0, byArgs: 1, refused: 0 }),
+  line('2026-12-16T02:14:00.000Z', 'cache-plateau', { process: 'aaaaaaaa', streak: 2, read: 1_000, write: 30_000, newProcess: false, diffIndex: 4, systemChanged: false, toolsChanged: false, messages: 9, checkpoints: [[0, 'aaaaaaaaaaaa']] }),
+  line('2026-12-16T02:15:00.000Z', 'cache-plateau', { process: 'bbbbbbbb', streak: 3, read: 2_000, write: 40_000, newProcess: true, diffIndex: -1, systemChanged: true, toolsChanged: true, messages: 10 }),
+  line('2026-12-16T02:16:00.000Z', 'process-end', { process: 'aaaaaaaa', cause: 'idle-timeout', code: 0, signal: null, by: 'extension' }),
+  line('2026-12-16T02:16:01.000Z', 'process-end', { process: 'bbbbbbbb', cause: 'exit', code: 129, signal: null, by: 'external', impliedSignal: 'SIGHUP' }),
+  line('2026-12-16T02:16:02.000Z', 'process-end', { process: 'cccccccc', cause: 'exit', code: 3, signal: null, by: 'self' }),
+  line('2026-12-16T02:17:00.000Z', 'binary-lock', { waitMs: 1200, tookOver: true, reason: 'holder-gone', outcome: 'acquired' }),
+  line('2026-12-16T02:17:01.000Z', 'binary-lock', { waitMs: 30_000, tookOver: false, outcome: 'timeout' }),
+  line('2026-12-16T02:17:02.000Z', 'binary-use', { version: '2.1.348', registered: true, swept: 2 }),
+  line('2026-12-16T02:17:03.000Z', 'binary-clean', { removedFolders: 1, removedTrash: 0, sweptRecords: 3 }),
+  line('2026-12-16T02:18:00.000Z', 'turn-end', { stopReason: 'stop', cacheRead: 100, cacheWrite: 10, cost: 0.5, priced: true }),
+  line('2026-12-16T02:19:00.000Z', 'turn-end', { stopReason: 'stop', cacheRead: 100, cacheWrite: 10, cost: 0.25, priced: true }),
+  line('2026-12-16T02:20:00.000Z', 'turn-end', { stopReason: 'stop', cacheRead: 100, cacheWrite: 10, cost: 0, priced: false }),
+].join('\n') + '\n';
+
+test('S2 summary: failed turns are counted by reason with their detail, and a reason that is not enumerated is not shown', () => {
+  const s = summarizeTrace(OBSERVED);
+  assert.deepEqual(s.errors, { 'binary-missing': 1, 'process-exited': 1, 'api-error': 1, '?': 1 });
+  assert.deepEqual(s.errorTurns.map((e) => [e.t, e.reason, e.detail]), [
+    ['2026-12-16T02:08:23.615Z', 'binary-missing', 'binary'],
+    ['2026-12-16T02:09:01.000Z', 'process-exited', 'stream, code 129'],
+    ['2026-12-16T02:10:01.000Z', 'api-error', 'stream, status 529, overloaded_error'],
+    ['2026-12-16T02:11:01.000Z', '?', ''],
+  ]);
+  const text = formatTraceSummary(s, 'f');
+  assert.match(text, /^Failed turns: 4 \(binary-missing 1, process-exited 1, api-error 1, \? 1\)$/m);
+  assert.match(text, /^ {2}2026-12-16T02:08:23\.615Z {2}binary-missing \(binary\)$/m);
+  assert.match(text, /^ {2}2026-12-16T02:09:01\.000Z {2}process-exited \(stream, code 129\)$/m);
+  assert.match(text, /^ {2}2026-12-16T02:10:01\.000Z {2}api-error \(stream, status 529, overloaded_error\)$/m);
+  assert.ok(!text.includes('free text') && !text.includes('Secret'));
+});
+
+test('S2 summary: tool uses are totalled across turns, with the unmatched ones, orphans and refused calls', () => {
+  const s = summarizeTrace(OBSERVED);
+  assert.deepEqual(s.toolUse, { turns: 2, emitted: 4, answered: 3, unmatched: 1, orphans: 2, byId: 2, byArgs: 1, refused: 1 });
+  assert.match(formatTraceSummary(s, 'f'), /^Tool uses: 4 emitted, 3 answered \(3 matched: 2 by id, 1 by name and arguments\), 1 unmatched, 2 orphan results, 1 refused$/m);
+});
+
+test('S2 summary: cache plateaus are counted and listed with the first differing message and what changed', () => {
+  const s = summarizeTrace(OBSERVED);
+  assert.deepEqual(s.plateaus.map((p) => [p.t, p.streak, p.read, p.write, p.diffIndex, p.newProcess, p.systemChanged, p.toolsChanged]), [
+    ['2026-12-16T02:14:00.000Z', 2, 1_000, 30_000, 4, false, false, false],
+    ['2026-12-16T02:15:00.000Z', 3, 2_000, 40_000, -1, true, true, true],
+  ]);
+  const text = formatTraceSummary(s, 'f');
+  assert.match(text, /^Cache plateaus \(2 or more turns in a row mostly writing the cache\): 2, longest 3 turns$/m);
+  assert.match(text, /^ {2}2026-12-16T02:14:00\.000Z {2}turn 2 {2}1,000 read, 30,000 written {2}first difference at message 4$/m);
+  assert.match(text, /^ {2}2026-12-16T02:15:00\.000Z {2}turn 3 {2}2,000 read, 40,000 written {2}new process; system prompt changed; tools changed$/m);
+});
+
+test('S2 summary: process ends say who ended them, the binary\'s events are totalled and the cost is summed', () => {
+  const s = summarizeTrace(OBSERVED);
+  assert.deepEqual(s.endedBy, { extension: 1, external: 1, self: 1 });
+  assert.deepEqual(s.binary, { lockWaits: 2, tookOver: 1, timedOut: 1, longestWaitMs: 30_000, usesRegistered: 1, recordsSwept: 5, foldersRemoved: 1 });
+  assert.deepEqual(s.cost, { total: 0.75, pricedTurns: 2, unpricedTurns: 1 });
+  const text = formatTraceSummary(s, 'f');
+  assert.match(text, /^Process ends: idle-timeout 1, exit 2$/m);
+  assert.match(text, /^Ended by: extension 1, external 1, self 1$/m);
+  assert.deepEqual(s.externalEnds, [{ t: '2026-12-16T02:16:01.000Z', process: 'bbbbbbbb', code: 129, signal: undefined, impliedSignal: 'SIGHUP' }]);
+  assert.match(text, /^ {2}2026-12-16T02:16:01\.000Z {2}bbbbbbbb {2}ended from outside: exit 129 \(SIGHUP\)$/m);
+  assert.match(text, /^Binary: 2 lock waits \(1 taken over, 1 timed out, longest 30\.0 s\), 1 use registered, 5 dead records swept, 1 folder removed$/m);
+  assert.match(text, /^API-equivalent cost: \$0\.75 over 2 turns \(1 not priced\)$/m);
+});
+
+test('S2 summary: a trace with none of the new events shows none of the new lines, and the old events read as before', () => {
+  const text = formatTraceSummary(summarizeTrace(TRACE), 'f');
+  for (const heading of ['Failed turns', 'Tool uses', 'Cache plateaus', 'Ended by', 'Binary:', 'API-equivalent cost']) assert.ok(!text.includes(heading), heading);
+});

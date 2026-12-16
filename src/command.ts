@@ -12,6 +12,7 @@ import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
 import { markLoggedOut } from './provider/context.ts';
 import { formatTraceSummary, summarizeTrace } from './trace-summary.ts';
 import { TRACE_ENV, traceFileName } from './trace.ts';
+import { USAGE_FILE } from './usage.ts';
 import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, IDLE_COMPACTIONS, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode, type IdleCompaction } from './settings.ts';
 
 export interface Owner {
@@ -48,7 +49,7 @@ export const COMMANDS = {
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, and the settings' },
   'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window, the trace, idle compaction and the API-equivalent cost' },
-  'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes and cache breaks with their reasons (needs Trace on in /claude-settings)' },
+  'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes and cache breaks with their reasons, failed turns by cause, tool calls answered, cache plateaus, plan usage and cost (needs Trace on in /claude-settings)' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
 
@@ -226,6 +227,8 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   await rm(paths.traceDir, { recursive: true, force: true });
   // And the error output of a Claude Code process that exited mid-turn: it can quote the conversation.
   await rm(join(paths.data, 'claude-stderr.log'), { force: true });
+  // And the plan usage shared by the sessions: it is this account's, not the next one's.
+  await rm(join(paths.data, USAGE_FILE), { force: true });
   out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
   return 0;
 }

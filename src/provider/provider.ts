@@ -49,7 +49,9 @@ import {
   assertNotBlocked, classifiedMessage, declinedMessage, EXTRA_USAGE_REJECTION, guardExtraUsage, limitMessage, billedToExtraUsage, sideTurnMessage,
   type ExtraUsageHooks, type RateLimitInfo,
 } from '../billing.ts';
+import type { BinaryNote } from '../binary.ts';
 import { apiListRates, withListRates, type RatesLookup } from '../cost.ts';
+import { reportedUsage } from '../usage.ts';
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
 import { openTrace, type Trace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
@@ -57,6 +59,10 @@ import {
   inspectContext, inspectTranscript, keepContext, keepTranscript, loggedOutSince, markOf, notesOf, pruneContext, pruneTranscripts, restoreTranscript, touchContext,
   type Mark, type NativeMiss,
 } from './context.ts';
+import {
+  apiFailure, CacheWatch, checkpoints, classifyFailure, endedBy, failure, impliedSignal, PLATEAU_STREAK, reasoned, toolUseAccounting,
+  type Drift, type Failure, type Stage, type ToolUseAccounting,
+} from './observe.ts';
 import { TOOL_PREFIX, fingerprint, liveInput, sessionFile, systemKey, systemReminder, toAnthropic, toAnthropicWithIds, toolId, type Message } from './history.ts';
 
 export { ASK_QUESTION, EXTRA_USAGE_WARNING, type ExtraUsageHooks } from '../billing.ts';
@@ -69,8 +75,11 @@ export const WARM_IDLE_MS = 55 * 60_000;
 
 export interface ServiceOptions {
   paths: DataPaths;
-  /** The pinned binary's path; it throws, with what the owner should do, when the binary cannot be used. */
-  binary: () => Promise<string>;
+  /**
+   * The pinned binary's path; it throws, with what the owner should do, when the binary cannot be used. It is given a callback for
+   * the events the diagnostic trace records about the binary (see `BinaryOptions.note`) when the trace is on for the turn.
+   */
+  binary: (note?: BinaryNote) => Promise<string>;
   /** The extension's settings, read again for every turn (default: the settings file in `paths.data`). */
   settings?: () => ClaudeSettings;
   /** At most this many warm processes; the least recently used one is closed first (default 8). */
@@ -263,6 +272,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   const lastTurns = new Map<string, { model: Model<string>; messages: Message[]; opts: SimpleStreamOptions; end: ConversationEnd }>();
   const trace = options.trace ?? openTrace(paths, settings);
   const noTrace: TraceFn = () => {};
+  // The turns of each session whose cache is mostly written (see observe.ts), and the plan usage each session was last told.
+  const watch = new CacheWatch();
+  const usageSeen = new Map<string, string>();
   const idOf = (p: Pooled) => p.sessionId.slice(0, 8);
 
   /**
@@ -289,7 +301,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
    */
   function sideStop(side: Side): Error {
     side.extraUsage = true;
-    return new Error(sideTurnMessage());
+    return failure('extra-usage-side-turn', sideTurnMessage());
   }
   const sideAsks = (side: Side | undefined, current: ClaudeSettings, session: string): side is Side =>
     side !== undefined && current.extraUsage === 'ask' && !options.extraUsage?.allowed?.has(session);
@@ -356,13 +368,47 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     let recordable = false;
     let tr = noTrace;
     const startedAt = Date.now();
-    // What the API reported about the response that the trace records (see `cacheMissReason`).
-    const reported: { cacheMissReason?: string; entry?: string } = {};
+    // What the API reported about the response that the trace records (see `cacheMissReason`); `priced`: the turn's cost was asked for
+    // (the API-equivalent cost is on) and whether the catalog had a price for the model.
+    const reported: { cacheMissReason?: string; entry?: string; priced?: boolean } = {};
+    // Where the turn is, which names the cause of a failure that nothing more specific does (see `classifyFailure`).
+    let stage: Stage = 'setup';
+    // What the trace compares this turn with (computed only when it is on): how the last answer's tool calls were answered, how
+    // the request differs from the session's last turn, and what it asked.
+    let accounting: ToolUseAccounting | undefined;
+    let drift: Drift | undefined;
+    let shape: { fps: string[]; systemKeys: string[]; systemHash: string; toolsHash: string } | undefined;
+    // A session's calls with no tools (a reviewer, a compaction) are conversations of their own: they are watched apart.
+    let watched = opts.sessionId ?? 'no-session';
     // The end of the turn is recorded after anything else it does, and never fails it: with the trace off nothing is computed.
-    const traceEnd = () => { if (tr === noTrace) return; try { tr('turn-end', usageFields(output, proc, startedAt, reported.cacheMissReason)); } catch { /* the trace only observes */ } };
+    const traceEnd = (why?: Failure) => {
+      if (tr === noTrace) return;
+      try {
+        const toolUses = output.stopReason === 'toolUse' ? output.content.filter((c) => c.type === 'toolCall').length : 0;
+        const matches = proc?.takeMatches();
+        if (accounting || (matches && (matches.byId || matches.byArgs || matches.refused))) {
+          tr('tool-use', { process: proc && idOf(proc), ...(accounting ?? {}), byId: matches?.byId ?? 0, byArgs: matches?.byArgs ?? 0, refused: matches?.refused ?? 0 });
+        }
+        tr('turn-end', {
+          ...usageFields(output, proc, startedAt, reported.cacheMissReason), ...(why ?? {}), ...(toolUses ? { toolUses } : {}),
+          ...(reported.priced !== undefined ? { cost: Math.round((output.usage.cost?.total ?? 0) * 1e6) / 1e6, priced: reported.priced } : {}),
+        });
+        // A turn that answered: is the session's cache mostly being written, turn after turn?
+        if (!why && proc && shape && drift) {
+          const { cacheRead: read, cacheWrite: write } = output.usage;
+          const { streak, newProcess } = watch.end(watched, read, write, { seen: [...proc.seen], systemKeys: shape.systemKeys, systemHash: shape.systemHash, toolsHash: shape.toolsHash, process: idOf(proc) });
+          if (streak >= PLATEAU_STREAK) {
+            tr('cache-plateau', {
+              process: idOf(proc), streak, read, write, share: Math.round((read / (read + write)) * 100) / 100, newProcess, messages: shape.fps.length,
+              ...drift, checkpoints: checkpoints(shape.fps),
+            });
+          }
+        }
+      } catch { /* the trace only observes */ }
+    };
     try {
-      if (closed) throw new Error(`${PROVIDER_ID} provider is closed`);
-      if (model.provider !== PROVIDER_ID) throw new Error(`this extension serves ${PROVIDER_ID}, not ${model.provider}`);
+      if (closed) throw failure('provider-closed', `${PROVIDER_ID} provider is closed`);
+      if (model.provider !== PROVIDER_ID) throw failure('wrong-provider', `this extension serves ${PROVIDER_ID}, not ${model.provider}`);
       signal?.throwIfAborted();
       start();
       const systemPrompt = piAi.getCurrentSystemPrompt(context.messages);
@@ -372,6 +418,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       const effort = effortOf(model, opts.reasoning);
       const maxTokens = opts.maxTokens;
       recordable = !side && opts.sessionId !== undefined && tools.length > 0;
+      if (!tools.length) watched += '/one-shot';
       const want: Want = { model: model.id, effort, tools };
       const current = settings();
       // The system prompt is not part of it: a warm process takes later system messages as reminders.
@@ -382,28 +429,40 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       const fps = conversation.map(fingerprint);
       if (trace.enabled(current.trace)) {
         tr = trace.at(opts.sessionId, true);
+        const toolsHash = trace.hash(JSON.stringify(tools));
+        const systemHash = trace.hash(systemPrompt);
         tr('turn', {
           session: opts.sessionId, model: model.id, effort, maxTokens, claudeCodeContext: current.claudeCodeContext, tools: tools.length,
-          toolsHash: trace.hash(JSON.stringify(tools)), systemHash: trace.hash(systemPrompt), systemMessages: systemMessages.length,
+          toolsHash, systemHash, systemMessages: systemMessages.length,
           messages: conversation.length, pool: pool.size,
         });
+        try {
+          // A copy: the process takes `fps` as what it has seen and adds the answer to it.
+          shape = { fps: [...fps], systemKeys: system.keys, systemHash, toolsHash };
+          drift = watch.drift(watched, shape);
+          accounting = toolUseAccounting(conversation);
+        } catch { /* the trace only observes */ }
       }
       // A session that declined Extra Usage is not sent again (on any model) until it is accepted for the session.
+      stage = 'extra-usage';
       const sessionKey = opts.sessionId ?? `conversation:${fps[0] ?? 'empty'}`;
       const hooks = options.extraUsage ?? {};
       if (current.extraUsage === 'ask' && hooks.declined?.has(sessionKey) && !hooks.allowed?.has(sessionKey)) {
-        throw side ? sideStop(side) : new Error(declinedMessage('turn', hooks.interactive?.() ?? true));
+        throw side ? sideStop(side) : failure('extra-usage-declined', declinedMessage('turn', hooks.interactive?.() ?? true));
       }
       // A strict session already billed to Extra Usage is not sent again until the mode changes, allow-session or the plan window resets.
-      assertNotBlocked(hooks, current, sessionKey);
+      try { assertNotBlocked(hooks, current, sessionKey); } catch (error) { throw reasoned(error as Error, 'extra-usage-blocked'); }
       const payload = (input: unknown, history?: unknown) => opts.onPayload?.({
         model: model.id, systemPrompt, claudeCodeContext: current.claudeCodeContext, effort, maxTokens, tools, ...(history ? { history } : {}), input,
       }, model);
 
+      stage = 'continue';
       proc = await continueWarm(configKey, want, system, conversation, fps, payload, opts?.sessionId, tools.length === 0, { current, sessionKey, signal, side }, { tr, config });
       if (!proc) {
-        const claudePath = await options.binary();
-        if (closed) throw new Error(`${PROVIDER_ID} provider is closed`);
+        stage = 'binary';
+        const claudePath = await options.binary(tr === noTrace ? undefined : tr);
+        stage = 'spawn';
+        if (closed) throw failure('provider-closed', `${PROVIDER_ID} provider is closed`);
         signal?.throwIfAborted();
         // A new process gets the conversation as a native session file, in a working folder kept per conversation.
         const conversationKey = opts.sessionId ?? fps[0] ?? 'empty';
@@ -491,18 +550,26 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         const spawned = proc;
         void spawned.exited.then(() => {
           pool.delete(spawned);
-          trace.at(spawned.session)('process-end', { process: idOf(spawned), cause: spawned.endCause ?? 'exit', code: spawned.exit?.code ?? null, signal: spawned.exit?.signal ?? null });
+          const by = endedBy(spawned.endCause, spawned.exit);
+          const implied = by === 'external' ? impliedSignal(spawned.exit?.code) : undefined;
+          trace.at(spawned.session)('process-end', {
+            process: idOf(spawned), cause: spawned.endCause ?? 'exit', code: spawned.exit?.code ?? null, signal: spawned.exit?.signal ?? null,
+            by, ...(implied ? { impliedSignal: implied } : {}),
+          });
         });
         tr('decision', {
           decision: 'new-process', process: idOf(spawned), resume: native ? 'native' : 'rebuilt', resumedMessages, ...rebuilt, ...(nativeMiss ? { nativeMiss } : {}),
         });
         // This session's conversation went somewhere its idle processes cannot follow (a compaction, a branch): they
-        // would never be continued. Only those with the same settings and leading prompt: a reviewer or compaction call
-        // of the same session (no tools) has its own system prompt, or reuses it, and must not end a warm process with tools.
+        // would never be continued. Only those with the same settings, and between conversations with tools whatever
+        // their leading prompt (pi's compaction replaces the base prompt and the later system messages with one
+        // message that holds them all, so the leading prompt of the compacted conversation is not the old process's).
+        // A reviewer or compaction call of the same session (no tools) has its own system prompt, or reuses it, and must
+        // not end a warm process with tools; one-shot processes are only ended by a call with the same leading prompt.
         if (opts.sessionId !== undefined) {
           for (const p of pool) {
-            if (p.session === opts.sessionId && p.configKey === configKey && p.system[0] === spawned.system[0]
-              && (tools.length > 0 || p.oneShot) && !p.busy && !p.awaiting.length) retire(p, 'session-sibling');
+            const sameKind = tools.length > 0 && !p.oneShot || p.oneShot && p.system[0] === spawned.system[0];
+            if (p.session === opts.sessionId && p.configKey === configKey && sameKind && !p.busy && !p.awaiting.length) retire(p, 'session-sibling');
           }
         }
         if (pool.size >= maxProcesses) {
@@ -517,11 +584,12 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         await proc.ready;
         proc.send(live);
       }
+      stage = 'stream';
       proc.seen = fps;
       if (side) side.proc = proc;
       // The request is set up: Claude Code has the input.
       stream.push({ type: 'start', partial: output });
-      await consume(proc, model, output, stream, opts, current, sessionKey, reported, side);
+      await consume(proc, model, output, stream, opts, current, sessionKey, reported, tr, side);
       proc.seen.push(fingerprint(output as unknown as Message));
       // Where this answer is in Claude Code's transcript (its last entry), for the next process to resume from.
       if (proc.contextKey !== undefined && reported.entry) {
@@ -544,6 +612,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     } catch (e) {
       // The conversation's last turn did not end: there is no answer to continue from.
       if (recordable) lastTurns.delete(opts.sessionId!);
+      // Why, before the process is stopped: how it ended is part of it.
+      let why: Failure | undefined;
+      try { why = classifyFailure(e, { aborted: signal?.aborted === true, stage, proc }); } catch { /* the trace only observes */ }
       // An abort lets Claude Code exit on its own; anything else is not trusted to.
       if (proc) {
         // A process that has already exited ended itself: the exit is its cause.
@@ -553,7 +624,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         if (signal?.aborted) void proc.stop(); else proc.kill();
       }
       output.stopReason = signal?.aborted ? 'aborted' : 'error';
-      traceEnd();
+      traceEnd(why ?? { reason: 'unclassified', phase: stage });
       output.errorMessage = signal?.aborted ? 'Request was aborted' : e instanceof Error ? e.message : String(e);
       stream.push({ type: 'error', reason: output.stopReason, error: output });
       stream.end();
@@ -584,10 +655,11 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     // conversation with tools would retire as its sibling (`retire(p, 'session-sibling')` below, same conditions) is
     // retired now instead, so the new process waits for it to exit and resumes the transcript it keeps, cut at the last
     // answer pi's history shares with it, not rebuilt from pi's messages. Other sessions' processes, one-shot calls and
-    // processes with a tool call pending are left as they were.
+    // processes with a tool call pending are left as they were. The leading system message is not compared: after a
+    // compaction pi's one leading message holds the base prompt and every later system message, so it is not the one the
+    // process started with, and the process would be left to its idle timeout.
     const leftHistory = (p: Pooled) => {
-      if (session !== undefined && p.session === session && !oneShot && !p.oneShot && p.configKey === configKey
-        && p.system[0] === system.keys[0] && !p.awaiting.length) retire(p, 'session-sibling');
+      if (session !== undefined && p.session === session && !oneShot && !p.oneShot && p.configKey === configKey && !p.awaiting.length) retire(p, 'session-sibling');
     };
     for (const p of pool) {
       if (!p.alive) { skip(p, 'not-alive'); pool.delete(p); continue; }
@@ -613,17 +685,18 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       await guardLateBilling(p, billing);
       const rest = conversation.slice(p.seen.length);
       const fits = p.configKey === configKey && p.system.length <= system.keys.length && p.system.every((k, i) => k === system.keys[i]);
-      // The tool results the process awaits, which may be followed by user messages (a note pi or an extension adds, a
-      // steering message): the results answer Claude's calls and the messages, as one input in order, go to the same
-      // request. Without all the results, or past the reminder cap, it is a new process.
-      const lead = rest.findIndex((m) => m?.role !== 'toolResult');
-      const answers = lead < 0 ? rest : rest.slice(0, lead);
-      const following = lead < 0 ? [] : rest.slice(lead);
+      // The tool results the process awaits, with user messages among them or after them (a note pi or an extension adds,
+      // a steering message; an extension's message can land before the results): the results answer Claude's calls and the
+      // messages, as one input in the order they came, go to the same request. Without all the results, with anything
+      // else among them (an answer this process did not give), or past the reminder cap, it is a new process.
+      const answers = rest.filter((m) => m?.role === 'toolResult');
+      const following = rest.filter((m) => m?.role === 'user');
+      const onlyThose = answers.length + following.length === rest.length;
       const results = new Map<string, ToolResult>(answers.map((m: any) => [toolId(m.toolCallId), m as ToolResult]));
       const answered = p.awaiting.length > 0 && p.awaiting.every((a) => results.has(a.id));
       const toolReminder = fits && following.length ? systemReminder(system.messages.slice(p.system.length)) : '';
       const capped = following.length > 0 && !within(p.reminded, toolReminder.length);
-      if (fits && answered && following.every((m) => m?.role === 'user') && !capped) {
+      if (fits && answered && onlyThose && !capped) {
         p.busy = true;
         await updateOrRetire(p, want, skip);
         const input = following.length ? [...(toolReminder ? [{ type: 'text', text: toolReminder }] : []), ...(toAnthropic(following)[0]?.content ?? [])] : [];
@@ -661,7 +734,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       else if (!fits) skip(p, p.system[0] !== system.keys[0] ? 'system-prompt-changed' : 'system-messages-changed');
       else if (p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) skip(p, 'tool-results-missing');
       else if (!p.awaiting.length && rest.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: reminder.length, allowance: allowance() });
-      else if (answered && following.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: toolReminder.length, allowance: allowance() });
+      else if (answered && onlyThose) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: toolReminder.length, allowance: allowance() });
       else skip(p, 'new-input-not-continuable', { roles: rest.map((m) => m?.role) });
       retire(p, 'not-continuable');
     }
@@ -685,7 +758,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       await guardExtraUsage({ ...(options.extraUsage ?? {}), warn: undefined }, billing.current, billing.sessionKey, billing.signal, reports.at(-1).rate_limit_info);
     } catch (e) {
       retire(p, 'billing-guard');
-      throw e;
+      throw reasoned(e as Error, 'extra-usage-stopped');
     }
   }
 
@@ -696,13 +769,13 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     } catch (e) {
       skip(p, 'update-refused');
       retire(p, 'update-refused');
-      throw e;
+      throw reasoned(e as Error, 'update-refused');
     }
   }
 
   /** Reads one API response from the process and streams it into `output` as pi-ai's events. */
   async function consume(proc: Pooled, model: Model<string>, output: AssistantMessage, stream: AssistantMessageEventStream,
-    opts: SimpleStreamOptions, current: ClaudeSettings, session: string, reported: { cacheMissReason?: string; entry?: string }, side?: Side): Promise<void> {
+    opts: SimpleStreamOptions, current: ClaudeSettings, session: string, reported: { cacheMissReason?: string; entry?: string; priced?: boolean }, tr: TraceFn, side?: Side): Promise<void> {
     const signal = opts.signal;
     // Anthropic block index → the block in `output.content`; a tool call keeps its arguments' JSON text.
     const open = new Map<number, { index: number; json?: string }>();
@@ -713,7 +786,12 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const usage = output.usage;
     // The model as the usage is priced: the subscription's (cost 0) unless the owner turned on the API-equivalent cost and
     // the catalog has this model (see cost.ts); a turn is priced with the setting read when it started.
-    const priced = current.apiCost ? withListRates(model, await (options.rates ?? apiListRates)(model.id, options.onCostUnpriced)) : model;
+    let priced = model;
+    if (current.apiCost) {
+      const rates = await (options.rates ?? apiListRates)(model.id, options.onCostUnpriced);
+      priced = withListRates(model, rates);
+      reported.priced = rates !== undefined;
+    }
     // A turn can be several responses (see `settle`): Claude Code reports usage per response, `carried` is what the earlier
     // ones counted, and `own` is the response that is streaming.
     const carried: Partial<Record<UsageField, number>> = {};
@@ -745,12 +823,30 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       if (guarded) return;
       guarded = true;
       if (sideAsks(side, current, session)) throw sideStop(side);
-      await guardExtraUsage(options.extraUsage ?? {}, current, session, signal, info);
+      try {
+        await guardExtraUsage(options.extraUsage ?? {}, current, session, signal, info);
+      } catch (error) {
+        throw reasoned(error as Error, 'extra-usage-stopped');
+      }
       signal?.throwIfAborted();
+    };
+    // The plan windows a report names, told to the trace again only when they changed since the session was last told.
+    const noteUsage = (info: RateLimitInfo) => {
+      if (tr === noTrace) return;
+      try {
+        const windows = reportedUsage(info);
+        const key = JSON.stringify(windows);
+        if (usageSeen.get(session) === key) return;
+        usageSeen.delete(session);
+        usageSeen.set(session, key);
+        for (const old of usageSeen.keys()) { if (usageSeen.size <= MAX_RECORDED) break; usageSeen.delete(old); }
+        tr('usage', windows);
+      } catch { /* the trace only observes */ }
     };
     const billing = async (info: RateLimitInfo) => {
       // A listener (the usage tracker) never skips the Extra Usage guard below or fails the turn, as in web/run.ts.
       try { options.onRateLimit?.(info); } catch { /* observation only */ }
+      noteUsage(info);
       proc.overage = billedToExtraUsage(info);
       if (proc.overage) await guard(info);
       limit = info.status === 'rejected' ? info : undefined;
@@ -803,17 +899,18 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     try {
       for (;;) {
         const e = await proc.next(signal);
-        if (e === undefined) throw new Error('the claude process ended before the response finished');
-        if (e.type === 'exit') throw new Error(exitMessage(e.code, String(e.stderr ?? ''), paths.data, proc.born));
+        if (e === undefined) throw failure('process-exited', 'the claude process ended before the response finished');
+        if (e.type === 'exit') throw failure('process-exited', exitMessage(e.code, String(e.stderr ?? ''), paths.data, proc.born));
         await opts.onProviderStreamEvent?.(e, model);
         // Claude Code keeps streaming into the queue while a hook or the guard is awaited, so an abort meanwhile must
         // end the turn here: the queued events would otherwise finish it as done.
         signal?.throwIfAborted();
         if (e.type === 'result' && e.is_error) {
-          if (limit) throw new Error(limitMessage(limit));
+          if (limit) throw failure('limit-reached', limitMessage(limit));
           const text = String(e.result ?? ((e.errors ?? []).join('; ') || e.subtype));
-          if (EXTRA_USAGE_REJECTION.test(text)) throw new Error(classifiedMessage(text));
-          throw new Error(`claude: ${text}`);
+          if (EXTRA_USAGE_REJECTION.test(text)) throw failure('extra-usage-rejected', classifiedMessage(text));
+          const api = apiFailure(e, text);
+          throw failure(api.reason, `claude: ${text}`, api.detail);
         }
         if (e.type === 'rate_limit_event') {
           await billing(e.rate_limit_info ?? {});
@@ -831,12 +928,12 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         // result that is late for the turn before has no synthetic message and a turn behind it.
         if (e.type === 'result' && (synthetic || e.num_turns === 0)) {
           const text = typeof e.result === 'string' ? e.result.slice(0, 200) : '';
-          throw new Error(`claude answered ${text ? `"${text}" ` : ''}itself, without calling the model, so there is no response to show (a message that starts with "/" can be read as a Claude Code command)`);
+          throw failure('answered-itself', `claude answered ${text ? `"${text}" ` : ''}itself, without calling the model, so there is no response to show (a message that starts with "/" can be read as a Claude Code command)`);
         }
         if (e.type !== 'stream_event') continue;
         const ev = e.event ?? {};
         if (ev.type === 'message_start') {
-          if (ev.message?.model === SYNTHETIC_MODEL) throw new Error('claude sent a message of its own (model <synthetic>), not a response from the API');
+          if (ev.message?.model === SYNTHETIC_MODEL) throw failure('synthetic-message', 'claude sent a message of its own (model <synthetic>), not a response from the API');
           if (ev.message?.id) output.responseId = String(ev.message.id);
           if (ev.message?.model && ev.message.model !== model.id) output.responseModel = String(ev.message.model);
           reported.cacheMissReason = cacheMissReason(ev.message?.diagnostics) ?? reported.cacheMissReason;
@@ -905,9 +1002,9 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         } else if (ev.type === 'message_stop') {
           // As pi-ai's Anthropic provider maps them; a refusal or an unknown reason is an error, and the process goes.
           const raw = output.rawStopReason;
-          if (raw === 'refusal') throw new Error('The model refused to complete the request');
-          if (raw === 'sensitive') throw new Error('Provider stopped with: sensitive');
-          if (!['end_turn', 'pause_turn', 'stop_sequence', 'tool_use', 'max_tokens'].includes(String(raw))) throw new Error(`Unhandled stop reason: ${raw}`);
+          if (raw === 'refusal') throw failure('refusal', 'The model refused to complete the request');
+          if (raw === 'sensitive') throw failure('sensitive-stop', 'Provider stopped with: sensitive');
+          if (!['end_turn', 'pause_turn', 'stop_sequence', 'tool_use', 'max_tokens'].includes(String(raw))) throw failure('unhandled-stop-reason', `Unhandled stop reason: ${raw}`);
           let continues: boolean;
           try {
             continues = await settle();
@@ -917,7 +1014,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
             throw error;
           }
           if (continues) {
-            if (++followUps > MAX_FOLLOW_UPS) throw new Error(`Claude Code went on by itself more than ${MAX_FOLLOW_UPS} times in one turn; the turn was stopped`);
+            if (++followUps > MAX_FOLLOW_UPS) throw failure('too-many-follow-ups', `Claude Code went on by itself more than ${MAX_FOLLOW_UPS} times in one turn; the turn was stopped`);
             // Claude Code makes another request in this turn: this response was empty, or its calls were answered by Claude
             // Code itself, so they are not pi's to run (pi would answer a tool it does not have with an error Claude Code
             // never sees). What this response showed stays; the turn's answer is the last response, and the usage is the sum.
@@ -933,8 +1030,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           // Nothing was said and nothing was called in the turn (text an earlier response showed before calls Claude Code
           // answered itself stays, and is the answer): pi would show a blank answer.
           const visible = shown || output.content.some((b) => b.type === 'text' && b.text.length > 0);
-          if (!visible && raw === 'max_tokens') throw new Error('Claude Code\'s answer reached the output limit before it showed any text or tool call (raise the max tokens, or lower the thinking effort)');
-          if (!visible) throw new Error(`Claude Code's answer was empty: no text and no tool calls${followUps ? ', even after Claude Code asked again' : ''}`);
+          if (!visible && raw === 'max_tokens') throw failure('output-limit', 'Claude Code\'s answer reached the output limit before it showed any text or tool call (raise the max tokens, or lower the thinking effort)');
+          if (!visible) throw failure('empty-answer', `Claude Code's answer was empty: no text and no tool calls${followUps ? ', even after Claude Code asked again' : ''}`);
           output.stopReason = raw === 'tool_use' ? 'toolUse' : raw === 'max_tokens' ? 'length' : 'stop';
           return;
         }

@@ -291,6 +291,16 @@ test('(R1-001) logout records when it ran, for processes started before it (they
   assert.ok(!existsSync(alone.data), 'nothing was kept, so nothing is left');
 });
 
+test('logout also removes usage.json, the plan usage of the account that signs out', async () => {
+  const paths = scratch();
+  signIn(paths);
+  writeFileSync(join(paths.data, 'usage.json'), '{}', { mode: 0o600 });
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-logout', '', owner, paths, fakeDeps().deps), 0);
+  assert.ok(!existsSync(join(paths.data, 'usage.json')), 'another account must not see these limits');
+  assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
+});
+
 test('S2: logout also removes claude-stderr.log, the error output of a process that exited mid-turn, and the printed text is the same', async () => {
   const paths = scratch();
   signIn(paths);

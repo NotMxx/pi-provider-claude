@@ -105,6 +105,8 @@ export class ClaudeProcess {
   exited: Promise<number | null>;
   /** How the process ended (set when it has): its exit code and the signal or start error that ended it. */
   exit?: { code: number | null; signal: string | null };
+  /** The errno code (`ENOENT`, `EACCES`...) of a start that failed: the binary is missing or cannot be executed. */
+  spawnError?: string;
   lastUsed = Date.now();
   model: string;
   effort?: string;
@@ -130,6 +132,7 @@ export class ClaudeProcess {
   private results = new Map<string, ToolResult>();
   private requests = new Map<string, (response: any) => void>();
   private nextRequest = 0;
+  private matched = { byId: 0, byArgs: 0, refused: 0 };
 
   constructor(launch: ClaudeLaunch) {
     this.tools = launch.tools;
@@ -207,7 +210,10 @@ export class ClaudeProcess {
       this.child.on('exit', (code, sig) => finish(code, sig));
       this.child.on('error', (error: NodeJS.ErrnoException) => {
         // An error after a start (a failed kill) leaves the process running; only a failed start ends it.
-        if (this.child.pid === undefined) finish(null, error.code ?? error.message);
+        if (this.child.pid === undefined) {
+          if (typeof error.code === 'string') this.spawnError = error.code;
+          finish(null, error.code ?? error.message);
+        }
       });
     });
     createInterface({ input: this.child.stdout! }).on('line', (line) => {
@@ -341,11 +347,13 @@ export class ClaudeProcess {
       if (index < 0 && !this.awaiting.length) { i++; continue; }
       if (index < 0) {
         this.calls.splice(i, 1);
+        this.matched.refused++;
         call.reply({ content: [{ type: 'text', text: `pi has no pending call ${call.name} with these arguments` }], isError: true });
         continue;
       }
       const expected = this.awaiting[index];
       if (!this.results.has(expected.id)) { i++; continue; }
+      if (call.toolUseId !== undefined) this.matched.byId++; else this.matched.byArgs++;
       this.calls.splice(i, 1);
       this.awaiting.splice(index, 1);
       const result = this.results.get(expected.id)!;
@@ -354,6 +362,16 @@ export class ClaudeProcess {
       const content = userBlocks(result.content).map((b: any) => b.type === 'text' ? b : { type: 'image', data: b.source.data, mimeType: b.source.media_type });
       call.reply({ content, isError: result.isError === true });
     }
+  }
+
+  /**
+   * How the calls Claude Code made were answered since this was last asked, and the count starts again: by the `tool_use` id
+   * they named, by name and arguments (a Claude Code that names none), or refused because pi had no such pending call.
+   */
+  takeMatches(): { byId: number; byArgs: number; refused: number } {
+    const taken = this.matched;
+    this.matched = { byId: 0, byArgs: 0, refused: 0 };
+    return taken;
   }
 
   /** The next stream-json event, or undefined once the process is gone. */
