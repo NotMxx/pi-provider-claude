@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test as nodeTest } from 'node:test';
+import { NOT_MAC, scriptTest as nodeTest } from './fixtures/platform.ts';
 import { normalizeContext, type AssistantMessageEvent, type Message, type Provider } from '@earendil-works/pi-ai';
 import { binaryPath, claudePlatform, DownloadDeclined, PINNED } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';
@@ -67,7 +67,8 @@ function load(paths: DataPaths, ui: { confirm?: boolean[]; inputs?: (string | un
     setActiveTools: (names: string[]) => { active.splice(0, active.length, ...names); activeSets.push([...names]); },
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
   };
-  createExtension({ paths, ensureBinary, gentleConfigHome, ...(now ? { now } : {}), ...(limiter ? { limiter } : {}), ...more })(pi);
+  // The sign-in is the file here, as on Linux and Windows; the macOS tests say `platform: 'darwin'`.
+  createExtension({ paths, ensureBinary, gentleConfigHome, platform: NOT_MAC, ...(now ? { now } : {}), ...(limiter ? { limiter } : {}), ...more })(pi);
   const emit = async (event: string, data: object = {}) => { for (const h of handlers.get(event) ?? []) await h({ type: event, ...data }, ctx); };
   /** Runs a registered tool as pi's agent loop would. */
   const callTool = (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute('call-1', params, signal, undefined, ctx);
@@ -1563,5 +1564,117 @@ test('S2 footer: in plain pi the usage figure is shown only while our model is a
   pi.setProvider(PROVIDER_ID);
   await pi.emit('agent_start');
   assert.deepEqual(lastStatus(pi), [KEY, 'Claude 5h 42% · week 18%']);
+  await pi.emit('session_shutdown');
+});
+
+// ---- macOS and Windows (experimental) ----
+
+/** Claude Code's `result` error for a turn: what it says when the owner is not signed in (as Claude Code words it, not this extension). */
+const CLAUDE_SAYS = 'Not logged in · Please run /login';
+
+test('on macOS a turn with no credentials file goes on to Claude Code, which reports a missing sign-in itself (the Keychain is never read); on Linux the extension stops it first', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ error: CLAUDE_SAYS }] }]);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const mac = await turn(load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'darwin' }).providers[0]!, [user('Hi')]);
+  assert.equal(mac.msg.stopReason, 'error');
+  // Claude Code says "Please run /login", which is pi's own command: the owner is told this extension's.
+  assert.equal(mac.msg.errorMessage, 'Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.');
+  assert.doesNotMatch(mac.msg.errorMessage!, /\/login\b/);
+  const linux = await turn(load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'linux' }).providers[0]!, [user('Hi')]);
+  assert.match(linux.msg.errorMessage!, /^Not signed in to Claude for pi-provider-claude\. Run \/claude-login/);
+});
+
+test('on macOS the footer does not say "not signed in" for a missing file, and says it on Linux, and with a token file neither does', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const mac = load(paths, {}, [], undefined, null, undefined, undefined, { ...PLAIN_PI, platform: 'darwin' });
+  await mac.emit('session_start');
+  assert.deepEqual(lastStatus(mac), undefined, 'nothing is shown: the owner is not told something that may be untrue');
+  const linux = load(paths, {}, [], undefined, null, undefined, undefined, { ...PLAIN_PI, platform: 'linux' });
+  await linux.emit('session_start');
+  assert.deepEqual(lastStatus(linux), [KEY, NOT_SIGNED_IN]);
+  await mac.emit('session_shutdown');
+  await linux.emit('session_shutdown');
+});
+
+test('on Windows the extension runs claude.exe, which is not the binary of a Linux system', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  const exe = join(paths.binDir, CLAUDE_CODE_VERSION, 'claude.exe');
+  copyFileSync(binaryPath(paths), exe);
+  rmSync(binaryPath(paths));
+  const windows = load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'win32' });
+  assert.equal((await turn(windows.providers[0]!, [user('Hi')])).msg.stopReason, 'stop');
+  await windows.emit('session_shutdown');
+  const linux = await turn(load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'linux' }).providers[0]!, [user('Hi')]);
+  assert.match(linux.msg.errorMessage!, /is not installed for pi-provider-claude/);
+});
+
+test('the /claude-status the extension runs says what platform is experimental (one line), for the platform it acts for', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  const out = async (platform: string) => stdoutOf(() => load(paths, {}, [], undefined, null, undefined, undefined, { env: {} as NodeJS.ProcessEnv, platform }).commands.get('claude-status').handler('', { ...{ hasUI: false }, sessionManager: { getSessionId: () => 's' } }));
+  assert.match(await out('darwin'), /\nmacOS support is experimental \(Linux is the stable platform\): please report problems\.\nSigned in: unknown/);
+  assert.doesNotMatch(await out('linux'), /experimental/);
+});
+
+test('S1: on macOS a turn Claude Code answers with "Not logged in" ends with the not-signed-in reason, and any other error of Claude Code keeps its message', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ error: CLAUDE_SAYS }] }]);
+  writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ trace: true }));
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const pi = load(paths, {}, [], undefined, null, undefined, undefined, { platform: 'darwin' });
+  const signedOut = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.equal(signedOut.msg.stopReason, 'error');
+  assert.equal(traceOf(paths).filter((e) => e.event === 'turn-end').at(-1).reason, 'not-signed-in');
+  await pi.emit('session_shutdown');
+  const other = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(other, [{ steps: [{ error: 'Something else went wrong' }] }]);
+  const failed = await turn(load(other).providers[0]!, [user('Hi')]);
+  assert.equal(failed.msg.errorMessage, 'claude: Something else went wrong');
+});
+
+test('S3: on macOS a session start offers the new Claude Code although there is no sign-in file (the Keychain may hold the sign-in); on Linux, with no sign-in, it does not', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installPrevious(paths, '2.1.300', []);
+  rmSync(join(paths.configDir, '.credentials.json'));
+  const download = (calls: unknown[]) => async () => { calls.push(1); return binaryPath(paths); };
+  const linuxCalls: unknown[] = [];
+  const linux = load(paths, { confirm: [true] }, [], download(linuxCalls), null, undefined, undefined, { platform: 'linux' });
+  await linux.emit('session_start');
+  await settle();
+  assert.deepEqual([linux.shown.confirm, linuxCalls], [[], []], 'signed out on Linux: nothing is offered');
+  const macCalls: unknown[] = [];
+  const mac = load(paths, { confirm: [true] }, [], async (_p, options) => {
+    macCalls.push(1);
+    await options?.confirm?.('Download it now? (y/n)');
+    return binaryPath(paths);
+  }, null, undefined, undefined, { platform: 'darwin' });
+  await mac.emit('session_start');
+  await until(() => macCalls.length > 0);
+  assert.equal(mac.shown.confirm.length, 1, 'offered');
+  assert.equal(mac.shown.confirm[0]![0], 'Claude Code update');
+});
+
+test('L29: a pi start asks the binary for its version once, however many places ask at the same time (the footer check, the update offer and the first turn were three), and again only when the file changes', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.' }] }]);
+  const log = join(paths.data, 'versions.log');
+  const wrapper = (extra: string) => `#!/bin/sh\nif [ "$1" = --version ]; then echo x >> '${log}'; sleep 0.4; echo "${CLAUDE_CODE_VERSION} (Claude Code)"; exit 0; fi\n${extra}exec "${process.execPath}" "${FAKE}" "$@"\n`;
+  writeFileSync(binaryPath(paths), wrapper(''), { mode: 0o700 });
+  const runs = () => (existsSync(log) ? readFileSync(log, 'utf8').length / 2 : 0);
+  const pi = load(paths);
+  await Promise.all([pi.emit('session_start'), turn(pi.providers[0]!, [user('Hi')]), pi.emit('agent_start')]);
+  await settle();
+  assert.equal(runs(), 1, 'one `claude --version` for the session start and its first turn');
+  await turn(pi.providers[0]!, [user('Again')]);
+  assert.equal(runs(), 1, 'a later turn uses the answer');
+  // The file changes: the next check runs again.
+  writeFileSync(binaryPath(paths), wrapper('# changed\n'), { mode: 0o700 });
+  await pi.emit('session_start');
+  await settle();
+  await turn(pi.providers[0]!, [user('After the change')]);
+  assert.equal(runs(), 2, 'a changed file is checked again, once');
   await pi.emit('session_shutdown');
 });

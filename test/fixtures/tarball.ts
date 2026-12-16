@@ -11,6 +11,14 @@ export function fakeClaudeSource(version = CLAUDE_CODE_VERSION): string {
   return readFileSync(FAKE_CLAUDE, 'utf8').replace("const VERSION = 'FAKE_VERSION'", `const VERSION = '${version}'`);
 }
 
+/**
+ * A stand-in for `claude.exe`, reporting `version`. Node cannot run a script whose file name ends in `.exe`, so this one is a
+ * shell script: it lets a Linux or macOS machine run the Windows install logic, and cannot run on Windows itself.
+ */
+export function fakeWindowsSource(version = CLAUDE_CODE_VERSION): string {
+  return `#!/bin/sh\necho "${version} (Claude Code)"\n`;
+}
+
 export interface Entry { name: string; body: string | Buffer; type?: string; prefix?: string }
 
 function header(entry: Entry, size: number): Buffer {
@@ -47,11 +55,15 @@ export function sri(bytes: Buffer): string {
   return `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
 }
 
-/** A gzipped package holding `package/claude` (the fake, reporting `version`) unless other entries are given. */
-export function fakePackage(options: { version?: string; entries?: Entry[] } = {}): { tgz: Buffer; integrity: string } {
+/**
+ * A gzipped package holding the platform's binary (the fake, reporting `version`; `package/claude`, or `package/claude.exe`
+ * for a `win32-*` platform) unless other entries are given.
+ */
+export function fakePackage(options: { version?: string; entries?: Entry[]; platform?: string } = {}): { tgz: Buffer; integrity: string } {
+  const platform = options.platform ?? 'linux-x64';
   const entries = options.entries ?? [
-    { name: 'package/package.json', body: '{"name":"@anthropic-ai/claude-code-linux-x64"}\n' },
-    { name: 'package/claude', body: fakeClaudeSource(options.version) },
+    { name: 'package/package.json', body: `{"name":"@anthropic-ai/claude-code-${platform}"}\n` },
+    { name: `package/${platform.startsWith('win32') ? 'claude.exe' : 'claude'}`, body: platform.startsWith('win32') ? fakeWindowsSource(options.version) : fakeClaudeSource(options.version) },
   ];
   const tgz = gzipSync(tar(entries));
   return { tgz, integrity: sri(tgz) };

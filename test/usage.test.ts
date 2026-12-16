@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { scopeReports, type RateLimitInfo } from '../src/billing.ts';
 import { PENDING_NOTE, reportedUsage, UsageTracker, USAGE_FILE } from '../src/usage.ts';
+import { assertMode } from './fixtures/platform.ts';
 import { scratch } from './fixtures/scratch.ts';
 
 const T0 = 1_797_000_000_000; // ms
@@ -201,7 +202,6 @@ const shared = () => join(scratch('ppc-usage-'), 'data', USAGE_FILE);
 const five = (pct: number) => report('allowed', 'five_hour', { five_hour: win(pct, FIVE_HOUR_RESET) });
 const week = (pct: number) => report('allowed', 'seven_day', { seven_day: win(pct, WEEK_RESET) });
 const shown = (t: UsageTracker, now = T0) => limits(t, now)![0]!.windows.map((w) => [w.label, w.usedPercent]);
-const modeOf = (f: string) => statSync(f).mode & 0o777;
 
 test('S3: a report that changes the usage is written to the shared file as one atomic replacement, readable by the owner only, and the folder is created', () => {
   const file = shared();
@@ -211,7 +211,7 @@ test('S3: a report that changes the usage is written to the shared file as one a
   const saved = JSON.parse(readFileSync(file, 'utf8'));
   assert.deepEqual(Object.keys(saved.windows), ['five_hour']);
   assert.deepEqual(readdirSync(join(file, '..')), [USAGE_FILE], 'no temporary file is left');
-  assert.equal(modeOf(file), 0o600);
+  assertMode(file, 0o600);
 });
 
 test('S3: a fresh tracker is seeded from the shared file with the windows that have not ended, before any report', () => {

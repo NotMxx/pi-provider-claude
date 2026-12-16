@@ -13,7 +13,7 @@
 # default token is never used to push. Run it by hand (a version, or none for the latest) to test a given release; the
 # same entry point serves anything that dispatches it later.
 # The pull request edits a data file, package.json, its lock file and the README, never a workflow: the App's token holds only Contents and Pull
-# requests write (no `Workflows`), so a leaked key could not rewrite the security workflows. See "pi updates" in the README.
+# requests write (no `Workflows`), so a leaked key could not rewrite the security workflows. See "pi updates" in docs/maintaining.md (#pi-updates).
 #
 # resolve and canary hold read-only tokens, and the canary has no secret: it runs the new pi's code. The App token
 # exists only after the canary passed, and is passed through env, never into a script. The pull request body is
@@ -192,7 +192,7 @@ jobs:
           APP_KEY: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
         run: |
           if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
-            echo "::error::The canary passed but the change cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of the README's Claude Code updates section; it needs no extra permission for pi updates). The workflow never pushes to main or uses the default token for this."
+            echo "::error::The canary passed but the change cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of docs/maintaining.md#one-time-setup-of-the-update-workflow-repository-admin; it needs no extra permission for pi updates). The workflow never pushes to main or uses the default token for this."
             exit 1
           fi
       # The pull request body: what passed, and where to read the release notes. Only the version, checked to be X.Y.Z, and
@@ -253,7 +253,7 @@ jobs:
             exit 1
           fi
           if [ "${required:-0}" -lt 1 ]; then
-            echo "::error::Branch main has no required status checks rule: the change is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in the README's Claude Code updates section."
+            echo "::error::Branch main has no required status checks rule: the change is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in docs/maintaining.md#one-time-setup-of-the-update-workflow-repository-admin."
             exit 1
           fi
       - if: steps.pin.outputs.changed == 'true'
@@ -279,8 +279,8 @@ jobs:
           else
             gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
           fi
-          # Merges itself, with a merge commit, once the checks main requires pass on the PR.
-          gh pr merge "$branch" --auto --merge
+          # Merges itself, as a squash, once the checks main requires pass on the PR.
+          gh pr merge "$branch" --auto --squash
           echo "pi $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
       # Older ones (pi/X.Y.Z branches of this repository, strictly older than the one just opened, compared numerically)
       # are superseded by it: close them and delete their branches. A newer one (a manual run of an older release while a

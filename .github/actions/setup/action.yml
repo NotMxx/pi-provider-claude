@@ -1,0 +1,34 @@
+# Node, npm and the locked dependencies, the same way in every job of ci.yml, on Linux, macOS and Windows. The repository must be
+# checked out first (the caller keeps its own checkout step, with persist-credentials: false). Every version is exact or a pinned
+# major; the actions it uses are pinned by SHA and Dependabot keeps them current (.github/dependabot.yml).
+name: setup
+description: Node, a pinned npm and the locked dependencies (npm ci).
+
+inputs:
+  node-version:
+    description: The Node version to run with, an exact version or a major (24 by default, the one the extension is developed with).
+    required: false
+    default: '24'
+  npm-version:
+    description: >-
+      The exact npm to install over the one Node ships with (the npm major this repository is developed with). Empty keeps the
+      npm that ships with Node: npm 12 does not run on every Node the extension supports (it needs 22.22.2 or later), so the
+      job that tests the oldest Node leaves it empty.
+    required: false
+    default: '12.1.0'
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        package-manager-cache: false
+    # `shell: bash` is Git Bash on the Windows runners: one script for all three systems.
+    - if: inputs.npm-version != ''
+      shell: bash
+      env:
+        NPM_VERSION: ${{ inputs.npm-version }}
+      run: npm install -g "npm@$NPM_VERSION" # zizmor: ignore[adhoc-packages] the npm version is pinned to an exact one by the caller or the default
+    - shell: bash
+      run: npm ci --no-audit --no-fund

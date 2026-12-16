@@ -2,15 +2,18 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { test } from 'node:test';
-import { binaryPath, DownloadDeclined, ensureBinary } from '../src/binary.ts';
+import { EventEmitter } from 'node:events';
+import { join, win32 } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { NOT_MAC, scriptTest as test } from './fixtures/platform.ts';
+import { test as nodeTest } from 'node:test';
+import { binaryPath, DownloadDeclined, ensureBinary, experimentalNote } from '../src/binary.ts';
 import { COMMANDS, printable, runCommand, SIGN_IN_AGAIN } from '../src/command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, type DataPaths } from '../src/env.ts';
 import { loggedOutSince } from '../src/provider/context.ts';
 import { readClaudeSettings } from '../src/settings.ts';
 import { openTrace, traceFileName } from '../src/trace.ts';
-import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
+import { fakeClaudeSource, fakePackage, fakeWindowsSource } from './fixtures/tarball.ts';
 import { scratch as tempDir } from './fixtures/scratch.ts';
 
 // No control or invisible characters but new lines and tabs, at most 8000 characters.
@@ -82,6 +85,8 @@ function fakeDeps(env: Record<string, string> = {}) {
         spawned.push({ command, args, options });
         return spawn(command, args, { ...options, env: { ...options.env, ...env } });
       }) as any,
+      // What the tests that use these deps say is what Linux and Windows say; macOS differs (see the macOS tests below).
+      platform: NOT_MAC,
     },
   };
 }
@@ -153,7 +158,7 @@ test('status names the previous Claude Code that turns use until the pin is down
   mkdirSync(join(paths.binDir, '2.1.300'), { recursive: true });
   writeFileSync(join(paths.binDir, '2.1.300', 'claude'), fakeClaudeSource('2.1.300'), { mode: 0o700 });
   const owner = fakeOwner();
-  assert.equal(await runCommand('claude-status', '', owner, paths), 0);
+  assert.equal(await runCommand('claude-status', '', owner, paths, { platform: NOT_MAC }), 0);
   assert.match(owner.printed[0]!, new RegExp(`^Claude Code ${CLAUDE_CODE_VERSION.replace(/\./g, '\\.')}: not downloaded yet; turns use 2\\.1\\.300 until /claude-login downloads it\n`));
 });
 
@@ -647,7 +652,7 @@ test('S1: status shows each limit with its windows\' percent and reset, the mode
       { label: '5h', usedPercent: 42, windowSeconds: 18_000, resetAt: RESET_A }, { label: 'week', usedPercent: 18.5, windowSeconds: 604_800, resetAt: RESET_B }] },
     { name: 'claude-fable-5-2', limitReached: true, windows: [{ label: 'week', usedPercent: 100, windowSeconds: 604_800, resetAt: null }] },
   ]);
-  assert.equal(await runCommand('claude-status', '', owner, paths, { usage }), 0);
+  assert.equal(await runCommand('claude-status', '', owner, paths, { usage, platform: NOT_MAC }), 0);
   assert.match(owner.printed[0]!, new RegExp(`Signed in: no\nPlan usage \\(as of the last response\\):\n` +
     `  claude: 5h 42% \\(resets ${localTime(RESET_A)}\\), week 18.5% \\(resets ${localTime(RESET_B)}\\)\n` +
     `  claude-fable-5-2: week 100%, limit reached\nClaude Code context: `));
@@ -656,26 +661,223 @@ test('S1: status shows each limit with its windows\' percent and reset, the mode
 test('S1: status says usage arrives with the first response while nothing is known', async () => {
   const owner = fakeOwner();
   const usage = usageOf([], 'usage arrives with the first response');
-  assert.equal(await runCommand('claude-status', '', owner, scratch(), { usage }), 0);
+  assert.equal(await runCommand('claude-status', '', owner, scratch(), { usage, platform: NOT_MAC }), 0);
   assert.match(owner.printed[0]!, /Signed in: no\nPlan usage: usage arrives with the first response\nClaude Code context: /);
 });
 
 test('S1: status says which window a limit with no figures reached', async () => {
   const owner = fakeOwner();
   const usage = usageOf([{ name: 'claude', limitReached: true, windows: [] }], '5h limit reached');
-  assert.equal(await runCommand('claude-status', '', owner, scratch(), { usage }), 0);
+  assert.equal(await runCommand('claude-status', '', owner, scratch(), { usage, platform: NOT_MAC }), 0);
   assert.match(owner.printed[0]!, /Signed in: no\nPlan usage \(as of the last response\):\n  claude: 5h limit reached\nClaude Code context: /);
 });
 
 test('S1: a usage reading that fails leaves the rest of the status as it was', async () => {
   const paths = scratch();
   const plain = fakeOwner();
-  await runCommand('claude-status', '', plain, paths);
+  await runCommand('claude-status', '', plain, paths, { platform: NOT_MAC });
   const owner = fakeOwner();
-  assert.equal(await runCommand('claude-status', '', owner, paths, { usage: async () => { throw new Error('no'); } }), 0);
+  assert.equal(await runCommand('claude-status', '', owner, paths, { usage: async () => { throw new Error('no'); }, platform: NOT_MAC }), 0);
   assert.deepEqual(owner.printed, plain.printed);
 });
 
 test('S4: the /claude-status help names the plan usage', () => {
   assert.equal(COMMANDS['claude-status'].text, 'Show Claude Code\'s version, whether you are signed in, the plan usage and the settings');
+});
+
+// ---- macOS and Windows (experimental) ----
+
+const KEYCHAIN = 'Signed in: unknown (macOS keeps the sign-in in the Keychain, which is not read here; Claude Code reports it when a turn needs it)';
+const MAC = { platform: 'darwin' };
+const status = async (paths: DataPaths, deps: Parameters<typeof runCommand>[4]) => {
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-status', '', owner, paths, deps), 0);
+  return owner.printed[0]!.split('\n');
+};
+
+nodeTest('status on macOS says the sign-in is unknown when there is no file (the Keychain may hold it), and yes when the file has a token', async () => {
+  const paths = scratch();
+  assert.deepEqual((await status(paths, MAC)).slice(0, 3), [`Claude Code ${CLAUDE_CODE_VERSION}: not downloaded yet`, 'macOS support is experimental (Linux is the stable platform): please report problems.', KEYCHAIN]);
+  signIn(paths);
+  assert.equal((await status(paths, MAC))[2], 'Signed in: yes');
+});
+
+nodeTest('status says macOS and Windows are experimental in one line, Linux says nothing, and Windows looks for claude.exe', async () => {
+  const paths = scratch();
+  assert.equal((await status(paths, { platform: 'linux' })).length, (await status(paths, MAC)).length - 1, 'Linux has no extra line');
+  assert.ok(!(await status(paths, { platform: 'linux' })).some((line) => /experimental/.test(line)));
+  const win = await status(paths, { platform: 'win32' });
+  assert.deepEqual(win.slice(0, 3), [`Claude Code ${CLAUDE_CODE_VERSION}: not downloaded yet`, experimentalNote('win32'), 'Signed in: no']);
+  mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
+  writeFileSync(join(paths.binDir, CLAUDE_CODE_VERSION, 'claude.exe'), fakeWindowsSource(), { mode: 0o700 });
+  assert.equal((await status(paths, { platform: 'win32' }))[0], `Claude Code ${CLAUDE_CODE_VERSION}: downloaded`);
+  assert.equal((await status(paths, { platform: 'linux' }))[0], `Claude Code ${CLAUDE_CODE_VERSION}: not downloaded yet`, 'a claude.exe is nobody\'s binary on Linux');
+});
+
+test('login on macOS with no file signs in without asking whether to sign in again (it cannot know), and with a token file asks as before', async () => {
+  const paths = scratch();
+  const owner = fakeOwner(['good-code'], [true]);
+  const fake = fakeDeps();
+  assert.equal(await runCommand('claude-login', '', owner, paths, { ...fake.deps, ...MAC }), 0);
+  assert.deepEqual(owner.confirmed, ['Download it now? (y/n)'], 'only the download was asked');
+  assert.deepEqual(fake.spawned.map((s) => s.args), [['auth', 'login']]);
+  const again = fakeOwner([], [true, false]);
+  assert.equal(await runCommand('claude-login', '', again, paths, { ...fakeDeps().deps, ...MAC }), 0);
+  assert.deepEqual(again.confirmed, ['Download it now? (y/n)', SIGN_IN_AGAIN]);
+});
+
+test('every Claude Code process the commands start is hidden from the desktop on Windows (windowsHide), and keeps its piped stdio', async () => {
+  const paths = scratch();
+  const fake = fakeDeps();
+  await runCommand('claude-login', '', fakeOwner(['good-code'], [true]), paths, fake.deps);
+  await runCommand('claude-logout', '', fakeOwner(), paths, fake.deps);
+  assert.equal(fake.spawned.length, 2);
+  for (const call of fake.spawned) assert.deepEqual([call.options.windowsHide, call.options.stdio], [true, 'pipe']);
+});
+
+test('logout on macOS goes through Claude Code\'s own sign-out, in the extension\'s config folder (the Keychain entry is keyed to it), and says nothing more when it works', async () => {
+  const paths = scratch();
+  placeBinary(paths);
+  signIn(paths);
+  const owner = fakeOwner();
+  const fake = fakeDeps();
+  assert.equal(await runCommand('claude-logout', '', owner, paths, { ...fake.deps, ...MAC }), 0);
+  assert.deepEqual(fake.spawned.map((s) => [s.command, s.args, s.options.env.CLAUDE_CONFIG_DIR]), [[binaryPath(paths), ['auth', 'logout'], paths.configDir]]);
+  assert.deepEqual(owner.printed, ['Successfully logged out from your Anthropic account.', 'Signed out; the Claude Code login is removed.']);
+});
+
+test('logout on macOS uses the binary an older pin left when the pinned one is not downloaded, as only Claude Code can clear the Keychain', async () => {
+  const paths = scratch();
+  mkdirSync(join(paths.binDir, '2.1.300'), { recursive: true });
+  writeFileSync(join(paths.binDir, '2.1.300', 'claude'), fakeClaudeSource('2.1.300'), { mode: 0o700 });
+  const fake = fakeDeps();
+  assert.equal(await runCommand('claude-logout', '', fakeOwner(), paths, { ...fake.deps, ...MAC }), 0);
+  assert.deepEqual(fake.spawned.map((s) => [s.command, s.args]), [[join(paths.binDir, '2.1.300', 'claude'), ['auth', 'logout']]]);
+  const linux = fakeDeps();
+  assert.equal(await runCommand('claude-logout', '', fakeOwner(), paths, { ...linux.deps, platform: 'linux' }), 0);
+  assert.deepEqual(linux.spawned, [], 'on Linux the login is the file, which the removal clears: nothing runs without the pinned binary');
+});
+
+test('logout on macOS with no Claude Code to run says the login may remain in the Keychain, and still removes everything of the extension\'s', async () => {
+  const paths = scratch();
+  signIn(paths);
+  const owner = fakeOwner();
+  const fake = fakeDeps();
+  assert.equal(await runCommand('claude-logout', '', owner, paths, { ...fake.deps, ...MAC }), 0);
+  assert.equal(fake.spawned.length, 0);
+  assert.ok(!existsSync(paths.configDir));
+  assert.deepEqual(owner.printed, [
+    'The extension\'s Claude Code folder and the files kept for your account were removed.',
+    'Claude Code is not downloaded here, so its own sign-out could not run: a sign-in kept in the macOS Keychain may remain. Download Claude Code with /claude-login, then run /claude-logout again.',
+  ]);
+});
+
+test('logout on macOS says so when Claude Code\'s own sign-out fails or cannot start, and Linux says nothing of the kind', async () => {
+  const exiting = (code: number) => ((_c: string, _a: string[], options: any) => spawn(process.execPath, ['-e', `process.exit(${code})`], options)) as any;
+  const missing = ((_c: string, _a: string[], options: any) => spawn(join(options.cwd, 'no-such-claude'), [], options)) as any;
+  const run = async (spawnDep: any, platform: string) => {
+    const paths = scratch();
+    placeBinary(paths);
+    signIn(paths);
+    const owner = fakeOwner();
+    assert.equal(await runCommand('claude-logout', '', owner, paths, { ...fakeDeps().deps, spawn: spawnDep, platform }), 0);
+    assert.ok(!existsSync(paths.configDir), 'the extension\'s own files go either way');
+    return owner.printed;
+  };
+  assert.deepEqual(await run(exiting(3), 'darwin'), [
+    'The extension\'s Claude Code folder and the files kept for your account were removed.',
+    'Claude Code\'s own sign-out failed (exit 3): a sign-in kept in the macOS Keychain may remain. Run /claude-logout again.',
+  ]);
+  const notStarted = await run(missing, 'darwin');
+  assert.match(notStarted[0]!, /^Could not run Claude Code: /);
+  assert.deepEqual(notStarted.slice(1), [
+    'The extension\'s Claude Code folder and the files kept for your account were removed.',
+    'Claude Code\'s own sign-out did not run: a sign-in kept in the macOS Keychain may remain. Run /claude-logout again.',
+  ]);
+  assert.deepEqual(await run(exiting(3), 'linux'), ['Signed out; the Claude Code login is removed.']);
+});
+
+test('B2: a macOS logout whose Claude Code sign-out failed can be run again: the config folder it runs in is made again, and only a sign-out that finished says the login is removed', async () => {
+  const paths = scratch();
+  placeBinary(paths);
+  signIn(paths);
+  const exiting = (code: number) => ((_c: string, _a: string[], options: any) => spawn(process.execPath, ['-e', `process.exit(${code})`], options)) as any;
+  const first = fakeOwner();
+  assert.equal(await runCommand('claude-logout', '', first, paths, { ...fakeDeps().deps, spawn: exiting(3), platform: 'darwin' }), 0);
+  assert.ok(!existsSync(paths.configDir), 'the folder the failed attempt removed');
+  assert.ok(!first.printed.some((line) => /login is removed/.test(line)), 'a failed sign-out does not say the login is removed');
+  // The next attempt runs Claude Code in the config folder, whose Keychain entry is keyed to it: the folder is there when it starts.
+  const second = fakeOwner();
+  const fake = fakeDeps();
+  const folderAtStart: boolean[] = [];
+  const spawnOnce = ((command: string, args: readonly string[], options: any) => { folderAtStart.push(existsSync(options.cwd)); return fake.deps.spawn(command, args, options); }) as any;
+  assert.equal(await runCommand('claude-logout', '', second, paths, { ...fake.deps, spawn: spawnOnce, platform: 'darwin' }), 0);
+  assert.deepEqual(folderAtStart, [true]);
+  assert.deepEqual(fake.spawned.map((s) => [s.args, s.options.cwd, s.options.env.CLAUDE_CONFIG_DIR]), [[['auth', 'logout'], paths.configDir, paths.configDir]]);
+  assert.ok(!second.printed.some((line) => /^Could not run Claude Code/.test(line)), second.printed.join(' | '));
+  assert.ok(!second.printed.some((line) => /Keychain may remain/.test(line)), 'it finished this time');
+  assert.ok(!existsSync(paths.configDir), 'and the folder is removed again');
+});
+
+nodeTest('B2: the folder that held a login says it was removed, and a macOS logout that finished says the login is', async () => {
+  const done = (code: number) => ((_c: string, _a: string[], options: any) => spawn(process.execPath, ['-e', `process.exit(${code})`], options)) as any;
+  const run = async (deps: object, withLogin: boolean) => {
+    const paths = scratch();
+    // The sign-out is a node process, so the file only has to be where macOS looks for the binary.
+    mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
+    writeFileSync(binaryPath(paths, undefined, 'darwin'), 'not run');
+    if (withLogin) signIn(paths);
+    const owner = fakeOwner();
+    assert.equal(await runCommand('claude-logout', '', owner, paths, deps), 0);
+    return owner.printed;
+  };
+  assert.deepEqual(await run({ spawn: done(0), platform: 'darwin' }, true), ['Signed out; the Claude Code login is removed.']);
+  assert.deepEqual(await run({ spawn: done(2), platform: 'darwin' }, false), ['There was no Claude Code folder of the extension to remove.', 'Claude Code\'s own sign-out failed (exit 2): a sign-in kept in the macOS Keychain may remain. Run /claude-logout again.']);
+  // A retry after a failed sign-out has no folder left, but Claude Code's own sign-out may just have cleared the Keychain.
+  assert.deepEqual(await run({ spawn: done(0), platform: 'darwin' }, false), ['Signed out; Claude Code\'s own sign-out finished.']);
+  // Elsewhere the login is only the folder: with none there was nothing to remove.
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-logout', '', owner, scratch(), { ...fakeDeps().deps, platform: 'linux' }), 0);
+  assert.deepEqual(owner.printed, ['Not signed in; there was no login to remove.']);
+});
+
+/** A Claude Code process that prints its code prompt and never ends by itself, and the `spawn` that hands it out, and then `taskkill`s. */
+function hangingLogin() {
+  const killed: (string | number | undefined)[] = [];
+  const child: any = new EventEmitter();
+  Object.assign(child, { pid: 4321, exitCode: null, signalCode: null, stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), kill: (signal?: string) => { killed.push(signal); setImmediate(() => child.emit('close', null)); return true; } });
+  const started: { file: string; args: readonly string[]; options: any }[] = [];
+  const fakeSpawn = ((file: string, args: readonly string[], options: any) => {
+    started.push({ file, args, options });
+    if (started.length === 1) {
+      setImmediate(() => child.stdout.write('Paste code here if prompted > '));
+      return child;
+    }
+    const taskkill: any = new EventEmitter();
+    setImmediate(() => { taskkill.emit('exit', 0); child.emit('close', 1); });
+    return taskkill;
+  }) as any;
+  return { killed, started, spawn: fakeSpawn };
+}
+
+nodeTest('S8: cancelling the sign-in on Windows ends the process and what it started with taskkill, by its full path, started the same way as Claude Code', async () => {
+  const paths = scratch();
+  const login = hangingLogin();
+  const owner = fakeOwner([null], [true]);
+  assert.equal(await runCommand('claude-login', '', owner, paths, { ...fakeDeps().deps, spawn: login.spawn, platform: 'win32' }), 1);
+  assert.equal(owner.printed.at(-1), 'Sign-in cancelled.');
+  assert.equal(login.started.length, 2, 'Claude Code, then taskkill');
+  assert.equal(login.started[1]!.file, win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'));
+  assert.deepEqual(login.started[1]!.args, ['/pid', '4321', '/T', '/F']);
+  assert.deepEqual(login.killed, [], 'taskkill did it, and the process itself was not killed on its own');
+});
+
+nodeTest('S8: elsewhere cancelling the sign-in signals the process (SIGTERM) and starts no program', async () => {
+  const paths = scratch();
+  const login = hangingLogin();
+  const owner = fakeOwner([null], [true]);
+  assert.equal(await runCommand('claude-login', '', owner, paths, { ...fakeDeps().deps, spawn: login.spawn, platform: 'linux' }), 1);
+  assert.equal(owner.printed.at(-1), 'Sign-in cancelled.');
+  assert.deepEqual(login.killed, ['SIGTERM']);
+  assert.equal(login.started.length, 1);
 });

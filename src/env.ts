@@ -1,7 +1,7 @@
 // Where the extension keeps its files, and the environment every Claude Code process gets. Everything the extension
 // writes goes under one data folder in pi's agent folder, separate from the owner's own `~/.claude`.
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 
 /** The Claude Code release this extension is built and tested against (the `latest` channel on 2026-12-15). */
 export const CLAUDE_CODE_VERSION = '2.1.348';
@@ -33,15 +33,17 @@ export interface DataPaths {
   traceDir: string;
 }
 
-const expandHome = (path: string) => (path === '~' ? homedir() : path.startsWith('~/') ? join(homedir(), path.slice(2)) : path);
+// `~\` is the home folder on Windows, where it is a separator; on other systems it is just a name.
+const expandHome = (path: string, platform: string = process.platform) =>
+  path === '~' ? homedir() : path.startsWith('~/') || (platform === 'win32' && path.startsWith('~\\')) ? join(homedir(), path.slice(2)) : path;
 
 /**
  * The data folder: `PI_PROVIDER_CLAUDE_DATA` when set (tests), otherwise `pi-provider-claude` in pi's agent folder,
  * which is `PI_CODING_AGENT_DIR` when set and `~/.pi/agent` otherwise, as pi's own `getAgentDir()` resolves it.
  */
-export function dataDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.PI_PROVIDER_CLAUDE_DATA) return expandHome(env.PI_PROVIDER_CLAUDE_DATA);
-  const agent = env.PI_CODING_AGENT_DIR ? expandHome(env.PI_CODING_AGENT_DIR) : join(homedir(), '.pi', 'agent');
+export function dataDir(env: NodeJS.ProcessEnv = process.env, platform: string = process.platform): string {
+  if (env.PI_PROVIDER_CLAUDE_DATA) return expandHome(env.PI_PROVIDER_CLAUDE_DATA, platform);
+  const agent = env.PI_CODING_AGENT_DIR ? expandHome(env.PI_CODING_AGENT_DIR, platform) : join(homedir(), '.pi', 'agent');
   return join(agent, 'pi-provider-claude');
 }
 
@@ -71,15 +73,50 @@ export const SWITCHES = {
   DISABLE_AUTOUPDATER: '1',
   DISABLE_AUTO_COMPACT: '1', // pi owns compaction
   DISABLE_COMPACT: '1',
+  CLAUDE_CODE_DISABLE_FAST_MODE: '1', // fast mode bills at a higher rate; this is Claude Code's documented switch (code.claude.com/docs/en/env-vars)
   MCP_TOOL_TIMEOUT: String(24 * 3600_000), // a tool call waits as long as pi's tool takes
 };
 
 /** What a Claude Code process may see of pi's environment: the proxy, never other credentials. */
 const PASSTHROUGH = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY'];
 
-/** The environment of a Claude Code process: the passthrough, the switches, and its config folder. */
-export function claudeEnv(paths: DataPaths, extra: Record<string, string> = {}, from: NodeJS.ProcessEnv = process.env): Record<string, string> {
+/** On macOS, who the user is (the Keychain is the user's). */
+const MACOS = ['USER', 'LOGNAME'];
+
+/**
+ * On Windows, what programs there use to find the user's folders, the system's programs and a console-less temp folder: without
+ * `SystemRoot` and `ComSpec` a process cannot start others, and without `USERPROFILE` and `APPDATA` it has no home.
+ * `CLAUDE_CODE_GIT_BASH_PATH` is Claude Code's own setting for where Git Bash is.
+ */
+const WINDOWS = [
+  'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'ProgramData',
+  'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'CommonProgramFiles', 'ALLUSERSPROFILE', 'TEMP', 'TMP', 'USERNAME', 'USERDOMAIN', 'OS',
+  'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'CLAUDE_CODE_GIT_BASH_PATH',
+];
+
+/**
+ * The environment of a Claude Code process: the passthrough, the switches, and its config folder. `platform` (default this
+ * system's) adds what macOS or Windows needs; Windows names are found whatever their case (`Path` is `PATH`), as Windows does.
+ */
+export function claudeEnv(paths: DataPaths, extra: Record<string, string> = {}, from: NodeJS.ProcessEnv = process.env, platform: string = process.platform): Record<string, string> {
+  const windows = platform === 'win32';
+  const names = [...PASSTHROUGH, ...(platform === 'darwin' ? MACOS : []), ...(windows ? WINDOWS : [])];
+  const keys = windows ? new Map(Object.keys(from).map((key) => [key.toUpperCase(), key])) : undefined;
   const env: Record<string, string> = {};
-  for (const key of PASSTHROUGH) if (from[key] !== undefined) env[key] = from[key]!;
+  for (const name of names) {
+    const value = keys ? from[keys.get(name.toUpperCase()) ?? name] : from[name];
+    if (value !== undefined) env[name] = value;
+  }
   return { ...env, ...SWITCHES, CLAUDE_CONFIG_DIR: paths.configDir, ...extra };
+}
+
+/**
+ * The full path of a program of Windows itself (`System32\<relative>`), under the `SystemRoot` of `env` (default: this process's;
+ * its name found whatever its case) and `C:\Windows` when that is missing or not an absolute path. Never a bare name: Windows
+ * looks for a bare name in the working folder first, where a cloned repository could have put a program of its own.
+ */
+export function windowsProgram(relative: string, env: NodeJS.ProcessEnv = process.env): string {
+  const key = Object.keys(env).find((name) => name.toUpperCase() === 'SYSTEMROOT');
+  const root = key ? env[key] : undefined;
+  return win32.join(root && win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', relative);
 }

@@ -10,7 +10,7 @@
 # Without the App credentials, or when the PR cannot be opened, the run fails and opens one issue per version and
 # reason; it never falls back to the default token or a push to main. A failed check shows on the PR itself.
 # The open claude-code-update issues are closed by the PR's `Closes #n` when it merges. Run it by hand to pin a given
-# version. One-time setup: see "Claude Code updates" in the README.
+# version. One-time setup: see "Claude Code updates" in docs/maintaining.md (#claude-code-updates).
 #
 # A pin that needs a human look is not merged by itself: when the CHANGELOG has no entry for the new version, or a line of
 # its entries touches what the provider depends on (SENSITIVE_TERMS in scripts/pin-claude-code.ts: the stream-json protocol and
@@ -109,7 +109,7 @@ jobs:
           APP_KEY: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
         run: |
           if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
-            echo "::error::The pin is verified but cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of the README's Claude Code updates section). The workflow never pushes to main or uses the default token for this."
+            echo "::error::The pin is verified but cannot land: set the repository variable CLAUDE_CODE_UPDATE_APP_ID and the secret CLAUDE_CODE_UPDATE_APP_KEY (the GitHub App of docs/maintaining.md#one-time-setup-of-the-update-workflow-repository-admin). The workflow never pushes to main or uses the default token for this."
             exit 1
           fi
       - if: steps.pin.outputs.changed == 'true'
@@ -140,7 +140,7 @@ jobs:
             exit 1
           fi
           if [ "${required:-0}" -lt 1 ]; then
-            echo "::error::Branch main has no required status checks rule: the pin is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in the README's Claude Code updates section."
+            echo "::error::Branch main has no required status checks rule: the pin is not opened, because auto-merge would merge it before ci.yml runs. Add the ruleset described in docs/maintaining.md#one-time-setup-of-the-update-workflow-repository-admin."
             exit 1
           fi
       - if: steps.pin.outputs.changed == 'true'
@@ -169,8 +169,8 @@ jobs:
             gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
           fi
           if [ "$REVIEW" != true ]; then
-            # Merges itself, with a merge commit, once the checks main requires pass on the PR.
-            gh pr merge "$branch" --auto --merge
+            # Merges itself, as a squash, once the checks main requires pass on the PR.
+            gh pr merge "$branch" --auto --squash
             # A label an earlier run put on this PR no longer applies.
             gh pr edit "$branch" --remove-label "$LABEL" || true
             echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"

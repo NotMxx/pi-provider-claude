@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { scriptTest as test } from '../fixtures/platform.ts';
 import { promisify } from 'node:util';
 import { CLAUDE_CODE_VERSION } from '../../src/env.ts';
 

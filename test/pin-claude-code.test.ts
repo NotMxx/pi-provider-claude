@@ -8,8 +8,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { changelogBetween, renderBody, reviewOf, run, SENSITIVE_TERMS, type Pin } from '../scripts/pin-claude-code.ts';
-import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
+import { changelogBetween, PLATFORMS, renderBody, reviewOf, run, SENSITIVE_TERMS, type Pin } from '../scripts/pin-claude-code.ts';
+import { fakeClaudeSource, fakePackage, fakeWindowsSource } from './fixtures/tarball.ts';
+import { GPG } from './fixtures/platform.ts';
 import { scratch } from './fixtures/scratch.ts';
 
 const root = join(import.meta.dirname, '..');
@@ -247,11 +248,11 @@ function signer() {
 async function pinRun(changelogText: string | undefined, args: (dir: string) => string[] = (d) => ['99.0.0', '--body-file', join(d, 'body.md')]) {
   const version = '99.0.0';
   const s = signer();
-  const binary = Buffer.from(fakeClaudeSource(version));
-  const checksum = createHash('sha256').update(binary).digest('hex');
-  const platforms = ['linux-x64', 'linux-arm64'];
-  const packed = fakePackage({ version });
-  const data = Buffer.from(JSON.stringify({ version, platforms: Object.fromEntries(platforms.map((p) => [p, { checksum, size: binary.length }])) }));
+  const bodyOf = (p: string) => Buffer.from(p.startsWith('win32') ? fakeWindowsSource(version) : fakeClaudeSource(version));
+  const sha = (p: string) => createHash('sha256').update(bodyOf(p)).digest('hex');
+  const platforms = PLATFORMS;
+  const packed = Object.fromEntries(platforms.map((p) => [p, fakePackage({ version, platform: p })]));
+  const data = Buffer.from(JSON.stringify({ version, platforms: Object.fromEntries(platforms.map((p) => [p, { binary: p.startsWith('win32') ? 'claude.exe' : 'claude', checksum: sha(p), size: bodyOf(p).length }])) }));
   let base = '';
   const server = createServer((req, res) => {
     const url = req.url ?? '';
@@ -261,8 +262,8 @@ async function pinRun(changelogText: string | undefined, args: (dir: string) => 
     if (url === '/changelog.md') return changelogText === undefined ? send(404, 'not found') : send(200, changelogText);
     for (const platform of platforms) {
       const name = `/registry/@anthropic-ai/claude-code-${platform}`;
-      if (url === `${name}/${version}`) return send(200, JSON.stringify({ dist: { tarball: `${base}${name}/-/claude-code-${platform}-${version}.tgz`, integrity: packed.integrity, unpackedSize: 5000 } }));
-      if (url === `${name}/-/claude-code-${platform}-${version}.tgz`) return send(200, packed.tgz);
+      if (url === `${name}/${version}`) return send(200, JSON.stringify({ dist: { tarball: `${base}${name}/-/claude-code-${platform}-${version}.tgz`, integrity: packed[platform]!.integrity, unpackedSize: 5000 } }));
+      if (url === `${name}/-/claude-code-${platform}-${version}.tgz`) return send(200, packed[platform]!.tgz);
     }
     return send(404, 'not found');
   });
@@ -282,14 +283,14 @@ async function pinRun(changelogText: string | undefined, args: (dir: string) => 
 
 const from = /CLAUDE_CODE_VERSION = '([^']*)'/.exec(read('src/env.ts'))![1]!;
 
-test('the command reports a review, and writes why in the body, when the changelog mentions a sensitive term', async () => {
+test('the command reports a review, and writes why in the body, when the changelog mentions a sensitive term', { skip: GPG }, async () => {
   const { result, body } = await pinRun(changelog({ '99.0.0': ['Changed how `--fork-session` copies a session', 'Fixed a resumed session', 'Added stream-json fields'], '2.0.0': ['Old'] }));
   assert.deepEqual(result, { from, to: '99.0.0', changed: true, review: { reason: 'terms', terms: ['stream-json', '--fork-session'] } });
   assert.match(body(), /Needs a human review: auto-merge is not enabled[^\n]*The changelog changes or mentions what the provider depends on: `stream-json`, `--fork-session`\./);
   assert.match(body(), /Changed how `--fork-session` copies a session/, 'the changelog is still in the body');
 });
 
-test('the command reports a review when the changelog has no entry for the new version, or cannot be fetched, and the pin still lands', async () => {
+test('the command reports a review when the changelog has no entry for the new version, or cannot be fetched, and the pin still lands', { skip: GPG }, async () => {
   const missing = await pinRun(changelog({ '2.0.0': ['Old'] }));
   assert.deepEqual(missing.result, { from, to: '99.0.0', changed: true, review: { reason: 'missing', terms: [] } });
   assert.match(missing.body(), /Needs a human review[^\n]*The changelog has no entry for 99\.0\.0 yet\./);
@@ -298,7 +299,7 @@ test('the command reports a review when the changelog has no entry for the new v
   assert.match(unavailable.body(), /Needs a human review[^\n]*could not be fetched/);
 });
 
-test('the command reports no review for a quiet entry, and the body keeps saying the pin merges itself', async () => {
+test('the command reports no review for a quiet entry, and the body keeps saying the pin merges itself', { skip: GPG }, async () => {
   const { result, body } = await pinRun(changelog({ '99.0.0': ORDINARY, '2.0.0': ['Old'] }));
   assert.deepEqual(result, { from, to: '99.0.0', changed: true });
   assert.ok(!('review' in result));
@@ -306,7 +307,7 @@ test('the command reports no review for a quiet entry, and the body keeps saying
   assert.doesNotMatch(body(), /human review/);
 });
 
-test('without a body file the changelog is not read, so the command makes no review decision', async () => {
+test('without a body file the changelog is not read, so the command makes no review decision', { skip: GPG }, async () => {
   const { result } = await pinRun(changelog({ '99.0.0': ['Removed a flag'] }), () => ['99.0.0']);
   assert.deepEqual(result, { from, to: '99.0.0', changed: true });
 });

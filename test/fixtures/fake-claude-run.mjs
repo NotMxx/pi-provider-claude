@@ -66,6 +66,9 @@ process.stdin.on('end', () => {
     rateLimit({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: 4102444800 });
     return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
   }
+  // What Claude Code answers when there is no sign-in: a result error whose subtype still says `success`.
+  if (mode === 'not-logged-in') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Not logged in · Please run /login' });
+  if (mode === 'other-failure') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Something else went wrong' });
   if (mode === 'classified') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Third-party apps now draw from your extra usage.' });
   if (mode === 'limit') return out({ type: 'result', is_error: true, subtype: 'success', result: 'Claude AI usage limit reached' });
   // A run that was billed its tokens and then failed: Claude Code reports the usage on the result event of an error too.

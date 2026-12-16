@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { after, test as nodeTest } from 'node:test';
+import { after } from 'node:test';
+import { scriptTest as nodeTest } from './fixtures/platform.ts';
 import { normalizeContext, type AssistantMessage, type Message, type Provider } from '@earendil-works/pi-ai';
 import { binaryPath } from '../src/binary.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from '../src/env.ts';

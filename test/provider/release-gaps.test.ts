@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { after, test as nodeTest } from 'node:test';
+import { after } from 'node:test';
+import { scriptTest as nodeTest } from '../fixtures/platform.ts';
 import { normalizeContext, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { runCommand } from '../../src/command.ts';
 import { dataPaths } from '../../src/env.ts';
