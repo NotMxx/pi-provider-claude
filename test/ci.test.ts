@@ -69,14 +69,15 @@ test('gpgSkip names the skip when gpg is missing, and throws instead when the CI
   const path = process.env.PATH;
   try {
     process.env.PATH = empty;
-    assert.equal(gpgSkip({}), 'gpg is not installed');
-    assert.equal(gpgSkip({ PI_PROVIDER_CLAUDE_REQUIRE_GPG: '' }), 'gpg is not installed');
-    assert.throws(() => gpgSkip({ PI_PROVIDER_CLAUDE_REQUIRE_GPG: '1' }), /gpg is not installed, and PI_PROVIDER_CLAUDE_REQUIRE_GPG says it must be/);
+    assert.equal(gpgSkip({}, 'linux'), 'gpg is not installed');
+    assert.equal(gpgSkip({ PI_PROVIDER_CLAUDE_REQUIRE_GPG: '' }, 'linux'), 'gpg is not installed');
+    assert.throws(() => gpgSkip({ PI_PROVIDER_CLAUDE_REQUIRE_GPG: '1' }, 'linux'), /gpg is not installed, and PI_PROVIDER_CLAUDE_REQUIRE_GPG says it must be/);
   } finally {
     process.env.PATH = path;
     rmSync(empty, { recursive: true, force: true });
   }
-  if (!GPG) assert.equal(gpgSkip({ PI_PROVIDER_CLAUDE_REQUIRE_GPG: '1' }), false, 'with gpg installed nothing is skipped and nothing throws');
+  if (!GPG) assert.equal(gpgSkip({ PI_PROVIDER_CLAUDE_REQUIRE_GPG: '1' }, 'linux'), false, 'with gpg installed nothing is skipped and nothing throws');
+  assert.equal(gpgSkip({}, 'win32'), 'the pin scripts run gpg on Linux only', 'on Windows the gpg tests skip, with gpg or without');
 });
 
 test('the smoke job runs the real binary of each system from its own cache, with no secret', () => {

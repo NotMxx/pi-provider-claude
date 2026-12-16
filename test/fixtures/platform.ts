@@ -44,7 +44,10 @@ export function assertMode(file: string, expected: number, message?: string): vo
  * PATH. CI sets `PI_PROVIDER_CLAUDE_REQUIRE_GPG=1` where gpg is certain to be installed (the Linux jobs): there a missing gpg
  * throws, so the test files fail instead of skipping the tests that need it.
  */
-export function gpgSkip(env: NodeJS.ProcessEnv = process.env): string | false {
+export function gpgSkip(env: NodeJS.ProcessEnv = process.env, platform: string = process.platform): string | false {
+  // The pin scripts that run gpg are the maintainer's, run by the update workflow on Linux; the gpg of Git for Windows reads
+  // MSYS paths and refuses a Windows --homedir.
+  if (platform === 'win32') return 'the pin scripts run gpg on Linux only';
   if (spawnSync('gpg', ['--version'], { stdio: 'ignore' }).status === 0) return false;
   if (env.PI_PROVIDER_CLAUDE_REQUIRE_GPG) throw new Error('gpg is not installed, and PI_PROVIDER_CLAUDE_REQUIRE_GPG says it must be: the tests that run it would be skipped');
   return 'gpg is not installed';
