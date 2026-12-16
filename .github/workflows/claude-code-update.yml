@@ -172,11 +172,20 @@ jobs:
             gh pr edit "$branch" --remove-label "$LABEL" || true
             echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
           else
-            # Needs a human look (the PR body says why): labelled, and never auto-merged, even if an earlier run enabled it.
+            # Needs a human look (the PR body says why). Auto-merge goes off FIRST, even if an earlier run enabled it, and a
+            # failure to turn it off fails the step; it is then read back, and only a pull request seen with auto-merge off is
+            # labelled and reported as held. Anything else (the read fails too) fails the run: the gate fails closed.
+            armed() { gh pr view "$branch" --json autoMergeRequest --jq '.autoMergeRequest != null'; }
+            if [ "$(armed)" = true ]; then
+              gh pr merge "$branch" --disable-auto
+            fi
+            if [ "$(armed)" != false ]; then
+              echo "::error::Pull request $branch needs a review, but auto-merge could not be confirmed off. Turn it off by hand before anything else."
+              exit 1
+            fi
             gh label create "$LABEL" --color FBCA04 --description 'A Claude Code pin that needs a human review before it merges' 2>/dev/null || true
             gh pr edit "$branch" --add-label "$LABEL"
-            gh pr merge "$branch" --disable-auto || true
-            echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), labelled $LABEL: it needs a review and does not merge by itself." >> "$GITHUB_STEP_SUMMARY"
+            echo "Claude Code $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), labelled $LABEL, auto-merge verified off: it needs a review and does not merge by itself." >> "$GITHUB_STEP_SUMMARY"
           fi
       # Older pins (claude-code/* branches of this repository) are superseded by the one just opened: close them and
       # delete their branches. Housekeeping only: a failure here warns and never fails the run or the pin.

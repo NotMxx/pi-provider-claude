@@ -259,17 +259,42 @@ export const SENSITIVE_TERMS: readonly { term: string; pattern: RegExp; wire?: t
 const VERB = /^(?:Fixed|Improved|Added|Changed|Removed|Deprecated|Renamed|Replaced|Reverted)\b/;
 /** The words of a changelog bullet after its `- ` and its label, if any (`[Surface] ` or `Surface: `, unless the bullet starts with a verb). */
 const head = (line: string) => (VERB.test(line.slice(2)) ? line.slice(2) : line.slice(2).replace(/^(?:\[[^\]]+\]|[A-Z][A-Za-z -]{2,30}:) /, ''));
-/** Bullets of surfaces the provider does not run on: the IDE and web clients, self-hosted runners, Remote Control, gateways, Windows. */
-const isOtherSurface = (line: string) => /^- (?:\[[^\]]+\]|(?:Self-hosted runner|Remote Control|Gateway|Windows):)/.test(line);
+/**
+ * Bullets labelled for a surface the provider does not run on: the IDE, web, desktop and cloud clients, self-hosted runners,
+ * Remote Control, gateways, Windows. The labels are the ones the changelog uses (`[VSCode]` in 1,099 bullets, `[Claude Tag]`,
+ * `[Claude Code on the web]`, `[Cloud sessions]`, `[Code Review]`, `[Remote Control]`, `[IDE]`, `[Windows]`, `Self-hosted runner:`,
+ * `Windows:`, `Remote Control:`, `Gateway:`, `VSCode:`...; `[JetBrains]`, `[Web]` and `[Desktop]` too, as they could be). Any
+ * other label is read: `[SDK]`, `SDK:`, `Hooks:`, `Breaking change:` and `Linux:` are about what the provider runs on.
+ */
+const OTHER_SURFACE = new RegExp(`^- (?:\\[(?:VSCode|Claude Code on the web|Cloud sessions|Claude Tag|Code Review|Remote Control|IDE|Windows|JetBrains|Web|Desktop)\\]|(?:Self-hosted runner|Remote Control|Gateway|Windows|WSL|VSCode|VSCode Extension|VS Code|IDE|Cloud sessions):) `);
+const isOtherSurface = (line: string) => OTHER_SURFACE.test(line);
 const isFix = (line: string) => /^Fixed\b/.test(head(line));
 /** A bullet that says something was changed, removed, deprecated, renamed, reverted or broken (not one that adds, improves or fixes). */
 const isChange = (line: string) =>
   /^(?:Changed|Removed|Deprecated|Renamed|Replaced|Reverted)\b/.test(head(line)) ||
   (!/^(?:Fixed|Improved|Added)\b/.test(head(line)) && /\(breaking\b|\bbreaking change|\bdeprecated\b|\bno longer\b|\bremoved\b/i.test(line));
 
-/** Why a pin needs a human review: the changelog could not be fetched, has no entry for the new version, or mentions `terms`. */
+/**
+ * The bullets of changelog `text` (entries and their `## <version>` headings): each `- ` line, with the indented lines (and
+ * blank lines between them) that continue it, or nest under it, joined to it by a space. Any other line ends the bullet.
+ */
+function bullets(text: string): string[] {
+  const found: string[] = [];
+  let open = false;
+  for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
+    if (line.startsWith('- ')) { found.push(line.trim()); open = true; }
+    else if (open && /^\s+\S/.test(line)) found[found.length - 1] += ` ${line.trim()}`;
+    else if (line.trim() !== '') open = false;
+  }
+  return found;
+}
+
+/**
+ * Why a pin needs a human review: the changelog could not be fetched, has no entry for the new version, has an entry with no
+ * bullet to read (`unparsed`: the format changed, so nothing in it could be checked), or mentions `terms`.
+ */
 export interface Review {
-  reason: 'unavailable' | 'missing' | 'terms';
+  reason: 'unavailable' | 'missing' | 'unparsed' | 'terms';
   /** The `SENSITIVE_TERMS` the entries hit, in their order (also given when the entry is missing but older ones hit some). */
   terms: string[];
 }
@@ -284,10 +309,12 @@ export function reviewOf(changelog: string | undefined, from: string, to: string
   if (changelog === undefined) return { reason: 'unavailable', terms: [] };
   const entries = changelogBetween(changelog, from, to, Infinity);
   const text = entries.status === 'found' ? entries.text : '';
-  const lines = text.split('\n').filter((line) => line.startsWith('- ') && !isOtherSurface(line) && !isFix(line));
+  const lines = bullets(text).filter((line) => !isOtherSurface(line) && !isFix(line));
   const changes = lines.filter(isChange);
   const terms = SENSITIVE_TERMS.filter(({ pattern, wire }) => (wire ? lines : changes).some((line) => pattern.test(line))).map(({ term }) => term);
-  if (!new RegExp(`^## ${to.replace(/\./g, '\\.')}\\s*$`, 'm').test(text)) return { reason: 'missing', terms };
+  const own = new RegExp(`^## ${to.replace(/\./g, '\\.')}\\s*$([^]*?)(?=^## |(?![^]))`, 'm').exec(text.replace(/\r\n?/g, '\n'));
+  if (!own) return { reason: 'missing', terms };
+  if (bullets(own[1]!).length === 0) return { reason: 'unparsed', terms };
   return terms.length ? { reason: 'terms', terms } : undefined;
 }
 
@@ -311,6 +338,7 @@ export function defuseReferences(text: string): string {
 function reviewWhy(review: Review, to: string): string {
   const terms = review.terms.map((t) => `\`${t}\``).join(', ');
   if (review.reason === 'unavailable') return "The changelog could not be fetched from anthropics/claude-code, so what changed in this release is not known.";
+  if (review.reason === 'unparsed') return `The changelog entry for ${to} has no bullet this script can read, so it could not check what changed.${terms ? ` Other entries mention: ${terms}.` : ''}`;
   if (review.reason === 'missing') return `The changelog has no entry for ${to} yet.${terms ? ` Entries before it mention: ${terms}.` : ''}`;
   return `The changelog changes or mentions what the provider depends on: ${terms}.`;
 }
