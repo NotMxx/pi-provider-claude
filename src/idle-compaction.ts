@@ -27,6 +27,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { PROVIDER_ID } from './env.ts';
+import { idleCompactionOffMessage, missingContextApis } from './pi-check.ts';
 import { ContinuationError, WARM_IDLE_MS, type ClaudeService, type ConversationEnd } from './provider/provider.ts';
 import { IDLE_COMPACTION_TOKENS, type ClaudeSettings } from './settings.ts';
 import type { Trace } from './trace.ts';
@@ -116,22 +117,40 @@ export function registerIdleCompaction(pi: ExtensionAPI, deps: IdleCompactionDep
     timer = undefined;
   };
 
+  /** Whether idle compaction is on for `ctx`: the setting, a pi with a UI (not a subagent), and a model of this provider. */
+  const wanted = (ctx: ExtensionContext) => {
+    const setting = deps.settings().idleCompaction ?? '200k';
+    // gentle-pi runs its subagents as `pi --mode rpc`, where pi reports a UI; it marks them with GENTLE_PI_AGENTS_CHILD.
+    return setting !== 'off' && ctx.hasUI && process.env.GENTLE_PI_AGENTS_CHILD !== '1' && ctx.model?.provider === PROVIDER_ID;
+  };
+
   /** Whether an idle compaction applies to `ctx`'s session now, and with what context size and recorded answer. */
   const applies = (ctx: ExtensionContext): { session: string; tokens: number; end: ConversationEnd } | undefined => {
     const setting = deps.settings().idleCompaction ?? '200k';
-    // gentle-pi runs its subagents as `pi --mode rpc`, where pi reports a UI; it marks them with GENTLE_PI_AGENTS_CHILD.
-    if (setting === 'off' || !ctx.hasUI || process.env.GENTLE_PI_AGENTS_CHILD === '1' || ctx.model?.provider !== PROVIDER_ID) return undefined;
+    const model = ctx.model;
+    if (setting === 'off' || !model || !wanted(ctx)) return undefined;
     const tokens = ctx.getContextUsage()?.tokens;
     if (typeof tokens !== 'number' || tokens < IDLE_COMPACTION_TOKENS[setting]) return undefined;
     const session = ctx.sessionManager.getSessionId();
     const end = deps.service()?.lastEnd(session);
-    if (!end || end.model.provider !== ctx.model.provider || end.model.id !== ctx.model.id) return undefined;
+    if (!end || end.model.provider !== model.provider || end.model.id !== model.id) return undefined;
     return { session, tokens, end };
   };
 
+  /** Whether the one warning of a pi without the context members was shown. */
+  let warnedMissing = false;
   const schedule = (ctx: ExtensionContext) => {
     cancel();
     try {
+      // An older pi may lack a member of the context: idle compaction is off for it, said once, instead of failing at each use.
+      const missing = missingContextApis(ctx);
+      if (missing.length) {
+        if (!warnedMissing && wanted(ctx)) {
+          warnedMissing = true;
+          ctx.ui.notify(idleCompactionOffMessage(missing), 'warning');
+        }
+        return;
+      }
       if (!applies(ctx)) return;
     } catch { return; } // a context of a session that was replaced
     waitStarted = Date.now();

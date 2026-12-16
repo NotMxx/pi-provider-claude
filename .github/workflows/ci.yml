@@ -38,12 +38,20 @@ jobs:
       - run: npm test
 
   # The extension in a real pi, on the oldest pi it supports, the one its types come from, and the newest it was tested
-  # with: it loads, lists its models and runs a turn with a tool call against the fake Claude Code.
+  # with: it loads, lists its models and runs a turn with a tool call against the fake Claude Code. The checks are named
+  # by role (pi (oldest), pi (dev), pi (newest)) so the required checks on main stay stable when a version changes:
+  #   oldest = the peer floor in package.json (peerDependencies, @earendil-works/pi-coding-agent)
+  #   dev    = the version in devDependencies, the one the types come from
+  #   newest = the newest pi tested (a later workflow bumps this line automatically: keep it a single line)
   pi:
+    name: pi (${{ matrix.role }})
     strategy:
       fail-fast: false
       matrix:
-        pi: ['0.99.1', '1.5.2', '1.10.0']
+        include:
+          - { role: oldest, pi: '0.99.1' }
+          - { role: dev, pi: '1.5.2' }
+          - { role: newest, pi: '1.10.0' }
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
