@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { getSupportedThinkingLevels, normalizeContext, type AssistantMessage, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { claudeModel, claudeModels } from '../../src/models.ts';
+import { scopeReports } from '../../src/billing.ts';
 import { UsageTracker } from '../../src/usage.ts';
 import { openClaudeService, type ClaudeService } from '../../src/provider/provider.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
@@ -516,6 +517,53 @@ test('the plan windows\' utilization reaches the usage tracker: Claude Code repo
   assert.ok(usage, 'Claude Code reported the plan windows');
   assert.deepEqual(usage.limits[0]!.windows.map((w) => [w.label, w.usedPercent, w.resetAt]), [['5h', 25, reset5 * 1000], ['week', 40, reset7 * 1000]]);
   assert.equal(usage.limits[0]!.limitReached, false);
+});
+
+// `usageScopes` is the limit some models have to themselves (Fable's weekly one), which is not in `unifiedWindows`. Claude Code
+// reads it from the response header `anthropic-ratelimit-unified-usage-scopes`, a JSON object `{claimed, others}` (the name and the
+// shape are in the binary's own schema text for `usageScopes`; the header is the only place it comes from), and puts it in the
+// `rate_limit_info` of the `rate_limit_event` unchanged; a header that is not JSON gives no `usageScopes` at all.
+const SCOPES_HEADER = 'anthropic-ratelimit-unified-usage-scopes';
+const FABLE = claudeModel('claude-fable-5-2')!;
+
+test('the usage scopes of a response reach the usage tracker: `usageScopes` claimed by the Fable turn is Fable\'s weekly limit, and the others update it', async () => {
+  const reset = Math.floor(Date.now() / 1000) + 3 * 86_400;
+  const reset5 = Math.floor(Date.now() / 1000) + 3600;
+  const tracker = new UsageTracker();
+  const infos: any[] = [];
+  const run = async (model: typeof MODEL, scopes: string) => {
+    const made = install();
+    const s = openClaudeService({ paths: made.paths, binary: async () => made.binary, settings: () => SETTINGS, onRateLimit: (info, id) => { infos.push(info); tracker.record(info, Date.now(), id); } });
+    services.push(s);
+    api.reply = () => ({ blocks: [{ type: 'text', text: 'OK' }], headers: {
+      'anthropic-ratelimit-unified-5h-utilization': '0.25', 'anthropic-ratelimit-unified-5h-reset': String(reset5),
+      [SCOPES_HEADER]: scopes,
+    } });
+    assert.equal((await turn(s, [user('Hello')], {}, model)).stopReason, 'stop');
+  };
+  const claimed = { usage_scope: 'conformance-scope', utilization: 0.3, resets_at: reset, at_limit: false };
+  await run(FABLE, JSON.stringify({ claimed, others: {} }));
+  assert.deepEqual(infos.at(-1).usageScopes, { claimed, others: {} }, 'Claude Code did not report the claimed scope as sent');
+  assert.deepEqual(scopeReports(infos.at(-1)), [{ scope: 'conformance-scope', claimed: true, utilization: 0.3, resetAt: reset * 1000, atLimit: false }]);
+  assert.deepEqual(tracker.snapshot(Date.now()).limits.map((l) => [l.name, l.limitReached, l.windows.map((w) => [w.label, w.usedPercent, w.resetAt])]),
+    [['claude', false, [['5h', 25, reset5 * 1000]]], [FABLE.id, false, [['week', 30, reset * 1000]]]]);
+  // A turn on another model reports the same scope under `others`, with a new figure: Fable's limit moves, and is reached.
+  const spent = { utilization: 1, resets_at: reset, at_limit: true };
+  await run(MODEL, JSON.stringify({ others: { 'conformance-scope': spent } }));
+  assert.deepEqual(infos.at(-1).usageScopes, { others: { 'conformance-scope': spent } });
+  assert.deepEqual(tracker.snapshot(Date.now()).limits.map((l) => [l.name, l.limitReached, l.windows.map((w) => [w.label, w.usedPercent])]),
+    [['claude', false, [['5h', 25]]], [FABLE.id, true, [['week', 100]]]]);
+});
+
+test('a usage scopes header that is not JSON leaves `usageScopes` out of the report, and the turn goes on', async () => {
+  const made = install();
+  const infos: any[] = [];
+  const s = openClaudeService({ paths: made.paths, binary: async () => made.binary, settings: () => SETTINGS, onRateLimit: (info) => infos.push(info) });
+  services.push(s);
+  api.reply = () => ({ blocks: [{ type: 'text', text: 'OK' }], headers: { 'anthropic-ratelimit-unified-5h-utilization': '0.25', [SCOPES_HEADER]: '{not json' } });
+  assert.equal((await turn(s, [user('Hello')], {}, FABLE)).stopReason, 'stop');
+  assert.ok(infos.length > 0, 'Claude Code reported no rate limit info');
+  assert.ok(infos.every((info) => info.usageScopes === undefined), 'a malformed header produced usageScopes');
 });
 
 test('a web search runs Claude Code\'s WebSearch and its results come back', async () => {
