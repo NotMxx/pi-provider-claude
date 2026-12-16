@@ -155,6 +155,34 @@ test('after a new pin, turns keep using the previous Claude Code until the owner
   await pi.emit('session_shutdown');
 });
 
+test('S4: when another session replaced the pin, a turn says to restart this session instead of to download, and runs nothing newer', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installPrevious(paths, '99.0.0', [{ steps: [{ text: 'must not run' }] }]);
+  const pi = load(paths);
+  const message = `Claude Code ${CLAUDE_CODE_VERSION} was replaced by an update from another pi session (99.0.0 is installed). Restart this session to use it.`;
+  const r = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.deepEqual(r.kinds, ['error']);
+  assert.equal(r.msg.errorMessage, message);
+  await assert.rejects(pi.callTool('claude_web_search', { query: 'q' }), (error: Error) => error.message.includes(message) && !/Run \/claude-login/.test(error.message));
+  // An older version still runs, as before: the turns keep going on what a former pin left.
+  installPrevious(paths, '2.1.300', [{ steps: [{ text: 'Still here.' }] }]);
+  const again = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.deepEqual(again.msg.content, [{ type: 'text', text: 'Still here.' }], again.msg.errorMessage);
+  await pi.emit('session_shutdown');
+});
+
+test('S4: a session start does not offer a download of a pin another session replaced, and says to restart', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installPrevious(paths, '2.1.300', []);
+  installPrevious(paths, '99.0.0', []);
+  const pi = load(paths, { confirm: [true] });
+  await pi.emit('session_start');
+  await until(() => pi.shown.notify.length > 0);
+  assert.deepEqual(pi.shown.confirm, []);
+  assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} was replaced by an update from another pi session (99.0.0 is installed). Restart this session to use it.`, 'warning']);
+  assert.equal(existsSync(binaryPath(paths)), false, 'nothing downloaded');
+});
+
 test('a session start offers the new Claude Code to a signed-in owner once; a yes downloads it and keeps the sign-in', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   installPrevious(paths, '2.1.300', []);

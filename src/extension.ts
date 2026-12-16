@@ -12,7 +12,7 @@ import { signInState } from './account.ts';
 import { assertNotBlocked, declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
 import { homedir } from 'node:os';
 import { basename, dirname } from 'node:path';
-import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, PINNED, previousBinary } from './binary.ts';
+import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, newerVersion, PinReplaced, PINNED, previousBinary } from './binary.ts';
 import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
 import { gentleConfigHome, syncOverlay } from './gentle-shell.ts';
@@ -57,11 +57,14 @@ const largest = Math.max(...Object.values(PINNED).map((pin) => pin.bytes ?? 0));
 
 /**
  * The binary a turn runs: the pin, or the one a former pin left while the owner has not downloaded the new one yet. When
- * neither is there, or the sign-in is missing, it says what to do: it never downloads on its own.
+ * neither is there, or the sign-in is missing, it says what to do: it never downloads on its own. A pin that another pi
+ * session replaced with a newer one (same data folder) is told to restart; a newer version is never run.
  */
 async function usableBinary(paths: DataPaths): Promise<string> {
   const bin = (await installedBinary(paths)) ?? (await previousBinary(paths));
   if (!bin) {
+    const newer = await newerVersion(paths);
+    if (newer) throw new PinReplaced(CLAUDE_CODE_VERSION, newer);
     throw new Error(`Claude Code ${CLAUDE_CODE_VERSION} is not installed for pi-provider-claude. Run /claude-login: it asks before ` +
       `downloading it (about ${mb(largest)} MB) and then signs you in to your Claude subscription.`);
   }
@@ -126,7 +129,8 @@ export function createExtension(options: ExtensionOptions = {}) {
             confirm: (question) => ctx.ui.confirm('Claude Code update', `${question.replace(/\s*\(y\/n\)$/, '')} Until then pi keeps using Claude Code ${version}; your sign-in is kept.`),
           });
         } catch (error) {
-          ctx.ui.notify(error instanceof DownloadDeclined ? `Claude Code ${CLAUDE_CODE_VERSION} was not downloaded; pi keeps using ${version}. /claude-login downloads it.`
+          if (error instanceof PinReplaced) ctx.ui.notify(error.message, 'warning');
+          else ctx.ui.notify(error instanceof DownloadDeclined ? `Claude Code ${CLAUDE_CODE_VERSION} was not downloaded; pi keeps using ${version}. /claude-login downloads it.`
             : `Claude Code ${CLAUDE_CODE_VERSION} could not be downloaded (${(error as Error).message}); pi keeps using ${version}.`, error instanceof DownloadDeclined ? 'info' : 'warning');
         }
       })().catch(() => { /* a replaced session's context */ });

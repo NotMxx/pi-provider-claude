@@ -1,10 +1,17 @@
 // The pinned Claude Code binary, downloaded only when the owner says yes from `/claude-login`: the platform package's
 // tarball from the npm registry, checked against the integrity pinned here, its one binary extracted with a minimal tar
 // reader, checked to report the pin, then moved into place. Nothing half-written is ever left behind.
+//
+// Several pi sessions can share one data folder with different pins, so `bin/` is shared state. A session records that
+// it uses a version (`bin/<version>/.users/<pid>`: its pid and process start time, so a reused pid is not mistaken for
+// it; and `bin/<version>/.last-used`, when). The cleanup after an install removes a version other than its pin only
+// when no live process uses it and it was last used more than 24 hours ago; a folder without a mark (left by code that
+// did not write them) is marked when first seen, which starts its day. Recording and cleaning take the lock `bin/.lock`,
+// and a folder is renamed to `bin/.trash-*` before it is removed, so nobody sees half of one.
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, readdirSync, statSync } from 'node:fs';
-import { chmod, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
@@ -41,11 +48,19 @@ export function claudePlatform(platform: string = process.platform, arch: string
   throw new Error(`Claude Code is not available for ${name}; this extension supports ${Object.keys(PINNED).join(', ')}`);
 }
 
-export function binaryPath(paths: DataPaths): string {
-  return join(paths.binDir, CLAUDE_CODE_VERSION, 'claude');
+export function binaryPath(paths: DataPaths, version: string = CLAUDE_CODE_VERSION): string {
+  return join(paths.binDir, version, 'claude');
 }
 
-export interface EnsureOptions {
+/** What the binary functions take besides the data folder: the pin they act for and the clock, which tests replace. */
+export interface BinaryOptions {
+  /** The pin (default: this package's `CLAUDE_CODE_VERSION`); a test runs two pins on one data folder with it. */
+  version?: string;
+  /** The time, in milliseconds, for the marks of use and the day of grace (default: `Date.now`). */
+  now?: () => number;
+}
+
+export interface EnsureOptions extends BinaryOptions {
   fetch?: typeof fetch;
   platform?: string;
   pinned?: typeof PINNED;
@@ -91,33 +106,67 @@ export async function reportedVersion(bin: string, paths: DataPaths): Promise<st
   }
 }
 
-/** The pinned binary's path when it is in place and reports the pin; never downloads (the model's turns use this). */
-export async function installedBinary(paths: DataPaths): Promise<string | undefined> {
-  const bin = binaryPath(paths);
+/** The pinned binary's path when it is in place and reports the pin, recorded as in use; never downloads (the model's turns use this). */
+export async function installedBinary(paths: DataPaths, options: BinaryOptions = {}): Promise<string | undefined> {
+  const version = options.version ?? CLAUDE_CODE_VERSION;
+  const bin = binaryPath(paths, version);
   if (!existsSync(bin)) return undefined;
-  return (await checkedVersion(paths, bin)) === CLAUDE_CODE_VERSION ? bin : undefined;
+  if ((await checkedVersion(paths, bin)) !== version) return undefined;
+  return (await registerUse(paths, version, options.now ?? Date.now)) ? bin : undefined;
 }
 
-/**
- * The binary a former pin left behind, while the pin is not downloaded yet: the newest version folder older than the pin
- * whose binary reports that version. A plugin update moves the pin, and turns keep running on this one until the
- * owner accepts the new download, which then removes it.
- */
-export async function previousBinary(paths: DataPaths): Promise<string | undefined> {
+/** The names of the version folders in `bin/`, newest first. */
+function versionFolders(paths: DataPaths): string[] {
   let names: string[];
   try {
     names = readdirSync(paths.binDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
   } catch {
-    return undefined;
+    return [];
   }
-  const byNumber = (a: string, b: string) => a.localeCompare(b, 'en', { numeric: true });
+  return names.filter((n) => /^\d+\.\d+\.\d+$/.test(n)).sort((a, b) => byNumber(b, a));
+}
+
+const byNumber = (a: string, b: string) => a.localeCompare(b, 'en', { numeric: true });
+
+/**
+ * The binary a former pin left behind, while the pin is not downloaded yet: the newest version folder older than the pin
+ * whose binary reports that version, recorded as in use. A plugin update moves the pin, and turns keep running on this
+ * one until the owner accepts the new download.
+ */
+export async function previousBinary(paths: DataPaths, options: BinaryOptions = {}): Promise<string | undefined> {
+  const pin = options.version ?? CLAUDE_CODE_VERSION;
   // Only older than the pin: a pin moved back from a bad release does not keep running it.
-  const versions = names.filter((n) => /^\d+\.\d+\.\d+$/.test(n) && byNumber(n, CLAUDE_CODE_VERSION) < 0).sort((a, b) => byNumber(b, a));
-  for (const version of versions) {
-    const bin = join(paths.binDir, version, 'claude');
-    if (existsSync(bin) && (await checkedVersion(paths, bin)) === version) return bin;
+  for (const version of versionFolders(paths).filter((n) => byNumber(n, pin) < 0)) {
+    const bin = binaryPath(paths, version);
+    if (existsSync(bin) && (await checkedVersion(paths, bin)) === version && (await registerUse(paths, version, options.now ?? Date.now))) return bin;
   }
   return undefined;
+}
+
+/** The newest installed version newer than the pin whose binary reports it: another session's pin that replaced this one. */
+export async function newerVersion(paths: DataPaths, options: BinaryOptions = {}): Promise<string | undefined> {
+  const pin = options.version ?? CLAUDE_CODE_VERSION;
+  for (const version of versionFolders(paths).filter((n) => byNumber(n, pin) > 0)) {
+    const bin = binaryPath(paths, version);
+    if (existsSync(bin) && (await checkedVersion(paths, bin)) === version) return version;
+  }
+  return undefined;
+}
+
+/** What a session whose pin another session replaced is told. */
+export function replacedMessage(pin: string, installed: string): string {
+  return `Claude Code ${pin} was replaced by an update from another pi session (${installed} is installed). Restart this session to use it.`;
+}
+
+/** The pin of this session is older than an installed version: downloading it again would only undo the other session. */
+export class PinReplaced extends Error {
+  readonly pin: string;
+  readonly installed: string;
+  constructor(pin: string, installed: string) {
+    super(replacedMessage(pin, installed));
+    this.pin = pin;
+    this.installed = installed;
+  }
 }
 
 /** The owner said no to the download. */
@@ -130,16 +179,19 @@ export class DownloadDeclined extends Error {
 const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
 
 /** The question asked before a download: what it is and how large. */
-function downloadQuestion(pin: { bytes?: number; unpacked?: number }): string {
+function downloadQuestion(pin: { bytes?: number; unpacked?: number }, version: string): string {
   const size = pin.bytes ? ` of about ${mb(pin.bytes)} MB${pin.unpacked ? ` (${mb(pin.unpacked)} MB on disk)` : ''}` : '';
-  return `Claude Code ${CLAUDE_CODE_VERSION} needs a one-time download${size}. Download it now? (y/n)`;
+  return `Claude Code ${version} needs a one-time download${size}. Download it now? (y/n)`;
 }
 
 const inFlight = new Map<string, Promise<string>>();
 
-/** The pinned binary's path, downloading it first when it is missing or reports another version. */
+/**
+ * The pinned binary's path, downloading it first when it is missing or reports another version, and recorded as in use.
+ * When a newer version is installed (another session's pin), it downloads nothing and throws `PinReplaced`.
+ */
 export function ensureBinary(paths: DataPaths, options: EnsureOptions = {}): Promise<string> {
-  const bin = binaryPath(paths);
+  const bin = binaryPath(paths, options.version);
   let pending = inFlight.get(bin);
   if (!pending) {
     pending = ensure(paths, bin, options).finally(() => inFlight.delete(bin));
@@ -149,25 +201,33 @@ export function ensureBinary(paths: DataPaths, options: EnsureOptions = {}): Pro
 }
 
 async function ensure(paths: DataPaths, bin: string, options: EnsureOptions): Promise<string> {
-  if (existsSync(bin) && (await checkedVersion(paths, bin)) === CLAUDE_CODE_VERSION) return bin;
+  const version = options.version ?? CLAUDE_CODE_VERSION;
+  const now = options.now ?? Date.now;
+  if (existsSync(bin) && (await checkedVersion(paths, bin)) === version) {
+    await registerUse(paths, version, now);
+    return bin;
+  }
+  const newer = await newerVersion(paths, { version });
+  if (newer) throw new PinReplaced(version, newer);
   const platform = options.platform ?? claudePlatform();
   const pin = (options.pinned ?? PINNED)[platform];
   if (!pin) throw new Error(`There is no pinned Claude Code for ${platform}`);
-  if (options.confirm && !(await options.confirm(downloadQuestion(pin)))) throw new DownloadDeclined();
+  if (options.confirm && !(await options.confirm(downloadQuestion(pin, version)))) throw new DownloadDeclined();
   const say = options.say ?? (() => {});
-  say(`Downloading Claude Code ${CLAUDE_CODE_VERSION} (${platform})…`);
-  const tgz = await download(packageUrl(platform), options.fetch ?? fetch, options.maxBytes ?? MAX_BYTES, options.downloadTimeoutMs ?? DOWNLOAD_MS);
+  say(`Downloading Claude Code ${version} (${platform})…`);
+  const tgz = await download(packageUrl(platform, version), options.fetch ?? fetch, options.maxBytes ?? MAX_BYTES, options.downloadTimeoutMs ?? DOWNLOAD_MS);
   const actual = `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
   if (actual !== pin.integrity) throw new Error(`The Claude Code download does not match its pin: expected ${pin.integrity}, got ${actual}`);
   const binary = extract(await unzip(tgz, { maxOutputLength: MAX_UNPACKED }), ENTRY);
-  await install(paths, bin, binary);
-  say(`Claude Code ${CLAUDE_CODE_VERSION} is ready.`);
+  await install(paths, bin, binary, version, now);
+  await registerUse(paths, version, now);
+  say(`Claude Code ${version} is ready.`);
   return bin;
 }
 
-function packageUrl(platform: string): string {
+function packageUrl(platform: string, version: string): string {
   const name = `claude-code-${platform}`;
-  return `https://registry.npmjs.org/@anthropic-ai/${name}/-/${name}-${CLAUDE_CODE_VERSION}.tgz`;
+  return `https://registry.npmjs.org/@anthropic-ai/${name}/-/${name}-${version}.tgz`;
 }
 
 async function download(url: string, fetcher: typeof fetch, maxBytes: number, timeoutMs: number): Promise<Buffer> {
@@ -253,8 +313,11 @@ function octal(field: Buffer): number {
 /** How old a temp file must be before an install removes it as left behind by a crash. */
 const STALE_MS = 3600_000;
 
-/** Writes the binary beside its place, checks it, moves it in and removes every other version. */
-async function install(paths: DataPaths, bin: string, binary: Buffer): Promise<void> {
+/** How long a version unused by any live process is kept after its last use. */
+const GRACE_MS = 24 * 3600_000;
+
+/** Writes the binary beside its place, checks it, moves it in and removes the versions nobody uses any more. */
+async function install(paths: DataPaths, bin: string, binary: Buffer, version: string, now: () => number): Promise<void> {
   await mkdir(paths.binDir, { recursive: true, mode: 0o700 });
   const temp = join(paths.binDir, `.claude-${process.pid}-${randomBytes(4).toString('hex')}`);
   const folder = dirname(bin);
@@ -262,8 +325,8 @@ async function install(paths: DataPaths, bin: string, binary: Buffer): Promise<v
   try {
     await writeFile(temp, binary, { mode: 0o700, flag: 'wx' });
     await chmod(temp, 0o700);
-    const version = await reportedVersion(temp, paths);
-    if (version !== CLAUDE_CODE_VERSION) throw new Error(`The downloaded Claude Code reports ${version ?? 'no version'}, expected ${CLAUDE_CODE_VERSION}`);
+    const reported = await reportedVersion(temp, paths);
+    if (reported !== version) throw new Error(`The downloaded Claude Code reports ${reported ?? 'no version'}, expected ${version}`);
     made = !existsSync(folder);
     await mkdir(folder, { recursive: true, mode: 0o700 });
     await rename(temp, bin);
@@ -272,10 +335,149 @@ async function install(paths: DataPaths, bin: string, binary: Buffer): Promise<v
     if (made) await rm(folder, { recursive: true, force: true });
     throw error;
   }
+  // The install itself is done: a cleanup that cannot take the lock or remove a folder waits for the next install.
+  await withLock(paths, () => clean(paths, version, now)).catch(() => {});
+}
+
+/** Removes what is not in use: stale trash and temp files, and the versions other than `pin` that nothing uses. Under the lock. */
+async function clean(paths: DataPaths, pin: string, now: () => number): Promise<void> {
   for (const entry of await readdir(paths.binDir, { withFileTypes: true })) {
     const path = join(paths.binDir, entry.name);
-    if (entry.isDirectory() && entry.name !== CLAUDE_CODE_VERSION) await rm(path, { recursive: true, force: true });
+    if (entry.isDirectory() && entry.name.startsWith('.trash-')) await rm(path, { recursive: true, force: true });
+    else if (entry.isDirectory() && entry.name !== pin) await removeIfUnused(path, now);
     // A download that crashed left its temp file; one younger than this may still be another process's.
     else if (entry.isFile() && entry.name.startsWith('.claude-') && Date.now() - (await stat(path)).mtimeMs > STALE_MS) await rm(path, { force: true });
+  }
+}
+
+/** Removes a version folder when no live process uses it and its last use is over a day ago; marks one that has no mark. */
+async function removeIfUnused(folder: string, now: () => number): Promise<void> {
+  if (await hasLiveUser(folder)) return;
+  const last = Number((await readFile(join(folder, '.last-used'), 'utf8').catch(() => '')).trim());
+  if (!Number.isFinite(last) || last <= 0) {
+    // Left by code that did not mark its uses: its day starts now.
+    await writeFile(join(folder, '.last-used'), String(now())).catch(() => {});
+    return;
+  }
+  if (now() - last <= GRACE_MS) return;
+  // Renamed first, so no session sees a folder that is half removed.
+  const trash = join(dirname(folder), `.trash-${process.pid}-${randomBytes(4).toString('hex')}`);
+  await rename(folder, trash);
+  await rm(trash, { recursive: true, force: true });
+}
+
+/** Whether a live process uses the version in `folder`; the entries of processes that are gone are removed. */
+async function hasLiveUser(folder: string): Promise<boolean> {
+  const dir = join(folder, '.users');
+  let live = false;
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    const [pid, start] = (await readFile(join(dir, name), 'utf8').catch(() => '')).trim().split(/\s+/);
+    if (pid === name && isAlive(Number(pid), start)) live = true;
+    else await rm(join(dir, name), { force: true });
+  }
+  return live;
+}
+
+/** The state and start time of a process (fields 3 and 22 of `/proc/<pid>/stat`); undefined where there is no /proc. */
+function processInfo(pid: number): { state: string; start: string } | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // The command name (field 2) is in parentheses and may hold spaces and parentheses itself: the rest follows the last one.
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return fields[19] ? { state: fields[0]!, start: fields[19] } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `pid` is a live process, and, when `start` is given and known for it, the one that started then. */
+function isAlive(pid: number, start?: string): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
+  }
+  // Without /proc (not Linux) a pid that answers is taken as the user: a version is kept rather than lost.
+  const info = processInfo(pid);
+  if (!info) return true;
+  return info.state !== 'Z' && (start === undefined || start === info.start);
+}
+
+/** How often a process writes its entry and mark again for a version it keeps resolving (a turn does, every time). */
+const REFRESH_MS = 5 * 60_000;
+const refreshed = new Map<string, number>();
+
+/** Records that this process uses `version` now; false when its binary is gone. Serialised with the cleanup by the lock. */
+async function registerUse(paths: DataPaths, version: string, now: () => number): Promise<boolean> {
+  const folder = join(paths.binDir, version);
+  const bin = join(folder, 'claude');
+  const entry = join(folder, '.users', String(process.pid));
+  const last = refreshed.get(entry);
+  if (last !== undefined && now() - last >= 0 && now() - last < REFRESH_MS && existsSync(entry) && existsSync(bin)) return true;
+  const write = async () => {
+    // Looked at again under the lock: a cleanup that held it first may have removed the folder.
+    if (!existsSync(bin)) return false;
+    await mkdir(join(folder, '.users'), { recursive: true, mode: 0o700 });
+    const start = processInfo(process.pid)?.start;
+    await writeFile(entry, `${process.pid}${start ? ` ${start}` : ''}\n`);
+    await writeFile(join(folder, '.last-used'), String(now()));
+    refreshed.set(entry, now());
+    return true;
+  };
+  // A lock that cannot be taken, or a folder that cannot be written, must not stop a turn: the binary itself is fine.
+  try {
+    return await withLock(paths, write);
+  } catch {
+    return existsSync(bin);
+  }
+}
+
+const LOCK_STALE_MS = 10 * 60_000;
+const LOCK_WAIT_MS = 30_000;
+
+/** Runs `fn` holding `bin/.lock` (created exclusively, holding the pid), waiting for another holder unless it is gone or took over ten minutes. */
+async function withLock<T>(paths: DataPaths, fn: () => Promise<T>): Promise<T> {
+  const lock = join(paths.binDir, '.lock');
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const file = await open(lock, 'wx', 0o600);
+      try {
+        await file.writeFile(`${process.pid}\n`);
+      } finally {
+        await file.close();
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    if (await staleLock(lock)) {
+      // Renamed away first, so two sessions that find it stale do not both remove it after one of them took it.
+      const aside = `${lock}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
+      await rename(lock, aside).then(() => rm(aside, { force: true }), () => {});
+      continue;
+    }
+    if (Date.now() > deadline) throw new Error('Another pi session holds the lock on the Claude Code folder');
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(lock, { force: true });
+  }
+}
+
+/** A lock is stale when its process is gone or it is older than ten minutes. */
+async function staleLock(lock: string): Promise<boolean> {
+  try {
+    const age = Date.now() - (await stat(lock)).mtimeMs;
+    if (age > LOCK_STALE_MS) return true;
+    const pid = Number((await readFile(lock, 'utf8')).trim());
+    // Being written: no pid yet, and young.
+    return Number.isInteger(pid) && pid > 0 ? !isAlive(pid) : false;
+  } catch {
+    // Gone between the attempt and the look: try again at once.
+    return false;
   }
 }
