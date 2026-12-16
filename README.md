@@ -13,7 +13,7 @@ Status: early (0.1.0). Linux x64 and arm64, where Claude Code's pinned binary is
 
 ## Install
 
-Supported: pi 0.99.1 or later. Recommended: the newest pi it was tested with, 1.10.0. Checked to load and run a turn with a tool call on 0.99.1, 1.0.0, 1.0.4, 1.1.0, 1.2.0, 1.3.0, 1.4.0 and 1.5.2, and on the newest tested pi; CI checks the oldest supported (0.99.1), 1.5.2 (the version its types come from) and the newest tested pi on every change (`test/e2e/pi.test.ts`). The newest tested pi is kept current by a [canary that runs twice a day](#pi-updates).
+Supported: pi 1.2.0 or later (earlier pi releases, including every one before 1.0, are no longer supported). Recommended: the newest pi it was tested with, 1.10.0. Checked to load and run a turn with a tool call on 1.2.0, 1.3.0, 1.4.0 and 1.5.2, and on the newest tested pi; CI checks the oldest supported (1.2.0), 1.5.2 (the version its types come from) and the newest tested pi on every change (`test/e2e/pi.test.ts`). The newest tested pi is kept current by a [canary that runs twice a day](#pi-updates).
 
 From a local checkout or a git URL:
 
@@ -318,10 +318,10 @@ It reuses the same App, variable and secret (`CLAUDE_CODE_UPDATE_APP_ID`, `CLAUD
 ### "pi-provider-claude needs a newer pi and was not loaded"
 
 ```
-pi-provider-claude needs a newer pi and was not loaded. Your pi (version 0.50.1) lacks pi-ai createProvider and pi.registerTool; pi 0.99.1 or later is supported. Update pi with `pi update` (or `gentle-shell update`) and start it again. If pi is already the newest release, report it at https://github.com/NotMxx/pi-provider-claude/issues.
+pi-provider-claude needs a newer pi and was not loaded. Your pi (version 0.50.1) lacks pi-ai createProvider and pi.registerTool; pi 1.2.0 or later is supported. Update pi with `pi update` (or `gentle-shell update`) and start it again. If pi is already the newest release, report it at https://github.com/NotMxx/pi-provider-claude/issues.
 ```
 
-pi shows it at startup as an extension error, and nothing of the extension is registered: no provider, tools or commands, and the rest of pi works. When the extension loads, it checks that your pi has every API it calls (the pi-ai values and the extension API methods) and names the ones it lacks, with your pi's version when pi tells it. Update pi to 0.99.1 or later, with `pi update` or, in Gentle Shell, `gentle-shell update`, and start it again. If your pi is the newest release and the message still appears, a pi release removed an API: [open an issue](https://github.com/NotMxx/pi-provider-claude/issues) with the message.
+pi shows it at startup as an extension error, and nothing of the extension is registered: no provider, tools or commands, and the rest of pi works. When the extension loads, it checks that your pi has every API it calls (the pi-ai values and the extension API methods) and names the ones it lacks, with your pi's version when pi tells it. Update pi to 1.2.0 or later, with `pi update` or, in Gentle Shell, `gentle-shell update`, and start it again. If your pi is the newest release and the message still appears, a pi release removed an API: [open an issue](https://github.com/NotMxx/pi-provider-claude/issues) with the message.
 
 A pi that has these APIs but lacks a later one used by [idle compaction](#idle-compaction) (`ctx.isIdle`, `ctx.compact`, `ctx.getContextUsage` or `ctx.sessionManager.getBranch`) loads the extension and warns once, "idle compaction is off because this pi has no ...": only that feature is off until you update pi.
 

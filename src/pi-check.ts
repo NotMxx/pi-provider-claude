@@ -7,7 +7,7 @@
 // This module imports nothing at run time: it takes the namespace and the `pi` API it checks.
 
 /** The oldest pi supported: the floor of the `@earendil-works/pi-coding-agent` peerDependency in package.json (a test keeps them equal). */
-export const MIN_PI_VERSION = '0.99.1';
+export const MIN_PI_VERSION = '1.2.0';
 
 /** Where to report a pi that is up to date and still lacks something. */
 const ISSUES_URL = 'https://github.com/NotMxx/pi-provider-claude/issues';
