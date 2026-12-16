@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { mock } from 'node:test';
 import { POSIX_ONLY, scriptTest as test } from './fixtures/platform.ts';
 import { test as nodeTest } from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import * as lib from '../src/binary.ts';
@@ -1299,11 +1299,11 @@ test('without /proc, a use record of a live pid with another start time (a reuse
 nodeTest('startTimeOf asks macOS\'s ps and Windows\'s PowerShell for a process\'s start, as digits, and says nothing it cannot read', () => {
   const asked: [string, string[]][] = [];
   const answer = (text: string | Error) => (file: string, args: string[]) => { asked.push([file, args]); if (text instanceof Error) throw text; return text; };
-  const at = Date.parse('2026-12-16T14:31:00');
+  const at = Date.parse('2026-12-16T14:31:00Z');
   assert.equal(startTimeOf(123, 'darwin', answer('Wed Dec 16 14:31:00 2026\n')), String(Math.floor(at / 1000)));
-  assert.deepEqual(asked[0], ['ps', ['-o', 'lstart=', '-p', '123']]);
-  assert.equal(startTimeOf(123, 'win32', answer('134100000000000000\r\n')), '134100000000000000');
-  assert.equal(asked[1]![0], 'powershell.exe');
+  assert.deepEqual(asked[0], ['/bin/ps', ['-o', 'lstart=', '-p', '123']]);
+  assert.equal(startTimeOf(123, 'win32', answer('134100000000000000\r\n'), { SystemRoot: 'C:\\Windows' }), '134100000000000000');
+  assert.equal(asked[1]![0], 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
   assert.ok(asked[1]![1].includes('-NoProfile') && asked[1]![1].at(-1)!.includes('-Id 123') && asked[1]![1].at(-1)!.includes('StartTime'));
   for (const bad of ['', '\n', 'not a date', 'Fri Foo 99 99:99:99 20xx']) assert.equal(startTimeOf(123, 'darwin', answer(bad)), undefined, JSON.stringify(bad));
   assert.equal(startTimeOf(123, 'win32', answer('Get-Process : Cannot find a process\n')), undefined);
@@ -1316,9 +1316,186 @@ nodeTest('startTimeOf asks macOS\'s ps and Windows\'s PowerShell for a process\'
   assert.equal(asked.length, before);
 });
 
-test('startTimeOf with the real ps tells a live process from one that is gone (ps -o lstart= is the same on Linux)', { skip: spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)]).status !== 0 && 'ps cannot print a start time here' }, () => {
+test('startTimeOf with the real ps tells a live process from one that is gone (ps -o lstart= is the same on Linux)', { skip: (!existsSync('/bin/ps') || spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)]).status !== 0) && 'ps cannot print a start time here' }, () => {
   const mine = startTimeOf(process.pid, 'darwin');
   assert.match(mine!, /^\d{9,}$/);
   assert.equal(startTimeOf(process.pid, 'darwin'), mine, 'stable for one process');
   assert.equal(startTimeOf(deadPid(), 'darwin'), undefined, 'a process that is gone has none');
+});
+
+// ---- the programs the extension starts, the time zone of a start time, and the checks shared while they run ----
+
+/** An `exec` that answers `text` and records its program, arguments and environment. */
+function execAnswering(text: string) {
+  const calls: { file: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
+  return { calls, exec: ((file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => { calls.push({ file, args, env: options.env }); return text; }) as any };
+}
+
+nodeTest('the programs startTimeOf runs are /bin/ps and the PowerShell of the SystemRoot (C:\\Windows when it is missing or relative), never a name looked up in the working folder or the PATH', () => {
+  const mac = execAnswering('Wed Dec 16 14:31:00 2026');
+  startTimeOf(123, 'darwin', mac.exec, { PATH: '/evil' });
+  assert.equal(mac.calls[0]!.file, '/bin/ps');
+  const powershell = (env: NodeJS.ProcessEnv) => {
+    const win = execAnswering('134100000000000000');
+    startTimeOf(123, 'win32-x64', win.exec, env);
+    return win.calls[0]!;
+  };
+  assert.equal(powershell({ SystemRoot: 'D:\\WINNT' }).file, 'D:\\WINNT\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.equal(powershell({ SYSTEMROOT: 'E:\\Win' }).file, 'E:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  for (const env of [{}, { SystemRoot: '.' }, { SystemRoot: 'evil' }, { PATH: 'C:\\evil' }]) assert.equal(powershell(env).file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', JSON.stringify(env));
+  assert.equal(powershell({ SystemRoot: 'D:\\WINNT', windir: 'D:\\WINNT', SECRET: 'x' }).env.SystemRoot, 'D:\\WINNT', 'PowerShell is given where Windows is');
+  assert.equal(powershell({ SystemRoot: 'D:\\WINNT', SECRET: 'x' }).env.SECRET, undefined, 'and nothing else of the environment');
+});
+
+nodeTest('no program the extension starts is a bare name: every first argument of spawn, execFile and exec in src is a full path', () => {
+  const calls: string[] = [];
+  for (const name of readdirSync(new URL('../src', import.meta.url), { recursive: true }) as string[]) {
+    if (!name.endsWith('.ts')) continue;
+    const text = readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8');
+    for (const match of text.matchAll(/\b(?:\w*[sS]pawn\w*|execFile\w*|exec\w*|fork)\)?\(\s*(['"`])([^'"`]*)\1/g)) calls.push(`${name}: ${match[2]}`);
+  }
+  for (const call of calls) assert.match(call.split(': ')[1]!, /^\//, `${call} is not a full path`);
+});
+
+nodeTest('a start time does not depend on the time zone of the process: ps runs with TZ=UTC and its answer is read as UTC', () => {
+  const zone = process.env.TZ;
+  try {
+    const seen = new Set<string | undefined>();
+    for (const tz of ['UTC', 'Asia/Tokyo', 'America/Los_Angeles']) {
+      process.env.TZ = tz;
+      const ps = execAnswering('Wed Dec 16 14:31:00 2026');
+      seen.add(startTimeOf(123, 'darwin', ps.exec));
+      assert.equal(ps.calls[0]!.env.TZ, 'UTC', tz);
+    }
+    assert.deepEqual([...seen], [String(Date.UTC(2026, 11, 16, 14, 31, 0) / 1000)]);
+    // A day of one digit is padded with a blank, as ps writes it.
+    assert.equal(startTimeOf(123, 'darwin', execAnswering('Wed Dec  2 04:05:06 2026\n').exec), String(Date.UTC(2026, 11, 2, 4, 5, 6) / 1000));
+  } finally {
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+  }
+});
+
+/** A process that waits, for the holder of a lock. */
+const sleeper = () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+
+test('S5: a lock whose holder is alive is compared with the start time it names once, not at every poll of a wait (on macOS and Windows each comparison runs a program)', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const holder = sleeper();
+  try {
+    writeFileSync(lockOf(paths), `${holder.pid} 777 ${'b'.repeat(16)}\n`);
+    const asked: number[] = [];
+    const options = { procRoot: noProc(), processStart: (pid: number) => { asked.push(pid); return '777'; }, lockWaitMs: 700 };
+    await assert.rejects(lib.withBinaryLock(paths, async () => {}, options), /holds the lock/);
+    assert.deepEqual(asked.filter((pid) => pid === holder.pid), [holder.pid], 'asked once for this lock');
+  } finally {
+    holder.kill();
+  }
+});
+
+test('S5: the rule that stays: a pid that answers with another start time than its lock names is stale at once, and a confirmed holder that ends is found without waiting for the heartbeat', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const holder = sleeper();
+  try {
+    // Reused pid: alive, but it started at another time.
+    writeFileSync(lockOf(paths), `${holder.pid} 111 ${'c'.repeat(16)}\n`);
+    let ran = false;
+    await lib.withBinaryLock(paths, async () => { ran = true; }, { procRoot: noProc(), processStart: () => '222', lockWaitMs: 300 });
+    assert.equal(ran, true, 'the lock of a reused pid is taken over');
+    // A holder that is what its lock says is kept, and when it ends the lock is stale although its heartbeat is fresh.
+    writeFileSync(lockOf(paths), `${holder.pid} 222 ${'d'.repeat(16)}\n`);
+    const began = Date.now();
+    const waiting = lib.withBinaryLock(paths, async () => 'taken', { procRoot: noProc(), processStart: () => '222', lockWaitMs: 8_000 });
+    await new Promise((r) => setTimeout(r, 300));
+    const ended = new Promise((r) => holder.once('exit', r));
+    holder.kill();
+    await ended;
+    assert.equal(await waiting, 'taken');
+    assert.ok(Date.now() - began < 4_000, `taken over ${Date.now() - began} ms after it started, not after the 30 s of the heartbeat`);
+  } finally {
+    holder.kill();
+  }
+});
+
+test('L29: callers that ask for a binary\'s version while its check runs share that one check, and a file that changed is checked again', async () => {
+  const paths = scratch();
+  const runs = join(paths.data, 'runs');
+  mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
+  const bin = binaryPath(paths);
+  const script = (reports: string) => `#!/bin/sh\necho x >> '${runs}'\nsleep 0.3\necho "${reports} (Claude Code)"\n`;
+  writeFileSync(bin, script(CLAUDE_CODE_VERSION), { mode: 0o700 });
+  const answers = await Promise.all([lib.checkedVersion(paths, bin), lib.checkedVersion(paths, bin), installedBinary(paths), lib.newerVersion(paths, { version: '2.1.1' }), lib.checkedVersion(paths, bin)]);
+  assert.deepEqual(answers, [CLAUDE_CODE_VERSION, CLAUDE_CODE_VERSION, bin, CLAUDE_CODE_VERSION, CLAUDE_CODE_VERSION]);
+  assert.equal(readFileSync(runs, 'utf8'), 'x\n', 'one run answered every caller');
+  assert.equal(await lib.checkedVersion(paths, bin), CLAUDE_CODE_VERSION);
+  assert.equal(readFileSync(runs, 'utf8'), 'x\n', 'and a later call uses its answer');
+  // The file changes (another size): the next check runs again, and so does one that asks while it runs.
+  writeFileSync(bin, `${script('2.1.1')}# changed\n`, { mode: 0o700 });
+  const [again, together] = await Promise.all([lib.checkedVersion(paths, bin), lib.checkedVersion(paths, bin)]);
+  assert.deepEqual([again, together], ['2.1.1', '2.1.1']);
+  assert.equal(readFileSync(runs, 'utf8'), 'x\nx\n');
+});
+
+test('L29: a check that failed is shared by the callers that asked while it ran, and tried again by the next one', async () => {
+  const paths = scratch();
+  const runs = join(paths.data, 'runs');
+  mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
+  const bin = binaryPath(paths);
+  writeFileSync(bin, `#!/bin/sh\necho x >> '${runs}'\nsleep 0.2\nexit 1\n`, { mode: 0o700 });
+  assert.deepEqual(await Promise.all([lib.checkedVersion(paths, bin), lib.checkedVersion(paths, bin)]), [undefined, undefined]);
+  assert.equal(readFileSync(runs, 'utf8'), 'x\n');
+  assert.equal(await lib.checkedVersion(paths, bin), undefined);
+  assert.equal(readFileSync(runs, 'utf8'), 'x\nx\n', 'a failure is not remembered');
+});
+
+/** `rename` that fails with `code` for its first `times` calls on a downloaded file (`.claude-*`), as a Windows virus scanner holding it does. */
+function scannedRename(code: string, times: number) {
+  const original = fsp.rename;
+  const calls: [string, string][] = [];
+  let failed = 0;
+  mock.method(fsp, 'rename', async (from: string, to: string) => {
+    calls.push([from, to]);
+    if (failed < times && /[\\/]\.claude-/.test(from)) { failed++; throw Object.assign(new Error(`${code}: held by a scanner`), { code }); }
+    return original(from, to);
+  });
+  syncBuiltinESMExports();
+  return { calls, restore: () => { mock.restoreAll(); syncBuiltinESMExports(); } };
+}
+
+test('optional: on Windows the install\'s rename is tried again when a scanner holds the new file (EPERM or EBUSY), and installs once it lets go', async () => {
+  for (const code of ['EPERM', 'EBUSY']) {
+    const paths = scratch();
+    const scanner = scannedRename(code, 2);
+    try {
+      const bin = await installOn(paths, 'win32-x64');
+      assert.equal(await lib.reportedVersion(bin, paths), CLAUDE_CODE_VERSION, code);
+      assert.equal(scanner.calls.length, 3, `${code}: two refusals and the rename that worked`);
+    } finally {
+      scanner.restore();
+    }
+  }
+});
+
+test('optional: the rename is given up after five more tries, with its own error and nothing left behind; another error, and any system but Windows, are not retried', async () => {
+  const stays = scratch();
+  const always = scannedRename('EPERM', 99);
+  try {
+    await assert.rejects(installOn(stays, 'win32-x64'), /EPERM: held by a scanner/);
+    assert.equal(always.calls.length, 6);
+    assert.deepEqual(readdirSync(stays.binDir).filter((n) => n.startsWith('.claude-')), [], 'the downloaded file is removed');
+    assert.equal(existsSync(join(stays.binDir, CLAUDE_CODE_VERSION)), false, 'and the folder made for it');
+  } finally {
+    always.restore();
+  }
+  for (const [platform, code] of [['win32-x64', 'ENOSPC'], ['linux-x64', 'EPERM'], ['darwin-arm64', 'EBUSY']] as const) {
+    const paths = scratch();
+    const once = scannedRename(code, 99);
+    try {
+      await assert.rejects(installOn(paths, platform), new RegExp(`${code}: held by a scanner`), platform);
+      assert.equal(once.calls.length, 1, `${platform} ${code}: one try`);
+    } finally {
+      once.restore();
+    }
+  }
 });

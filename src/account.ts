@@ -12,6 +12,15 @@ import { closeSync, constants, lstatSync, openSync, readFileSync } from 'node:fs
 import { join } from 'node:path';
 import type { DataPaths } from './env.ts';
 
+/** What the owner is told when there is no sign-in: `/claude-login` is this extension's command (`/login` is pi's own). */
+export const NOT_SIGNED_IN = 'Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.';
+
+/**
+ * Whether `text` is Claude Code's own answer to a request made without a sign-in ("Not logged in · Please run /login", as
+ * its `result` event says it). The one way turns and web tools recognize it, so each tells the owner `NOT_SIGNED_IN` instead.
+ */
+export const isNotLoggedIn = (text: unknown): boolean => typeof text === 'string' && /^\s*Not logged in\b/i.test(text);
+
 /** What the checks here can be told about the system, for tests. */
 export interface System {
   /** The Node platform (default: this system's). */

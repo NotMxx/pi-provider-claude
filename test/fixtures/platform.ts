@@ -12,6 +12,13 @@ import { test as nodeTest } from 'node:test';
  */
 export const SCRIPT_FAKES: string | false = process.platform === 'win32' ? 'the stand-in Claude Code is a script, which Windows cannot start as claude.exe' : false;
 
+/**
+ * The platform to give code that takes one, for a test of what Linux and Windows both do and macOS does not (a sign-in that is
+ * only in a file, the text of the sign-in check): this system's, unless it is macOS, which runs those tests as Linux. The tests of
+ * macOS's own behaviour say `'darwin'`.
+ */
+export const NOT_MAC: string = process.platform === 'darwin' ? 'linux' : process.platform;
+
 /** Why a test of POSIX file modes, links or permissions is skipped on Windows, or false elsewhere. */
 export const POSIX_ONLY: string | false = process.platform === 'win32' ? 'POSIX file modes, links and permissions do not exist on Windows' : false;
 

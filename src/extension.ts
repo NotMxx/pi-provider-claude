@@ -8,7 +8,7 @@ import * as piAi from '@earendil-works/pi-ai';
 import type { Provider, SimpleStreamOptions, Usage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { signInState } from './account.ts';
+import { NOT_SIGNED_IN, signInState } from './account.ts';
 import { assertNotBlocked, declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -82,7 +82,7 @@ async function usableBinary(paths: DataPaths, note?: BinaryNote, platform?: stri
   }
   // On macOS the sign-in may be in the Keychain, which is never read: with no file it is unknown, not false, and the turn goes on
   // for Claude Code itself to report a missing sign-in (src/account.ts).
-  if (signInState(paths, platform ? { platform } : {}) === false) throw reasoned(new Error('Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.'), 'not-signed-in');
+  if (signInState(paths, platform ? { platform } : {}) === false) throw reasoned(new Error(NOT_SIGNED_IN), 'not-signed-in');
   return bin;
 }
 
@@ -145,12 +145,13 @@ export function createExtension(options: ExtensionOptions = {}) {
     pi.on('agent_start', remember);
 
     // After an update moved the pin: a signed-in owner is offered the new binary once per pi, and turns run on the
-    // previous one until then. Not awaited, so the session starts while the question is open.
+    // previous one until then (on macOS one with no sign-in file may be signed in through the Keychain, so only a known `false` skips
+    // the offer). Not awaited, so the session starts while the question is open.
     let offered = false;
     pi.on('session_start', (_event, ctx) => {
       if (offered || !ctx.hasUI) return;
       void (async () => {
-        if (signInState(paths, where) !== true || (await installedBinary(paths, where))) return;
+        if (signInState(paths, where) === false || (await installedBinary(paths, where))) return;
         const previous = await previousBinary(paths, where);
         if (!previous || offered) return;
         offered = true;

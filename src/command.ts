@@ -202,15 +202,14 @@ async function login(paths: DataPaths, out: ReturnType<typeof speaker>, deps: Co
   }
   await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
   let cancelled = false;
-  const code = await runClaude(bin, ['auth', 'login'], paths, out, deps.spawn ?? nodeSpawn, platform, (child) => {
+  const start = deps.spawn ?? nodeSpawn;
+  // A cancelled sign-in ends the process and what it started (on Windows `taskkill`, started by the same `spawn`).
+  const cancel = (child: ReturnType<typeof nodeSpawn>) => { cancelled = true; killTree(child, { signal: 'SIGTERM', platform, spawn: start }); };
+  const code = await runClaude(bin, ['auth', 'login'], paths, out, start, platform, (child) => {
     void out.ask('Paste the code from the browser:').then((answer) => {
-      if (answer === null) {
-        cancelled = true;
-        killTree(child, { signal: 'SIGTERM', platform });
-      } else {
-        child.stdin?.write(`${answer.replace(/[\r\n]+/g, '')}\n`);
-      }
-    }, () => { cancelled = true; killTree(child, { signal: 'SIGTERM', platform }); });
+      if (answer === null) cancel(child);
+      else child.stdin?.write(`${answer.replace(/[\r\n]+/g, '')}\n`);
+    }, () => cancel(child));
   });
   await out.drained();
   if (cancelled) {
@@ -232,8 +231,12 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   // On macOS the login may be in the Keychain, where only Claude Code's own sign-out clears it (the entry is keyed to the
   // config folder, which is removed below): a binary an older pin left will do as well as the pinned one.
   if (!existsSync(bin)) bin = platform === 'darwin' ? await previousBinary(paths, { platform }) : undefined;
-  const code = bin ? await runClaude(bin, ['auth', 'logout'], paths, out, deps.spawn ?? nodeSpawn, platform) : undefined;
+  // Looked at before anything runs or is removed: the sign-out below is Claude Code's, and it runs in this folder.
   const had = existsSync(paths.configDir);
+  // A first sign-out that failed removed the folder, and the next one must still have it to run in (its working folder, and the
+  // key of the Keychain entry): without it Claude Code could not start and the login could never be cleared by trying again.
+  if (bin && platform === 'darwin') await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+  const code = bin ? await runClaude(bin, ['auth', 'logout'], paths, out, deps.spawn ?? nodeSpawn, platform) : undefined;
   await rm(paths.configDir, { recursive: true, force: true });
   // Claude Code's context notes kept per conversation name the account.
   await rm(paths.contextDir, { recursive: true, force: true });
@@ -245,12 +248,15 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   await rm(join(paths.data, 'claude-stderr.log'), { force: true });
   // And the plan usage shared by the sessions: it is this account's, not the next one's.
   await rm(join(paths.data, USAGE_FILE), { force: true });
-  out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
-  if (platform === 'darwin') {
+  if (platform === 'darwin' && code !== 0) {
+    // The login is claimed removed only when Claude Code's own sign-out finished: until then it may still be in the Keychain.
+    out.say(had ? 'The extension\'s Claude Code folder and the files kept for your account were removed.' : 'There was no Claude Code folder of the extension to remove.');
     const remains = 'a sign-in kept in the macOS Keychain may remain';
     if (code === undefined) out.say(`Claude Code is not downloaded here, so its own sign-out could not run: ${remains}. Download Claude Code with /claude-login, then run /claude-logout again.`);
     else if (code === null) out.say(`Claude Code's own sign-out did not run: ${remains}. Run /claude-logout again.`);
-    else if (code !== 0) out.say(`Claude Code's own sign-out failed (exit ${code}): ${remains}. Run /claude-logout again.`);
+    else out.say(`Claude Code's own sign-out failed (exit ${code}): ${remains}. Run /claude-logout again.`);
+  } else {
+    out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
   }
   return 0;
 }

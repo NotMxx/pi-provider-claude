@@ -39,9 +39,12 @@ jobs:
       - run: npm run typecheck
       # The tests of the pin script that run the real gpg skip where gpg is not installed (test/fixtures/platform.ts). On Linux
       # they must run: with this set, a missing gpg fails the run there instead of hiding them.
+      # The output goes through test/fixtures/require-tests.mjs, which fails the step when no test ran or any failed: a runner that finds no
+      # test file exits 0 (as it did on Windows with a quoted glob). `shell: bash` (Git Bash on Windows) for the pipe on every system.
       - env:
           PI_PROVIDER_CLAUDE_REQUIRE_GPG: ${{ runner.os == 'Linux' && '1' || '' }}
-        run: npm test
+        shell: bash
+        run: npm test | node test/fixtures/require-tests.mjs
 
   # The same typecheck and tests on Node 22.19.0, the floor of `engines` in package.json (every other job runs Node 24). It keeps
   # the npm that ships with that Node: npm 12 needs Node 22.22.2 or later.
@@ -60,7 +63,8 @@ jobs:
       - run: npm run typecheck
       - env:
           PI_PROVIDER_CLAUDE_REQUIRE_GPG: '1'
-        run: npm test
+        shell: bash
+        run: npm test | node test/fixtures/require-tests.mjs
 
   # The extension in a real pi, on the oldest pi it supports, the one its types come from, and the newest it was tested
   # with: it loads, lists its models and runs a turn with a tool call against the fake Claude Code. The checks are named
@@ -144,7 +148,8 @@ jobs:
           key: claude-code-smoke-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/binary.ts', 'src/env.ts') }}
       - env:
           PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE: ${{ runner.temp }}/claude-code-smoke
-        run: npm run smoke
+        shell: bash
+        run: npm run smoke | node test/fixtures/require-tests.mjs
 
   # What the extension's workarounds rely on in Gentle Shell (the npm package gentle-pi): test/gentle-shell runs this extension's
   # real usage snapshots, billing messages and agent overlay through the real code of the version pinned in

@@ -4,8 +4,8 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { getEventListeners, EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { after } from 'node:test';
+import { join, win32 } from 'node:path';
+import { after, test as nodeTest } from 'node:test';
 import { scriptTest as test } from '../fixtures/platform.ts';
 import { ClaudeProcess } from '../../src/provider/claude-process.ts';
 
@@ -97,7 +97,8 @@ const launchWith = (platform: string, fake: ReturnType<typeof fakeSpawn>) => {
   return new ClaudeProcess({ claudePath: join(root, 'claude.exe'), env: {}, model: 'm', systemPrompt: 'p', tools: [], cwd: root, runDir: root, platform, spawn: fake.spawn });
 };
 
-test('Claude Code is started with no console window of its own (windowsHide), and its stdio piped', () => {
+// The two tests below start nothing: a fake `spawn` stands in for it, so they need no script and run on every system.
+nodeTest('Claude Code is started with no console window of its own (windowsHide), and its stdio piped', () => {
   for (const platform of ['win32', 'linux']) {
     const fake = fakeSpawn();
     launchWith(platform, fake);
@@ -107,18 +108,20 @@ test('Claude Code is started with no console window of its own (windowsHide), an
   }
 });
 
-test('on Windows kill() and the kill after the grace period end the process and what it started (taskkill /T), elsewhere the process gets SIGKILL', async () => {
+const TASKKILL = win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+
+nodeTest('on Windows kill() and the kill after the grace period end the process and what it started (taskkill /T, by its full path), elsewhere the process gets SIGKILL', async () => {
   const win = fakeSpawn();
   const proc = launchWith('win32', win);
   proc.kill();
-  assert.deepEqual(win.calls.slice(1).map((c) => [c.file, c.args, c.options.windowsHide]), [['taskkill', ['/pid', String(win.children[0]!.pid), '/T', '/F'], true]]);
+  assert.deepEqual(win.calls.slice(1).map((c) => [c.file, c.args, c.options.windowsHide]), [[TASKKILL, ['/pid', String(win.children[0]!.pid), '/T', '/F'], true]]);
   assert.deepEqual(win.children[0]!.killed, [], 'taskkill is the kill');
   const stopping = fakeSpawn();
   const slow = launchWith('win32', stopping);
   slow.graceMs = 20;
   const stopped = slow.stop();
   await new Promise((r) => setTimeout(r, 120));
-  assert.deepEqual(stopping.calls.slice(1).map((c) => c.file), ['taskkill'], 'a process that ignores the interrupt is killed as a tree');
+  assert.deepEqual(stopping.calls.slice(1).map((c) => c.file), [TASKKILL], 'a process that ignores the interrupt is killed as a tree');
   stopping.children[0]!.emit('exit', 1, null);
   await stopped;
   const posix = fakeSpawn();

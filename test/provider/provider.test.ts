@@ -3,10 +3,10 @@
 // (a normalized TranscriptContext), and each answer is pi's own final AssistantMessage, which the next request's
 // transcript carries, as pi's agent loop does.
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { after, mock } from 'node:test';
 import { scriptTest as nodeTest } from '../fixtures/platform.ts';
 import { isRetryableAssistantError, normalizeContext, renderSystemMessageUpdate, type AssistantMessageEvent, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
@@ -159,10 +159,12 @@ test("the binary runs with all of Claude Code's own features off, pi's prompt re
     assert.equal(spawned.env.CLAUDE_CONFIG_DIR, env.paths.configDir, 'the extension\'s own Claude Code folder');
     assert.equal(spawned.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1');
     assert.equal(spawned.env.DISABLE_AUTO_COMPACT, '1');
+    assert.equal(spawned.env.CLAUDE_CODE_DISABLE_FAST_MODE, '1', 'fast mode, which bills at a higher rate, is off');
     assert.equal(spawned.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '9000');
     assert.deepEqual(env.log().find((l) => l.kind === 'mcp-list').tools,
       tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters })));
-    assert.ok(spawned.cwd.startsWith(env.paths.workDir + '/'), 'a working folder of its own');
+    // The process reports its folder by its real path (the system's temp folder may be a link, as on macOS).
+    assert.ok(spawned.cwd.startsWith(realpathSync(env.paths.workDir) + sep), 'a working folder of its own');
     assert.deepEqual(readdirSync(spawned.cwd), [], 'an empty working folder');
   } finally { delete process.env.PPC_SECRET_FOR_TEST; await env.service.close(); }
 });

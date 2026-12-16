@@ -3,9 +3,9 @@ import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { signedIn, signInState } from '../src/account.ts';
-import { claudeEnv, dataDir, dataPaths } from '../src/env.ts';
-import { POSIX_ONLY } from './fixtures/platform.ts';
+import { isNotLoggedIn, NOT_SIGNED_IN, signedIn, signInState } from '../src/account.ts';
+import { claudeEnv, dataDir, dataPaths, SWITCHES, windowsProgram } from '../src/env.ts';
+import { NOT_MAC, POSIX_ONLY } from './fixtures/platform.ts';
 import { scratch as tempDir } from './fixtures/scratch.ts';
 
 function scratch() {
@@ -71,6 +71,47 @@ test('claudeEnv on macOS also passes the user name; on Linux the passthrough is 
   assert.deepEqual([linux.PATH, linux.HOME, linux.USER, linux.LOGNAME, linux.SystemRoot, linux.APPDATA], ['/bin', '/h', undefined, undefined, undefined, undefined]);
 });
 
+/** What each system's Claude Code process may see of the environment, by name: the whole list, so a name added to it (a token, say) fails here. */
+const PASSED = {
+  linux: ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY'],
+  darwin: ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'USER', 'LOGNAME'],
+  win32: ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY',
+    'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)',
+    'ProgramW6432', 'CommonProgramFiles', 'ALLUSERSPROFILE', 'TEMP', 'TMP', 'USERNAME', 'USERDOMAIN', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'CLAUDE_CODE_GIT_BASH_PATH'],
+};
+
+test('S8: the names a Claude Code process gets from the environment are exactly these on each system: every name of the others\' lists and every token or key is left out', () => {
+  const everyName = [...new Set(Object.values(PASSED).flat())];
+  const decoys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'NPM_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'SYSTEMROOTX', 'Path2'];
+  const from = Object.fromEntries([...everyName, ...decoys].map((name) => [name, `value of ${name}`]));
+  const always = [...Object.keys(SWITCHES), 'CLAUDE_CONFIG_DIR', 'EXTRA'];
+  for (const [platform, names] of Object.entries(PASSED)) {
+    const env = claudeEnv(dataPaths('/d'), { EXTRA: '1' }, from, platform);
+    assert.deepEqual(Object.keys(env).sort(), [...names, ...always].sort(), platform);
+    // Windows names have no case (HTTP_PROXY and http_proxy are one there), so only Linux and macOS can tell each value apart.
+    for (const name of names) assert.equal(platform === 'win32' ? typeof env[name] : env[name], platform === 'win32' ? 'string' : `value of ${name}`, `${platform}: ${name} is passed`);
+    assert.equal(env.CLAUDE_CONFIG_DIR, dataPaths('/d').configDir, platform);
+  }
+});
+
+test('L29: fast mode is switched off in every Claude Code process, by the name Claude Code documents (code.claude.com/docs/en/env-vars), on every system', () => {
+  assert.equal(SWITCHES.CLAUDE_CODE_DISABLE_FAST_MODE, '1');
+  for (const platform of ['linux', 'darwin', 'win32']) assert.equal(claudeEnv(dataPaths('/d'), {}, {}, platform).CLAUDE_CODE_DISABLE_FAST_MODE, '1', platform);
+});
+
+test('S1/S2: Claude Code\'s "not logged in" answer is recognized by its words, and only by them; what the owner is told names /claude-login, which is this extension\'s command (/login is pi\'s own)', () => {
+  for (const text of ['Not logged in · Please run /login', 'Not logged in', '  not logged in · Please run /login\n']) assert.equal(isNotLoggedIn(text), true, text);
+  for (const text of ['API Error: 401 Please run /login', 'Invalid API key · Fix external API key', 'You are not logged in to the web', 'Claude Code failed (success)', '', 'Logged in as me']) assert.equal(isNotLoggedIn(text), false, text);
+  for (const value of [undefined, null, 7, {}, ['Not logged in']]) assert.equal(isNotLoggedIn(value), false);
+  assert.equal(NOT_SIGNED_IN, 'Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.');
+});
+
+test('windowsProgram finds a program of Windows under the SystemRoot, any case of its name, and C:\\Windows when it is missing, empty or not an absolute path', () => {
+  assert.equal(windowsProgram('taskkill.exe', { SystemRoot: 'D:\\WINNT' }), 'D:\\WINNT\\System32\\taskkill.exe');
+  assert.equal(windowsProgram('taskkill.exe', { systemroot: 'D:\\WINNT' }), 'D:\\WINNT\\System32\\taskkill.exe');
+  for (const env of [{}, { SystemRoot: '' }, { SystemRoot: 'Windows' }, { SystemRoot: '.\\Windows' }, { Path: 'C:\\evil' }]) assert.equal(windowsProgram('taskkill.exe', env), 'C:\\Windows\\System32\\taskkill.exe', JSON.stringify(env));
+});
+
 test('a leading ~\\ is the home folder on Windows only', () => {
   assert.equal(dataDir({ PI_CODING_AGENT_DIR: '~\\elsewhere' }, 'win32'), join(homedir(), 'elsewhere', 'pi-provider-claude'));
   assert.equal(dataDir({ PI_CODING_AGENT_DIR: '~/elsewhere' }, 'win32'), join(homedir(), 'elsewhere', 'pi-provider-claude'));
@@ -80,7 +121,7 @@ test('a leading ~\\ is the home folder on Windows only', () => {
 test('signedIn reads a non-empty access or refresh token, and nothing else', () => {
   const paths = scratch();
   assert.equal(signedIn(paths), false);
-  assert.equal(signInState(paths), false);
+  assert.equal(signInState(paths, { platform: NOT_MAC }), false);
   credentials(paths, { claudeAiOauth: { accessToken: 'a' } });
   assert.equal(signedIn(paths), true);
   credentials(paths, { claudeAiOauth: { accessToken: '', refreshToken: 'r' } });

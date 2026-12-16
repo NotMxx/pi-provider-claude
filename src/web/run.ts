@@ -11,6 +11,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { billedToExtraUsage, classifiedMessage, EXTRA_USAGE_REJECTION, limitMessage, type RateLimitInfo } from '../billing.ts';
 import type { Usage } from '@earendil-works/pi-ai';
+import { isNotLoggedIn, NOT_SIGNED_IN } from '../account.ts';
 import { claudeEnv, type DataPaths } from '../env.ts';
 import { killTree } from '../process-tree.ts';
 import { hideAccountEmail } from '../privacy.ts';
@@ -78,9 +79,10 @@ export function toUsage(u: ResultUsage): Usage {
  * given every rate-limit report of a run (the plan's usage windows; see usage.ts).
  */
 export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false, onRateLimit?: (info: RateLimitInfo, model?: string) => void,
-  system: { platform?: string; spawn?: typeof spawn } = {}): RunClaude {
+  system: { platform?: string; spawn?: typeof spawn; remove?: typeof rm } = {}): RunClaude {
   const platform = system.platform ?? process.platform;
   const start = system.spawn ?? spawn;
+  const remove = system.remove ?? rm;
   const windows = platform === 'win32';
   return async (run) => {
     let file: string;
@@ -172,6 +174,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
         const limit = events.findLast((e) => e?.type === 'rate_limit_event' && e.rate_limit_info?.status === 'rejected')?.rate_limit_info;
         if (limit) throw new ClaudeRunError('limit', limitMessage(limit));
         const text = String(result.result ?? result.subtype ?? '');
+        if (isNotLoggedIn(text)) throw new ClaudeRunError('unavailable', NOT_SIGNED_IN);
         if (EXTRA_USAGE_REJECTION.test(text)) throw new ClaudeRunError('billing', classifiedMessage(text));
         throw new ClaudeRunError(LIMIT.test(text) ? 'limit' : 'failed', `Claude Code failed (${result.subtype ?? 'error'})`);
       }
@@ -179,7 +182,8 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
       return result.result;
     } finally {
       // A moment's retry: on Windows a folder is busy while the process that was in it is still ending.
-      await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      // A folder that cannot be removed stays in tmpDir; it must not replace the run's own answer or error.
+      await remove(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
     }
   };
 }

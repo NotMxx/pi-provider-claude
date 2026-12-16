@@ -47,6 +47,7 @@ import * as piAi from '@earendil-works/pi-ai';
 import type {
   AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions, TextContent, ThinkingContent, ToolCall, TranscriptContext,
 } from '@earendil-works/pi-ai';
+import { isNotLoggedIn, NOT_SIGNED_IN } from '../account.ts';
 import { claudeEnv, PROVIDER_ID, type DataPaths } from '../env.ts';
 import {
   assertNotBlocked, classifiedMessage, declinedMessage, EXTRA_USAGE_REJECTION, guardExtraUsage, limitMessage, billedToExtraUsage, sideTurnMessage,
@@ -958,6 +959,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         if (e.type === 'result' && e.is_error) {
           if (limit) throw failure('limit-reached', limitMessage(limit));
           const text = String(e.result ?? ((e.errors ?? []).join('; ') || e.subtype));
+          if (isNotLoggedIn(text)) throw failure('not-signed-in', NOT_SIGNED_IN);
           if (EXTRA_USAGE_REJECTION.test(text)) throw failure('extra-usage-rejected', classifiedMessage(text));
           const api = apiFailure(e, text);
           throw failure(api.reason, `claude: ${text}`, api.detail);

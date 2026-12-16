@@ -3,10 +3,12 @@
 // action, and the squash merge the update workflows ask for. The workflows are read as text (no YAML parser is a dependency);
 // actionlint and zizmor, which the `lint` job runs, check their syntax and security.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { GPG, gpgSkip } from './fixtures/platform.ts';
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -52,14 +54,14 @@ test('the Node floor job runs the typecheck and the tests on the oldest Node `en
   assert.match(text, new RegExp(`node-version: ${floor.replaceAll('.', '\\.')}\\n`));
   assert.match(text, /npm-version: ''/, 'npm 12 does not run on every Node the floor allows');
   assert.match(text, /- run: npm run typecheck\n/);
-  assert.match(text, /run: npm test\n/);
+  assert.match(text, /run: npm test \| node test\/fixtures\/require-tests\.mjs\n/);
   // The `test` job's Node is a major above the floor, so the floor is a different run.
   assert.doesNotMatch(floor, /^24\./);
 });
 
 test('the gpg tests must run, not skip, on the Linux jobs', () => {
-  assert.match(job('test'), /PI_PROVIDER_CLAUDE_REQUIRE_GPG: \$\{\{ runner\.os == 'Linux' && '1' \|\| '' \}\}\n        run: npm test/);
-  assert.match(job('node-floor'), /PI_PROVIDER_CLAUDE_REQUIRE_GPG: '1'\n        run: npm test/);
+  assert.match(job('test'), /PI_PROVIDER_CLAUDE_REQUIRE_GPG: \$\{\{ runner\.os == 'Linux' && '1' \|\| '' \}\}\n        shell: bash\n        run: npm test/);
+  assert.match(job('node-floor'), /PI_PROVIDER_CLAUDE_REQUIRE_GPG: '1'\n        shell: bash\n        run: npm test/);
 });
 
 test('gpgSkip names the skip when gpg is missing, and throws instead when the CI says it must be there', () => {
@@ -79,7 +81,7 @@ test('gpgSkip names the skip when gpg is missing, and throws instead when the CI
 
 test('the smoke job runs the real binary of each system from its own cache, with no secret', () => {
   const text = job('smoke');
-  assert.match(text, /run: npm run smoke\n/);
+  assert.match(text, /run: npm run smoke \| node test\/fixtures\/require-tests\.mjs\n/);
   assert.match(text, /PI_PROVIDER_CLAUDE_CONFORMANCE_CACHE: \$\{\{ runner\.temp \}\}\/claude-code-smoke\n/);
   assert.match(text, /path: \$\{\{ runner\.temp \}\}\/claude-code-smoke\/bin\n\s+key: claude-code-smoke-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ hashFiles\('src\/binary\.ts', 'src\/env\.ts'\) \}\}/);
   assert.doesNotMatch(text, /secrets\./);
@@ -124,4 +126,58 @@ test('the update workflows merge by squash, and name docs/maintaining.md, not th
   assert.match(read('.github/workflows/pi-update.yml'), /"pi updates" in docs\/maintaining\.md \(#pi-updates\)/);
   assert.match(read('.github/workflows/gentle-shell-update.yml'), /"Gentle Shell updates" in docs\/maintaining\.md \(#gentle-shell-updates\)/);
   assert.match(read('test/gentle-shell/contract.test.ts'), /see "Gentle Shell updates" in docs\/maintaining\.md\)/);
+});
+
+// ---- the tests really run on every system ----
+
+test('the test script quotes its glob with double quotes, which cmd.exe (npm on Windows) and sh both take off; single quotes reach node as part of the pattern on Windows and no test runs', () => {
+  const script: string = JSON.parse(read('package.json')).scripts.test;
+  assert.equal(script, 'node --test "test/**/*.test.ts"');
+  assert.doesNotMatch(script, /'/);
+});
+
+test('every job that runs the suite pipes it through require-tests, in bash on every system, so a run in which no test ran fails', () => {
+  for (const id of ['test', 'node-floor', 'smoke']) {
+    const text = job(id);
+    assert.match(text, /\n        shell: bash\n        run: npm (?:test|run smoke) \| node test\/fixtures\/require-tests\.mjs\n/, id);
+  }
+});
+
+const REQUIRE_TESTS = fileURLToPath(new URL('./fixtures/require-tests.mjs', import.meta.url));
+const through = (input: string) => spawnSync(process.execPath, [REQUIRE_TESTS], { input, encoding: 'utf8' });
+const summary = (counts: Record<string, number>, mark = 'ℹ') => `${mark} suites 0\n${Object.entries(counts).map(([name, n]) => `${mark} ${name} ${n}`).join('\n')}\n${mark} duration_ms 12.5\n`;
+
+test('require-tests passes a run that ran and passed through unchanged, in the spec summary of Node 24 and the TAP one of Node 22', () => {
+  for (const mark of ['ℹ', '#']) {
+    const output = `✔ a test (1ms)\n${summary({ tests: 3, pass: 2, fail: 0, cancelled: 0, skipped: 1, todo: 0 }, mark)}`;
+    const result = through(output);
+    assert.deepEqual([result.status, result.stdout, result.stderr], [0, output, ''], mark);
+  }
+});
+
+test('require-tests fails a run in which no test ran, and says so, whatever the exit code of the runner was', () => {
+  const result = through(summary({ tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 }));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /require-tests: no test ran \(the runner found no test file\)/);
+  assert.match(result.stdout, /tests 0/, 'the output still goes through');
+});
+
+test('require-tests fails a run that printed no summary, one with failures or cancelled tests, and one in which nothing passed', () => {
+  const cases: [string, RegExp][] = [
+    ['✔ a test (1ms)\n', /printed no summary of tests, pass, fail, cancelled: the run did not finish/],
+    ['', /printed no summary/],
+    [summary({ tests: 3, pass: 2, fail: 1, cancelled: 0 }), /1 failed and 0 were cancelled/],
+    [summary({ tests: 3, pass: 2, fail: 0, cancelled: 1 }), /0 failed and 1 were cancelled/],
+    [summary({ tests: 2, pass: 0, fail: 0, cancelled: 0, skipped: 2 }), /no test passed/],
+  ];
+  for (const [input, expected] of cases) {
+    const result = through(input);
+    assert.equal(result.status, 1, input);
+    assert.match(result.stderr, expected, input);
+  }
+});
+
+test('the repository is checked out with LF line endings on every system, so the tests that compare text read what the workflows say', () => {
+  const rules = read('.gitattributes').split('\n').filter((line) => line && !line.startsWith('#'));
+  assert.deepEqual(rules, ['* text=auto eol=lf']);
 });

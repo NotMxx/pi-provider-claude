@@ -1,7 +1,7 @@
 // Where the extension keeps its files, and the environment every Claude Code process gets. Everything the extension
 // writes goes under one data folder in pi's agent folder, separate from the owner's own `~/.claude`.
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 
 /** The Claude Code release this extension is built and tested against (the `latest` channel on 2026-12-15). */
 export const CLAUDE_CODE_VERSION = '2.1.348';
@@ -73,6 +73,7 @@ export const SWITCHES = {
   DISABLE_AUTOUPDATER: '1',
   DISABLE_AUTO_COMPACT: '1', // pi owns compaction
   DISABLE_COMPACT: '1',
+  CLAUDE_CODE_DISABLE_FAST_MODE: '1', // fast mode bills at a higher rate; this is Claude Code's documented switch (code.claude.com/docs/en/env-vars)
   MCP_TOOL_TIMEOUT: String(24 * 3600_000), // a tool call waits as long as pi's tool takes
 };
 
@@ -107,4 +108,15 @@ export function claudeEnv(paths: DataPaths, extra: Record<string, string> = {}, 
     if (value !== undefined) env[name] = value;
   }
   return { ...env, ...SWITCHES, CLAUDE_CONFIG_DIR: paths.configDir, ...extra };
+}
+
+/**
+ * The full path of a program of Windows itself (`System32\<relative>`), under the `SystemRoot` of `env` (default: this process's;
+ * its name found whatever its case) and `C:\Windows` when that is missing or not an absolute path. Never a bare name: Windows
+ * looks for a bare name in the working folder first, where a cloned repository could have put a program of its own.
+ */
+export function windowsProgram(relative: string, env: NodeJS.ProcessEnv = process.env): string {
+  const key = Object.keys(env).find((name) => name.toUpperCase() === 'SYSTEMROOT');
+  const root = key ? env[key] : undefined;
+  return win32.join(root && win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', relative);
 }

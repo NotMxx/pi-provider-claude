@@ -23,11 +23,44 @@ test('on Windows the process and everything it started are ended with taskkill, 
   const f = fakes();
   killTree(f.child, { platform: 'win32', spawn: f.spawn });
   assert.equal(f.commands.length, 1);
-  assert.equal(f.commands[0]!.file, 'taskkill');
+  assert.equal(f.commands[0]!.file, 'C:\\Windows\\System32\\taskkill.exe', 'by its full path, never looked for by name');
   assert.deepEqual(f.commands[0]!.args, ['/pid', '4242', '/T', '/F']);
   assert.deepEqual(f.commands[0]!.options, { stdio: 'ignore', windowsHide: true });
   f.commands[0]!.process.emit('exit', 0);
   assert.deepEqual(f.killed, [], 'taskkill did it');
+});
+
+test('taskkill is the one under the SystemRoot of the environment (any case of its name), and C:\\Windows when that is missing or not an absolute path: never a name looked up in the working folder or the PATH', () => {
+  const file = (env: NodeJS.ProcessEnv) => {
+    const f = fakes();
+    killTree(f.child, { platform: 'win32', spawn: f.spawn, env });
+    return f.commands[0]!.file;
+  };
+  assert.equal(file({ SystemRoot: 'D:\\WINNT' }), 'D:\\WINNT\\System32\\taskkill.exe');
+  assert.equal(file({ SYSTEMROOT: 'E:\\Win\\' }), 'E:\\Win\\System32\\taskkill.exe');
+  for (const env of [{}, { SystemRoot: '' }, { SystemRoot: '.' }, { SystemRoot: 'Windows' }, { SystemRoot: '..\\evil' }, { SystemRoot: 'C:evil' }, { Path: 'C:\\evil' }]) {
+    assert.equal(file(env), 'C:\\Windows\\System32\\taskkill.exe', JSON.stringify(env));
+  }
+});
+
+test('on Windows a process that already ended is not taskkilled (its pid may be another process\'s by now), whether it exited or was ended by a signal', () => {
+  for (const ended of [{ exitCode: 0, signalCode: null }, { exitCode: 1, signalCode: null }, { exitCode: null, signalCode: 'SIGTERM' }]) {
+    const f = fakes();
+    Object.assign(f.child, ended);
+    killTree(f.child, { platform: 'win32', spawn: f.spawn });
+    assert.deepEqual([f.commands.length, f.killed.length], [0, 0], JSON.stringify(ended));
+  }
+  const running = fakes();
+  Object.assign(running.child, { exitCode: null, signalCode: null });
+  killTree(running.child, { platform: 'win32', spawn: running.spawn });
+  assert.equal(running.commands.length, 1, 'one that still runs is');
+});
+
+test('elsewhere a process that already ended is still signalled as before (its group may hold what it started)', () => {
+  const f = fakes();
+  Object.assign(f.child, { exitCode: 0, signalCode: null });
+  killTree(f.child, { platform: 'darwin', spawn: f.spawn });
+  assert.deepEqual(f.killed, ['SIGKILL']);
 });
 
 test('on Windows a taskkill that fails, or cannot start, falls back to ending the process itself, and a process that never started is just killed', () => {

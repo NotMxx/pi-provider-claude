@@ -25,7 +25,7 @@ import { chmod, link, mkdir, open, readdir, readFile, rename, rm, stat, utimes, 
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
-import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
+import { CLAUDE_CODE_VERSION, claudeEnv, windowsProgram, type DataPaths } from './env.ts';
 
 const run = promisify(execFile);
 const unzip = promisify(gunzip);
@@ -169,16 +169,26 @@ const DOWNLOAD_MS = 10 * 60_000;
 // The version each binary file last answered with, so it is not run again for every cold start or status poll. Only a
 // good answer is kept: a check that failed for a passing reason is tried again.
 const answered = new Map<string, { file: string; version: string }>();
+// The checks that are running, by file and state of that file: a pi start asks from several places at once (the footer, the
+// update offer, the first turn), and one `claude --version` answers all of them. A file that changed meanwhile has another key.
+const checking = new Map<string, Promise<string | undefined>>();
 
-/** The version the binary at `bin` reports, run again only when the file changed or its last check failed. */
+/** The version the binary at `bin` reports, run again only when the file changed or its last check failed; callers that ask while it runs share the one check. */
 export async function checkedVersion(paths: DataPaths, bin: string): Promise<string | undefined> {
   const { ino, size, mtimeMs } = statSync(bin);
   const file = `${ino}:${size}:${mtimeMs}`;
   const last = answered.get(bin);
   if (last?.file === file) return last.version;
-  const version = await reportedVersion(bin, paths);
-  if (version !== undefined) answered.set(bin, { file, version });
-  return version;
+  const key = `${bin}\0${file}`;
+  let pending = checking.get(key);
+  if (!pending) {
+    pending = reportedVersion(bin, paths).then((version) => {
+      if (version !== undefined) answered.set(bin, { file, version });
+      return version;
+    }).finally(() => checking.delete(key));
+    checking.set(key, pending);
+  }
+  return pending;
 }
 
 /** The version `bin` reports, or undefined when it does not run or answers something else. */
@@ -446,20 +456,34 @@ async function install(paths: DataPaths, bin: string, binary: Buffer, version: s
 async function moveIn(temp: string, bin: string, windows: boolean): Promise<void> {
   const aside = `${bin}.old-${process.pid}-${randomBytes(4).toString('hex')}`;
   try {
-    await rename(temp, bin);
+    // A fresh file may be held for a moment by a virus scanner (EPERM or EBUSY), which a short wait clears; a binary that is
+    // running stays busy, so that one goes aside at once.
+    await (windows && !existsSync(bin) ? renameRetrying(temp, bin) : rename(temp, bin));
     return;
   } catch (error) {
     if (!windows || !existsSync(bin) || !['EPERM', 'EBUSY', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   }
-  await rename(bin, aside);
+  await renameRetrying(bin, aside);
   try {
-    await rename(temp, bin);
+    await renameRetrying(temp, bin);
   } catch (error) {
     // The old binary stays where it was.
     await rename(aside, bin).catch(() => {});
     throw error;
   }
   await rm(aside, { force: true }).catch(() => {});
+}
+
+/** Windows: a rename that fails with EPERM or EBUSY (a scanner or an indexer has the file open) is tried again up to five times, within a second. */
+async function renameRetrying(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await rename(from, to);
+    } catch (error) {
+      if (attempt >= 5 || !['EPERM', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+    }
+  }
 }
 
 /** Removes what is not in use: stale trash and temp files, and the versions other than `pin` that nothing uses. Under the lock. */
@@ -530,7 +554,7 @@ async function hasLiveUser(folder: string, ctx: Context, swept?: { sweptRecords:
  * The state and start time of a process: fields 3 and 22 of `/proc/<pid>/stat` where there is a /proc (Linux), else the
  * start time the system gives (`ctx.processStart`: `ps` on macOS, PowerShell on Windows). Undefined when neither knows.
  */
-function processInfo(pid: number, ctx: Context): { state: string; start: string } | undefined {
+function processInfo(pid: number, ctx: Context, ask = true): { state: string; start: string } | undefined {
   try {
     const stat = readFileSync(join(ctx.procRoot, String(pid), 'stat'), 'utf8');
     // The command name (field 2) is in parentheses and may hold spaces and parentheses itself: the rest follows the last one.
@@ -539,12 +563,17 @@ function processInfo(pid: number, ctx: Context): { state: string; start: string 
   } catch {
     // No /proc, or no such process in it.
   }
-  const start = ctx.processStart(pid);
+  // `ask` false: the system's answer (a program that takes a moment to run) is not wanted, only /proc's.
+  const start = ask ? ctx.processStart(pid) : undefined;
   return start ? { state: '', start } : undefined;
 }
 
-/** Whether `pid` is a live process, and, when `start` is given and known for it, the one that started then. */
-function isAlive(pid: number, ctx: Context, start?: string): boolean {
+/**
+ * Whether `pid` is a live process, and, when `start` is given and known for it, the one that started then. The system is asked
+ * for a start time (`ctx.processStart`: a program on macOS and Windows) only when there is one to compare and `ask` allows it;
+ * /proc, where there is one, is always read.
+ */
+function isAlive(pid: number, ctx: Context, start?: string, ask = true): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -552,7 +581,7 @@ function isAlive(pid: number, ctx: Context, start?: string): boolean {
     if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
   }
   // Where the start time is not known (no /proc, and no answer from the system) a pid that answers is taken as the user: a version is kept rather than lost.
-  const info = processInfo(pid, ctx);
+  const info = processInfo(pid, ctx, ask && start !== undefined);
   if (!info) return true;
   return info.state !== 'Z' && (start === undefined || start === info.start);
 }
@@ -560,22 +589,38 @@ function isAlive(pid: number, ctx: Context, start?: string): boolean {
 /** What a command prints, as `execFileSync` returns it. */
 type Exec = (file: string, args: string[], options: { encoding: 'utf8'; timeout: number; windowsHide: boolean; stdio: ['ignore', 'pipe', 'ignore']; env: NodeJS.ProcessEnv }) => string;
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** Epoch seconds of `ps -o lstart=`'s `Wed Dec 16 14:31:00 2026`, read as UTC (the `ps` that printed it ran with TZ=UTC); undefined for anything else. */
+function lstartSeconds(text: string): number | undefined {
+  const m = /^[A-Za-z]{3} ([A-Za-z]{3}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(text.trim());
+  const month = m ? MONTHS.indexOf(m[1]!) : -1;
+  if (!m || month < 0) return undefined;
+  const at = Date.UTC(Number(m[6]), month, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]));
+  return Number.isFinite(at) ? Math.floor(at / 1000) : undefined;
+}
+
 /**
- * The start time of process `pid` on a system without /proc, as digits (epoch seconds on macOS, from `ps -o lstart=`; a
+ * The start time of process `pid` on a system without /proc, as digits (epoch seconds on macOS, from `/bin/ps -o lstart=`; a
  * Windows file time, from PowerShell's `Get-Process`), or undefined when it cannot be told: another platform (Linux
  * reads /proc), a process that is gone or that the system will not describe, or an answer that is not a time. It only ever
- * runs those two commands, with a whole pid.
+ * runs those two programs, by their full path (a bare name is looked for in the working folder first on Windows, and in the
+ * PATH elsewhere), with a whole pid. `ps` prints in the time zone of its environment, so it runs with TZ=UTC: two pi sessions
+ * with different zones then agree on the one start time.
  */
-export function startTimeOf(pid: number, platform: string = process.platform, exec: Exec = execFileSync as Exec): string | undefined {
+export function startTimeOf(pid: number, platform: string = process.platform, exec: Exec = execFileSync as Exec, from: NodeJS.ProcessEnv = process.env): string | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  const options = { encoding: 'utf8', timeout: 10_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env: { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), LC_ALL: 'C' } } as const;
+  const env = { ...(from.PATH ? { PATH: from.PATH } : {}), LC_ALL: 'C', TZ: 'UTC' };
+  const options: Parameters<Exec>[2] = { encoding: 'utf8', timeout: 10_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env };
   try {
     if (platform.startsWith('darwin')) {
-      const at = Date.parse(exec('ps', ['-o', 'lstart=', '-p', String(pid)], { ...options, stdio: ['ignore', 'pipe', 'ignore'] }).trim());
-      return Number.isFinite(at) ? String(Math.floor(at / 1000)) : undefined;
+      const at = lstartSeconds(exec('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], options));
+      return at === undefined ? undefined : String(at);
     }
     if (isWindows(platform)) {
-      const out = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`], { ...options, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      // PowerShell needs the system's own variables to find its files.
+      const system = Object.entries(from).filter(([name, value]) => value !== undefined && ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase())).map(([name, value]) => [name, value!]);
+      const out = exec(windowsProgram('WindowsPowerShell\\v1.0\\powershell.exe', from), ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`], { ...options, env: { ...env, ...Object.fromEntries(system) } }).trim();
       return /^\d+$/.test(out) ? out : undefined;
     }
   } catch {
@@ -698,6 +743,8 @@ async function withLock<T>(paths: DataPaths, fn: () => Promise<T>, ctx: Context)
   // A wait is told of once it ends (the lock was free at the first try: nothing to tell).
   let waited = false;
   let tookOver: string | undefined;
+  // The locks whose holder was already found to be the process that wrote them (see `staleLock`).
+  const confirmed = new Set<string>();
   const told = (outcome: 'acquired' | 'timeout') => {
     if (waited) ctx.note('binary-lock', { waitMs: Date.now() - began, tookOver: tookOver !== undefined, ...(tookOver ? { reason: tookOver } : {}), outcome });
   };
@@ -709,7 +756,7 @@ async function withLock<T>(paths: DataPaths, fn: () => Promise<T>, ctx: Context)
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     waited = true;
-    const judged = await staleLock(lock, ctx);
+    const judged = await staleLock(lock, ctx, confirmed);
     if (judged !== undefined) {
       await ctx.afterJudgedStale?.();
       if (await takeOver(lock, mine, ctx)) { tookOver = judged.reason; continue; }
@@ -818,7 +865,7 @@ interface JudgedLock {
  * The lock when it is stale: its holder's process is gone (or another process has its pid), or nobody touched it for 30
  * s, or it names no holder and was left so a few seconds ago. Undefined when it is not, or is gone.
  */
-async function staleLock(lock: string, ctx: Context): Promise<JudgedLock | undefined> {
+async function staleLock(lock: string, ctx: Context, confirmed?: Set<string>): Promise<JudgedLock | undefined> {
   try {
     const { mtimeMs } = await stat(lock);
     const content = await readFile(lock, 'utf8');
@@ -826,7 +873,14 @@ async function staleLock(lock: string, ctx: Context): Promise<JudgedLock | undef
     const holder = lockHolder(content);
     // No pid yet and young: being written. Older: a crash between creating it and writing it.
     if (!holder) return age > UNREADABLE_MS ? { content, mtimeMs, reason: 'unreadable' } : undefined;
-    if (!isAlive(holder.pid, ctx, holder.start)) return { content, mtimeMs, reason: 'holder-gone' };
+    // The rule kept: a pid that answers but started at another time than the lock says is a reused pid, and its lock is stale.
+    // /proc is read at every poll, as before. Where there is none (macOS, Windows) the comparison runs a program, and a wait
+    // polls every 25 ms: a lock's content is unique (its holder's pid, start time and a random token), so the program is asked
+    // once per lock; afterwards only whether the pid still answers, and a holder that ended is found as before. A pid reused
+    // after that leaves a lock nobody touches, which goes stale within 30 s by its heartbeat, as any lock of a holder that hangs.
+    const known = confirmed?.has(content) === true;
+    if (!isAlive(holder.pid, ctx, holder.start, !known)) return { content, mtimeMs, reason: 'holder-gone' };
+    confirmed?.add(content);
     return age > (holder.legacy ? LEGACY_STALE_MS : ctx.lockStaleMs) ? { content, mtimeMs, reason: 'untouched' } : undefined;
   } catch {
     // Gone between the attempt and the look: try again at once.
