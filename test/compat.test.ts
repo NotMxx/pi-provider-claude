@@ -9,8 +9,8 @@ import { test } from 'node:test';
 import { PI_AI_VALUES, PI_METHODS } from '../src/pi-check.ts';
 import { toolArguments } from '../src/provider/provider.ts';
 
-// Checked in pi 1.2.0's extension runtime on 2026-11-10.
-const IN_PI_1_2 = ['calculateCost', 'createAssistantMessageEventStream', 'createProvider', 'getCurrentSystemPrompt', 'getCurrentTools', 'parseStreamingJson'];
+// Checked in pi 1.2.0's extension runtime on 2026-11-10; renderSystemMessageUpdate on 2026-12-16, also in pi 0.99.1 (the extension runtime's pi-ai entry re-exports pi-ai's index).
+const IN_PI_1_2 = ['calculateCost', 'createAssistantMessageEventStream', 'createProvider', 'getCurrentSystemPrompt', 'getCurrentTools', 'parseStreamingJson', 'renderSystemMessageUpdate'];
 
 /** The text of every source file of the extension, by path. */
 function sources() {

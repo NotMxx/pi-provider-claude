@@ -37,7 +37,7 @@ test('a pi with every API the extension uses has nothing missing', () => {
 });
 
 test('the pi-ai values and the pi methods the extension needs are the ones it calls', () => {
-  assert.deepEqual([...PI_AI_VALUES].sort(), ['calculateCost', 'createAssistantMessageEventStream', 'createProvider', 'getCurrentSystemPrompt', 'getCurrentTools', 'parseStreamingJson']);
+  assert.deepEqual([...PI_AI_VALUES].sort(), ['calculateCost', 'createAssistantMessageEventStream', 'createProvider', 'getCurrentSystemPrompt', 'getCurrentTools', 'parseStreamingJson', 'renderSystemMessageUpdate']);
   assert.deepEqual([...PI_METHODS].sort(), ['getActiveTools', 'on', 'registerCommand', 'registerProvider', 'registerTool', 'setActiveTools']);
 });
 
@@ -48,6 +48,10 @@ test('a missing pi-ai value is named, whatever else is present', () => {
 
 test('a missing pi method is named', () => {
   assert.deepEqual(missingPiApis(piAi, fakePi(['getActiveTools']).pi), ['pi.getActiveTools']);
+});
+
+test('a pi-ai without renderSystemMessageUpdate is reported at load, by name', () => {
+  assert.deepEqual(missingPiApis({ ...piAi, renderSystemMessageUpdate: undefined }, fakePi().pi), ['pi-ai renderSystemMessageUpdate']);
 });
 
 test('several missing APIs are all named, pi-ai values first', () => {

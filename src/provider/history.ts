@@ -8,6 +8,7 @@
 // the model that produced it, and a process without thinking takes none. Anthropic requires the thinking of an
 // unfinished tool-use turn when thinking is on, so a cold resume mid-tool now keeps it.
 import { randomUUID } from 'node:crypto';
+import * as piAi from '@earendil-works/pi-ai';
 import { CLAUDE_CODE_VERSION, PROVIDER_ID } from '../env.ts';
 
 /** Claude Code names an MCP tool `mcp__<server>__<tool>`; the bridge's server is `pi`. */
@@ -177,22 +178,20 @@ export function fingerprint(m: Message): string {
 export const systemKey = (m: Message): string =>
   canonical(['s', (m as { content?: unknown }).content ?? '', (m as { sections?: unknown }).sections ?? {}]);
 
-const contentText = (content: unknown) =>
-  typeof content === 'string' ? content : list<any>(content).filter((c) => c?.type === 'text').map((c) => String(c.text)).join('\n');
-
 /**
- * A later system message as pi-ai renders it for a model that takes system messages mid-conversation
- * (`renderSystemMessageUpdate`): its instructions, then each section it replaces or removes, named. A copy, so the
- * extension does not depend on pi-ai giving extensions that helper (pi 0.99.1 is the oldest pi supported).
+ * A later system message as pi-ai renders it for a model that takes system messages mid-conversation: its instructions,
+ * then each section it replaces or removes, named. pi-ai's own `renderSystemMessageUpdate` does it, so the framing follows
+ * the running pi. A malformed message (no or null content, a text block without text, a section that is neither text nor
+ * null) throws in pi-ai, so only what is renderable goes in and a bad message never fails a turn.
  */
-export function renderSystemUpdate(m: Message): string {
-  const parts: string[] = [];
-  const text = contentText((m as { content?: unknown }).content);
-  if (text.length > 0) parts.push(text);
-  for (const [name, value] of Object.entries((m as { sections?: Record<string, string | null> }).sections ?? {})) {
-    parts.push(value === null ? `Removed system prompt section "${name}".` : `Updated system prompt section "${name}":\n\n${value}`);
+function renderSystemUpdate(m: Message): string {
+  const { content, sections } = m as { content?: unknown; sections?: unknown };
+  const blocks = list<any>(content).filter((c) => c?.type === 'text' && typeof c.text === 'string');
+  const rendered: Record<string, string | null> = {};
+  if (sections && typeof sections === 'object' && !Array.isArray(sections)) {
+    for (const [name, value] of Object.entries(sections)) if (value === null || typeof value === 'string') rendered[name] = value;
   }
-  return parts.join('\n\n');
+  return piAi.renderSystemMessageUpdate({ role: 'system', content: typeof content === 'string' ? content : blocks, sections: rendered, timestamp: 0 } as any);
 }
 
 /**

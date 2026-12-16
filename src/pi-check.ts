@@ -13,7 +13,7 @@ export const MIN_PI_VERSION = '0.99.1';
 const ISSUES_URL = 'https://github.com/NotMxx/pi-provider-claude/issues';
 
 /** The pi-ai values the extension calls (pi 1.2.0 gives extensions all of them; test/compat.test.ts checks the code uses no others). */
-export const PI_AI_VALUES = ['calculateCost', 'createAssistantMessageEventStream', 'createProvider', 'getCurrentSystemPrompt', 'getCurrentTools', 'parseStreamingJson'] as const;
+export const PI_AI_VALUES = ['calculateCost', 'createAssistantMessageEventStream', 'createProvider', 'getCurrentSystemPrompt', 'getCurrentTools', 'parseStreamingJson', 'renderSystemMessageUpdate'] as const;
 
 /** The ExtensionAPI methods the extension calls on `pi`. */
 export const PI_METHODS = ['on', 'registerProvider', 'registerTool', 'registerCommand', 'getActiveTools', 'setActiveTools'] as const;
