@@ -927,6 +927,38 @@ test('S1 sweep: a use registration removes the records of dead processes and of 
   assert.deepEqual(readdirSync(join(folderOf(paths, OLD), '.users')).sort(), [String(process.pid), String(process.ppid)].sort(), 'only the live users remain');
 });
 
+test('S1 sweep: an empty record of a live process (being written) is kept, an empty record of a dead one is removed', async () => {
+  const paths = scratch();
+  place(paths, OLD);
+  const dead = deadPid();
+  userEntry(paths, OLD, dead, '');
+  userEntry(paths, OLD, process.ppid, '');
+  await installedBinary(paths, { version: OLD });
+  assert.deepEqual(readdirSync(join(folderOf(paths, OLD), '.users')).sort(), [String(process.pid), String(process.ppid)].sort());
+});
+
+test('S1 lock: a legacy two-field lock (<pid> <token>) of a live process is kept, of a dead one taken over', async () => {
+  const paths = scratch();
+  mkdirSync(paths.binDir, { recursive: true });
+  const lock = join(paths.binDir, '.lock');
+  writeFileSync(lock, `${process.pid} 1234567890123456\n`);
+  await assert.rejects(lib.withBinaryLock(paths, async () => {}, { lockWaitMs: 200 }), /holds the lock/);
+  writeFileSync(lock, `${deadPid()} 0123456789abcdef\n`);
+  await lib.withBinaryLock(paths, async () => {}, { lockWaitMs: 2000 });
+  assert.equal(existsSync(lock), false);
+});
+
+test('S1 lock: the heartbeat does not keep the process alive after release', () => {
+  const src = new URL('../src/binary.ts', import.meta.url).href;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { withBinaryLock } from ${JSON.stringify(src)};
+     import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'; import { join } from 'node:path'; import { tmpdir } from 'node:os';
+     const root = mkdtempSync(join(tmpdir(), 'ppc-hb-')); const d = join(root, 'bin'); mkdirSync(d);
+     await withBinaryLock({ binDir: d }, async () => {}, { heartbeatMs: 60_000 });
+     rmSync(root, { recursive: true, force: true });`], { timeout: 5000 });
+  assert.equal(r.status, 0, String(r.stderr));
+});
+
 test('S1 sweep: where there is no /proc a registration still removes the records of dead pids', async () => {
   const paths = scratch();
   place(paths, OLD);

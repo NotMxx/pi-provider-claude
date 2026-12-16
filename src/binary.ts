@@ -424,6 +424,8 @@ async function hasLiveUser(folder: string, ctx: Context): Promise<boolean> {
   for (const name of await readdir(dir).catch(() => [] as string[])) {
     const [pid, start] = (await readFile(join(dir, name), 'utf8').catch(() => '')).trim().split(/\s+/);
     if (pid === name && isAlive(Number(pid), ctx.procRoot, start)) live = true;
+    // An empty record of a live process is being written by it right now: kept, and that process counts as a user.
+    else if (!pid && /^\d+$/.test(name) && isAlive(Number(name), ctx.procRoot)) live = true;
     else await rm(join(dir, name), { force: true });
   }
   return live;
