@@ -16,13 +16,18 @@ export const USAGE_SOURCE_SCHEMA = 'gentle-pi.usage-source/v1';
 /** What the panel says until the first report arrives. */
 export const PENDING_NOTE = 'usage arrives with the first response';
 
-/** The windows Claude Code names, as Gentle Shell labels its own (`5h`, `week`), and their length in seconds. */
+/**
+ * The plan windows that cover every model of the subscription, as Gentle Shell labels its own (`5h`, `week`), and their
+ * length in seconds. Claude Code also reports per-model weekly windows (`seven_day_opus`, `seven_day_sonnet`,
+ * `seven_day_overage_included`); they are left out on purpose. Gentle Shell's fallback cooldown (lib/model-fallback-policy.ts,
+ * `syncUsageCooldown`) takes a spent limit it cannot tell is provider-wide (a source's limit never carries `scope`, see
+ * `parseSourceUsageLimit` in lib/shell-usage.ts) for the whole provider when it is the only one, and for one model only when
+ * its name is a model id. A name such as `week Opus` is no model id of ours (`claude-opus-5-5`, ...), so it would cool
+ * nothing down by itself, and inside the `claude` limit it would make Sonnet look spent when only Opus is.
+ */
 const WINDOWS: Record<string, { label: string; seconds: number }> = {
   five_hour: { label: '5h', seconds: 18_000 },
   seven_day: { label: 'week', seconds: 604_800 },
-  seven_day_opus: { label: 'week Opus', seconds: 604_800 },
-  seven_day_sonnet: { label: 'week Sonnet', seconds: 604_800 },
-  seven_day_overage_included: { label: 'week incl. overage', seconds: 604_800 },
 };
 const WINDOW_ORDER = Object.keys(WINDOWS);
 
@@ -46,20 +51,33 @@ export interface UsageSource {
 
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
 
-/** The newest report of each plan window, and whether the newest report said the limit was reached. */
+/** What is known of one plan window: its newest report. `percent` is absent for a rejected window Claude Code gave none for. */
+interface Held {
+  percent: number | undefined;
+  rejected: boolean;
+  resetAt: number | null;
+  /** When the report was read, which bounds a rejection that came with no reset time. */
+  at: number;
+}
+
+/**
+ * The newest report of each provider-wide plan window. Whether the limit is reached is a property of each window (a
+ * rejected one), judged again at every snapshot against that window's own reset, never one flag for the whole plan.
+ */
 export class UsageTracker {
-  private windows = new Map<string, { usedPercent: number; resetAt: number | null }>();
-  private reached = false;
+  private windows = new Map<string, Held>();
   private observedAt: number | undefined;
   /** Counts the reports that changed something, so a caller can tell whether a snapshot is new. */
   version = 0;
 
   /**
    * Takes one `rate_limit_info`. A window's percent is Claude Code's `utilization` times 100; a rejected window with no
-   * utilization is 100 (the limit is reached); a window with neither is left out, never given a made-up percent.
+   * utilization is 100 (the limit is reached); a window with neither is left out, never given a made-up percent. A report
+   * replaces what was known of the windows it names and of no other: an allowed report of one window never clears the
+   * rejection of another. Per-model windows are ignored (see `WINDOWS`).
    */
   record(info: RateLimitInfo, at: number = Date.now()): void {
-    const before = JSON.stringify([[...this.windows], this.reached]);
+    const before = JSON.stringify([...this.windows]);
     const reports: [string, { utilization?: unknown; resetsAt?: unknown; status?: unknown }][] = [];
     if (info.rateLimitType !== undefined) reports.push([info.rateLimitType, { utilization: info.utilization, resetsAt: info.resetsAt, status: info.status }]);
     // The per-window entries are more exact than the top-level fields for the window they repeat.
@@ -67,26 +85,37 @@ export class UsageTracker {
     let seen = false;
     for (const [key, w] of reports) {
       if (!WINDOWS[key]) continue;
-      const used = finite(w.utilization) ? w.utilization * 100 : w.status === 'rejected' ? 100 : undefined;
-      if (used === undefined) continue;
-      const reset = resetTime(w.resetsAt);
-      this.windows.set(key, { usedPercent: used, resetAt: reset ?? null });
+      const rejected = w.status === 'rejected';
+      const percent = finite(w.utilization) ? w.utilization * 100 : undefined;
+      if (percent === undefined && !rejected) {
+        // Allowed, with no figure: whatever rejection the window held is over, and a figure it held is kept.
+        if (typeof w.status === 'string' && this.windows.get(key)?.rejected) this.windows.delete(key);
+        continue;
+      }
+      this.windows.set(key, { percent, rejected, resetAt: resetTime(w.resetsAt) ?? null, at });
       seen = true;
     }
-    if (typeof info.status === 'string') this.reached = info.status === 'rejected';
     if (seen) this.observedAt = at;
-    if (JSON.stringify([[...this.windows], this.reached]) !== before) this.version++;
+    if (JSON.stringify([...this.windows]) !== before) this.version++;
   }
 
-  /** The usage as of `now`: windows that have reset since they were read are dropped. Undefined when nothing is known. */
+  /**
+   * The usage as of `now`: windows that have reset since they were read are dropped, with any rejection they held (a
+   * rejection with no reset time is dropped once a window's length has passed). `limitReached` is true when a window that is
+   * left is rejected. Undefined when nothing is known.
+   */
   snapshot(now: number): ProviderUsage | undefined {
+    let limitReached = false;
     const windows = WINDOW_ORDER.flatMap((key) => {
       const w = this.windows.get(key);
-      if (!w || (w.resetAt !== null && w.resetAt <= now)) return [];
-      return [{ label: WINDOWS[key]!.label, usedPercent: w.usedPercent, windowSeconds: WINDOWS[key]!.seconds, resetAt: w.resetAt }];
+      if (!w) return [];
+      const ends = w.resetAt ?? (w.rejected ? w.at + WINDOWS[key]!.seconds * 1000 : null);
+      if (ends !== null && ends <= now) return [];
+      if (w.rejected) limitReached = true;
+      return [{ label: WINDOWS[key]!.label, usedPercent: w.percent ?? 100, windowSeconds: WINDOWS[key]!.seconds, resetAt: w.resetAt }];
     });
     if (!windows.length) return undefined;
-    return { provider: PROVIDER_ID, fetchedAt: this.observedAt ?? now, limits: [{ name: LIMIT_NAME, limitReached: this.reached, windows }] };
+    return { provider: PROVIDER_ID, fetchedAt: this.observedAt ?? now, limits: [{ name: LIMIT_NAME, limitReached, windows }] };
   }
 }
 

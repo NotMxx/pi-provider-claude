@@ -54,7 +54,7 @@ export const LIMIT = /usage limit|rate limit|rate_limit|overloaded|quota|429/i;
 
 const MAX_OUTPUT = 2 * 1024 * 1024;
 
-type ResultUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+type ResultUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; cache_creation?: { ephemeral_1h_input_tokens?: number } };
 type Event = {
   type?: string; rate_limit_info?: RateLimitInfo; message?: { content?: { type?: string; name?: string }[] };
   is_error?: boolean; result?: unknown; subtype?: string; usage?: ResultUsage;
@@ -65,7 +65,9 @@ const count = (n: unknown) => (typeof n === 'number' && Number.isFinite(n) && n 
 /** Claude Code's token counts in pi's shape. The plan is not billed per token, so the cost is 0, as for a turn. */
 export function toUsage(u: ResultUsage): Usage {
   const usage = { input: count(u.input_tokens), output: count(u.output_tokens), cacheRead: count(u.cache_read_input_tokens), cacheWrite: count(u.cache_creation_input_tokens) };
-  return { ...usage, totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  // The 1-hour part of the cache write, which Claude Code 2.1.348 reports on its result event (checked on the real binary).
+  const oneHour = u.cache_creation?.ephemeral_1h_input_tokens;
+  return { ...usage, ...(typeof oneHour === 'number' && Number.isFinite(oneHour) && oneHour >= 0 ? { cacheWrite1h: oneHour } : {}), totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
 /**

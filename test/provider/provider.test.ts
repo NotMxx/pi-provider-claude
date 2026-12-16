@@ -11,6 +11,8 @@ import { after, mock, test as nodeTest } from 'node:test';
 import { isRetryableAssistantError, normalizeContext, renderSystemMessageUpdate, type AssistantMessageEvent, type Message, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID } from '../../src/env.ts';
 import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';
+import type { RateLimitInfo } from '../../src/billing.ts';
+import type { Rates, RatesLookup } from '../../src/cost.ts';
 import { claudeModel } from '../../src/models.ts';
 import { writeClaudeSettings, type ClaudeSettings } from '../../src/settings.ts';
 import { ASK_QUESTION, EXTRA_USAGE_WARNING, openClaudeService, type ExtraUsageHooks } from '../../src/provider/provider.ts';
@@ -22,7 +24,8 @@ const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
 const roots: string[] = [];
 after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 
-type Options = { binary?: string; settings?: () => ClaudeSettings; maxProcesses?: number; idleMs?: number; oneShotIdleMs?: number; extraUsage?: ExtraUsageHooks; maxReminderChars?: number };
+type Options = { binary?: string; settings?: () => ClaudeSettings; maxProcesses?: number; idleMs?: number; oneShotIdleMs?: number; extraUsage?: ExtraUsageHooks; maxReminderChars?: number;
+  onRateLimit?: (info: RateLimitInfo) => void; rates?: RatesLookup; onCostUnpriced?: (reason: string) => void };
 
 /** A service whose `claude` is the fake, following `script`; `log()` returns what the fake was given. */
 function setup(script: unknown[], options: Options = {}) {
@@ -32,7 +35,7 @@ function setup(script: unknown[], options: Options = {}) {
   mkdirSync(paths.configDir, { recursive: true });
   writeFileSync(join(paths.configDir, 'script.json'), JSON.stringify(script));
   const binary = options.binary ?? FAKE;
-  const service = openClaudeService({ paths, binary: async () => binary, settings: options.settings, maxProcesses: options.maxProcesses, idleMs: options.idleMs, oneShotIdleMs: options.oneShotIdleMs, extraUsage: options.extraUsage, maxReminderChars: options.maxReminderChars });
+  const service = openClaudeService({ paths, binary: async () => binary, settings: options.settings, maxProcesses: options.maxProcesses, idleMs: options.idleMs, oneShotIdleMs: options.oneShotIdleMs, extraUsage: options.extraUsage, maxReminderChars: options.maxReminderChars, onRateLimit: options.onRateLimit, rates: options.rates, onCostUnpriced: options.onCostUnpriced });
   const logFile = join(paths.configDir, 'log.jsonl');
   const log = (): any[] => existsSync(logFile) ? readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
   return { root, paths, service, log };
@@ -1462,5 +1465,58 @@ test('API-equivalent cost on, a model with no match in the catalog: its cost sta
     assert.equal(msg.stopReason, 'stop');
     assert.equal(msg.usage.totalTokens, 4352);
     assert.deepEqual(msg.usage.cost, NO_PRICE);
+  } finally { await env.service.close(); }
+});
+
+// S1: a listener of the rate-limit reports (the usage tracker) never breaks the turn or the Extra Usage guard that follows it.
+test('a throwing rate-limit listener does not skip the Extra Usage guard or fail the turn', async () => {
+  const seen: RateLimitInfo[] = [];
+  const asked: string[] = [];
+  const env = setup([{ steps: [{ overageInUse: true, text: 'billed' }, { text: 'plan' }] }], {
+    onRateLimit: (info) => { seen.push(info); throw new Error('a tracker that breaks'); },
+    extraUsage: { ask: async () => { asked.push('asked'); return false; }, warn: () => {} },
+  });
+  try {
+    extraSettings(env, 'ask');
+    const billed = await step(env, [user('Hi')]);
+    assert.ok(seen.length >= 1, 'the listener was called');
+    assert.deepEqual(asked, ['asked'], 'the guard still ran');
+    assert.equal(billed.msg.stopReason, 'error');
+    assert.match(billed.msg.errorMessage!, /^Claude Code billing: this request was billed to Extra Usage .*Extra Usage was not accepted/s, 'the guard\'s own refusal, not the listener\'s error');
+    const plain = setup([{ steps: [{ text: 'plan' }] }], { onRateLimit: () => { throw new Error('a tracker that breaks'); } });
+    try {
+      const ok = await step(plain, [user('Hi')]);
+      assert.equal(ok.msg.stopReason, 'stop');
+      assert.deepEqual(ok.msg.content, [{ type: 'text', text: 'plan' }]);
+    } finally { await plain.service.close(); }
+  } finally { await env.service.close(); }
+});
+
+// S2 (R4-002): a catalog that could not be read is tried again on a later turn, and says once that cost stays 0.
+test('API-equivalent cost on, the price catalog unavailable: the turn goes on at cost 0, the owner is told once, and a later turn is priced when the catalog is back', async () => {
+  const unpriced: string[] = [];
+  let calls = 0;
+  let available = false;
+  const rates = async (id: string, skipped?: (reason: string) => void) => {
+    calls++;
+    if (!available) { skipped?.('cannot find module'); return undefined; }
+    return listed(id);
+  };
+  const env = setup([{ steps: [{ text: 'a', usage: USAGE_STEP }, { text: 'b', usage: USAGE_STEP }, { text: 'c', usage: USAGE_STEP }] }], { rates, onCostUnpriced: (reason) => unpriced.push(reason) });
+  try {
+    writeClaudeSettings(env.paths.data, { claudeCodeContext: false, extraUsage: 'ask', apiCost: true });
+    const messages: Message[] = [user('one')];
+    const costs = [];
+    for (const [i, back] of [false, false, true].entries()) {
+      available = back;
+      const r = await step(env, messages, { model: 'claude-sonnet-5-5' });
+      assert.equal(r.msg.stopReason, 'stop');
+      costs.push(r.msg.usage.cost);
+      messages.push(r.msg, user(`next ${i}`));
+    }
+    assert.deepEqual(costs.slice(0, 2), [NO_PRICE, NO_PRICE]);
+    close(costs[2]!, priced(listed('claude-sonnet-5-5')));
+    assert.equal(calls, 3, 'asked again on every turn');
+    assert.deepEqual(unpriced, ['cannot find module', 'cannot find module'], 'reported each time it fails to the extension, which says it once');
   } finally { await env.service.close(); }
 });

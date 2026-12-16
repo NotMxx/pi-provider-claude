@@ -27,6 +27,8 @@ process.stdin.on('end', () => {
   }
   // As Claude Code reports a run's tokens on its result event.
   const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 7, server_tool_use: { web_search_requests: 1 } };
+  // `cache_creation` is how Claude Code 2.1.348 splits the cache write by lifetime on its result event (checked on the real binary).
+  if (mode === 'fetched-1h') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text', usage: { ...usage, cache_creation: { ephemeral_1h_input_tokens: 4, ephemeral_5m_input_tokens: 3 } } }); }
   if (mode === 'fetched') { useTool(); return out({ type: 'result', is_error: false, result: 'the page text', usage }); }
   // Billed to Extra Usage as Claude Code reports Anthropic's third-party billing, then (after a pause) an answer.
   if (mode === 'billed' || mode === 'billed-hang' || mode === 'billed-crash' || mode === 'billed-resets') {

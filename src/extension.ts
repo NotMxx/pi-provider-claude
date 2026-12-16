@@ -17,7 +17,7 @@ import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
 import { gentleConfigHome, syncOverlay } from './gentle-shell.ts';
 import { registerIdleCompaction } from './idle-compaction.ts';
-import { priceAtListRates } from './cost.ts';
+import { priceAtListRates, type RatesLookup } from './cost.ts';
 import { claudeModels } from './models.ts';
 import { missingPiApis, piTooOldMessage, runningPiVersion } from './pi-check.ts';
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
@@ -48,6 +48,8 @@ export interface ExtensionOptions {
   idleCompactionDelayMs?: number;
   /** Opens the diagnostic trace (default `openTrace`), once for the whole extension; tests replace it. */
   openTrace?: typeof openTrace;
+  /** The price lookup of the API-equivalent cost (default: pi-ai's catalog, read lazily); tests replace it. */
+  rates?: RatesLookup;
   /** The pi-ai namespace the load check reads (default: the one this extension calls); tests pass one that lacks a value. */
   piAiApis?: object;
   /** The running pi's version, asked only when the check finds something missing (default: pi-coding-agent's `VERSION`); tests replace it. */
@@ -179,26 +181,35 @@ export function createExtension(options: ExtensionOptions = {}) {
     };
 
     // The plan usage Claude Code reports with turns and web calls, offered to harnesses that show it (src/usage.ts).
-    const usage = new UsageTracker();
-    const source = usageSource(usage);
+    const planUsage = new UsageTracker();
+    const source = usageSource(planUsage);
     let announced = 0;
     // pi's event bus does not replay, and a harness may load after this extension: the source is announced at load, at every
     // session start, and again after a turn that brought new usage (Gentle Shell then refreshes its panel at once). A
     // registration for the same provider replaces the last one. A harness that does not listen ignores it.
     const announce = () => {
-      announced = usage.version;
+      announced = planUsage.version;
       try { pi.events?.emit(USAGE_SOURCE_EVENT, source); } catch { /* a listener never breaks pi */ }
     };
     announce();
     pi.on('session_start', announce);
-    pi.on('agent_end', () => { if (usage.version !== announced) announce(); });
+    pi.on('agent_end', () => { if (planUsage.version !== announced) announce(); });
+
+    // With the API-equivalent cost on, a turn or web call that could not be priced (the model price catalog could not be
+    // read) shows cost 0; the owner is told once per process, and the catalog is tried again on every turn.
+    let costWarned = false;
+    const costUnpriced = (reason: string) => {
+      if (costWarned) return;
+      costWarned = true;
+      extraUsage.warn?.(`pi-provider-claude: API-equivalent cost is on, but the model price catalog could not be read (${reason}); turns and web calls show cost 0 until it can, and it is tried again on every turn.`);
+    };
 
     let service: ClaudeService | undefined;
     // One trace for the extension, opened when it first has something to record, shared by the provider and idle compaction:
     // two writers would each count the size of a file on their own and not share its cap.
     let sharedTrace: Trace | undefined;
     const trace = () => sharedTrace ??= (options.openTrace ?? openTrace)(paths, () => readClaudeSettings(paths.data));
-    const open = () => service ??= openClaudeService({ paths, binary: () => usableBinary(paths), extraUsage, trace: trace(), onRateLimit: (info) => usage.record(info) });
+    const open = () => service ??= openClaudeService({ paths, binary: () => usableBinary(paths), extraUsage, trace: trace(), onRateLimit: (info) => planUsage.record(info), ...(options.rates ? { rates: options.rates } : {}), onCostUnpriced: costUnpriced });
     pi.on('session_shutdown', async () => {
       const closing = service;
       service = undefined;
@@ -238,7 +249,7 @@ export function createExtension(options: ExtensionOptions = {}) {
 
     // The web tools: Claude Code's own WebSearch and WebFetch, one run on Haiku per call, on the same sign-in and under the
     // same Extra Usage mode as a turn. A session that declined Extra Usage stops before Claude Code starts.
-    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext, (info) => usage.record(info)), options.limiter);
+    const web = webRequests(claudeRunner(paths, () => usableBinary(paths), () => readClaudeSettings(paths.data).claudeCodeContext, (info) => planUsage.record(info)), options.limiter);
     // Whether the session may start a web run now: it throws the stop (declined, or blocked after its first Extra Usage charge).
     const checkWeb = (session: string) => {
       const current = readClaudeSettings(paths.data);
@@ -273,7 +284,7 @@ export function createExtension(options: ExtensionOptions = {}) {
       // With the API-equivalent cost on (read as the call starts), the Haiku turn is priced as a conversation turn is,
       // whether the call answered or failed after its run reported its tokens.
       const apiCost = readClaudeSettings(paths.data).apiCost === true;
-      const billed = async () => reported && apiCost ? priceAtListRates(reported, WEB_MODEL) : reported;
+      const billed = async () => reported && apiCost ? priceAtListRates(reported, WEB_MODEL, options.rates, costUnpriced) : reported;
       try {
         value = await call((u) => { reported = u; });
       } catch (error) {
