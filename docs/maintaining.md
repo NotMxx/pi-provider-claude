@@ -44,6 +44,15 @@ Gentle Shell (the npm package `gentle-pi`) is chosen by the user, like pi, and t
   - [#3955](https://github.com/Gentleman-Programming/gentle-shell/issues/3955): a reached window can be reported as `limitReached` with its reset, and the `claude` limit need not always be present, so "100% with its reset" and the always-present empty `claude` limit can go.
   - [#3933](https://github.com/Gentleman-Programming/gentle-shell/issues/3933) and [#3952](https://github.com/Gentleman-Programming/gentle-shell/issues/3952): informational, nothing is removed by them alone.
 
+## Anthropic policy changes
+
+This extension works only while Anthropic lets a plan be used through `claude -p`, and Anthropic can change that at any time. Every Monday at 09:23 UTC the `policy-watch` workflow compares the text of the three pages [Terms and policies](terms.md) relies on (the Help Center article on using a plan with the Agent SDK and `claude -p`, the Consumer Terms of Service, and Claude Code's legal and compliance page) with the copies in `.github/policy/`, which are the text you last read. Only the article text counts, one paragraph per line, so a change of menus or layout does not trigger it.
+
+- **A page changed.** The workflow opens an issue labelled `policy-watch` with the lines added and removed, or comments on the one already open. Read it, update [Terms and policies](terms.md) (and the code, if the change affects what the extension may do), tell users in the release notes, then run `node scripts/policy-watch.ts update`, commit `.github/policy/` and close the issue.
+- **A page could not be checked** (an HTTP error, or a bot check that leaves almost no text). The run fails and changes nothing. If the run before it failed too, it opens an issue so a watch that stopped working does not go unnoticed.
+
+The workflow has no secret and never writes to the repository: it can only read it and open issues. `node scripts/policy-watch.ts check` runs the same comparison locally and prints the result as JSON.
+
 ## Tests
 
 `npm test` runs the tests against fake Claude Code binaries and a fake npm registry. Nothing signs in or downloads the real binary. `npm run typecheck` checks the types.
