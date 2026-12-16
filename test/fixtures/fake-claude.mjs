@@ -38,6 +38,7 @@
 // `limit` is a rate_limit_info sent with status `rejected`, followed by an error result, as when the plan limit is reached.
 // An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports; and `exitDelayMs`, how
 // long the process takes to exit once it is told to (an interrupt, or the end of its input): a slow retiring process.
+// `initDelayMs` is how long `initialize` takes to answer: a slow process start.
 // `log.jsonl` there: JSON lines of what happened. Besides the raw stdin, `tool-answer` is the host's answer to a tool call (in
 // stdin order, so it can be compared with a `stdin` user message). As in Claude Code (2.1.346), a user message that arrives
 // while a turn runs is queued (`queued-user`) and goes into the turn's next request (`injected-user`); one that arrives
@@ -304,6 +305,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       system = (r.systemPrompt ?? []).join('\n') || (r.appendSystemPrompt ?? '');
       entry = script.findIndex((e) => !e.match || system.includes(e.match));
       log({ kind: 'initialize', system, systemPrompt: r.systemPrompt, appendSystemPrompt: r.appendSystemPrompt, sdkMcpServers: r.sdkMcpServers });
+      if (script[entry].initDelayMs) await sleep(script[entry].initDelayMs);
       ok({ commands: [], models: script[entry].models ?? [] });
       started = (async () => {
         await mcp('initialize', { protocolVersion: '2025-06-18' });

@@ -517,6 +517,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         // A transcript kept for this conversation is resumed natively at the last answer pi's history shares with it;
         // what comes after goes in live: the user messages, or the answers to its tool calls and then the messages.
         let nativeMiss: NativeMiss | undefined;
+        // How long the process took from spawn to ready, for the trace's `new-process` decision.
+        let readyMs: number | undefined;
         let native: { proc: Pooled; input: unknown[]; messages: number; system: { reminderChars: number } | { miss: SystemMiss | 'reminder-cap' } } | undefined;
         if (tools.length) {
           // A process of this conversation stopped a moment ago keeps its transcript when it exits; another conversation's does not matter.
@@ -547,6 +549,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
               : launch({ resume: { id: found.saved.session, at: found.mark.uuid } });
             try {
               await attempt.ready;
+              readyMs = Date.now() - attempt.born;
               native = { proc: attempt, input: sent, messages: found.mark.messages,
                 system: kept ? { reminderChars: carried ? later.length : 0 } : { miss: 'miss' in told ? told.miss : 'reminder-cap' } };
               if (keptPrompt !== undefined) promptSent = keptPrompt;
@@ -597,11 +600,13 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           });
         });
         // Which system prompt the process started with: the previous process's (`kept`) or pi's current one, and why not on a native resume.
+        // Recorded once the process is ready (or has failed to be), which is when its start time is known.
         const used = native ? native.system : undefined;
-        tr('decision', {
+        const decide = () => tr('decision', {
           decision: 'new-process', process: idOf(spawned), resume: native ? 'native' : 'rebuilt', resumedMessages, ...rebuilt, ...(nativeMiss ? { nativeMiss } : {}),
           system: used && !('miss' in used) ? 'kept' : 'current', ...(used && 'miss' in used ? { systemMiss: used.miss } : {}),
           ...(used && !('miss' in used) && used.reminderChars ? { reminderChars: used.reminderChars } : {}),
+          ...(readyMs !== undefined ? { readyMs } : {}),
         });
         // This session's conversation went somewhere its idle processes cannot follow (a compaction, a branch): they
         // would never be continued. Only those with the same settings, and between conversations with tools whatever
@@ -624,7 +629,10 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         }
         pool.add(proc);
         proc.busy = true;
-        await proc.ready;
+        try {
+          await proc.ready;
+          readyMs ??= Date.now() - proc.born;
+        } finally { decide(); }
         proc.send(live);
       }
       stage = 'stream';
@@ -738,7 +746,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         await updateOrRetire(p, want, skip);
         const input = following.length ? [...(toolReminder ? [{ type: 'text', text: toolReminder }] : []), ...(toAnthropic(following)[0]?.content ?? [])] : [];
         await payload([...answers.map((m: any) => ({ type: 'tool_result', tool_use_id: toolId(m.toolCallId) })), ...input]);
-        tr('decision', { decision: 'continued-tool-results', process: idOf(p), results: results.size, ...(following.length ? { userMessages: following.length } : {}) });
+        tr('decision', { decision: 'continued-tool-results', process: idOf(p), results: results.size, ...(following.length ? { userMessages: following.length } : {}),
+          ...(toolReminder ? { reminderChars: toolReminder.length } : {}) });
         // The messages go in first, while Claude Code waits for its tool: it takes a message that arrives during a turn
         // into the next request, beside the tool results (2.1.346), where one sent after the results would be a turn of
         // its own, with an answer pi never reads.
@@ -772,7 +781,11 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       else if (p.awaiting.length && rest.every((m) => m?.role === 'toolResult')) skip(p, 'tool-results-missing');
       else if (!p.awaiting.length && rest.every((m) => m?.role === 'user')) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: reminder.length, allowance: allowance() });
       else if (answered && onlyThose) skip(p, 'reminder-cap-reached', { reminded: p.reminded, reminderChars: toolReminder.length, allowance: allowance() });
-      else skip(p, 'new-input-not-continuable', { roles: rest.map((m) => m?.role) });
+      else {
+        // Counts only, to explain why: the tool results the process awaited, and how many of the new ones were for them.
+        const matched = answers.filter((m: any) => p.awaiting.some((a) => a.id === toolId(m.toolCallId))).length;
+        skip(p, 'new-input-not-continuable', { roles: rest.map((m) => m?.role), awaiting: p.awaiting.length, matched, unmatched: answers.length - matched });
+      }
       retire(p, 'not-continuable');
     }
     return undefined;

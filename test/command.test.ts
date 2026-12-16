@@ -575,7 +575,7 @@ test('S4: /claude-trace summarizes the current session\'s trace file, with a UI,
   assert.match(text, new RegExp(`^Claude trace of this pi session: ${file}\\nTurns: 2\\nCache: 61,000 tokens read, 61,400 written\\nNew processes: 1\\n`));
   assert.match(text, /aaaaaaaa  no warm process \(context notes: other-day\)\n/);
   assert.match(text, /Cache breaks \(more than 20,000 tokens written, and more than read\): 1, 61,000 tokens rewritten\n  \S+  61,000 tokens  new-process \(context notes: other-day\)\n/);
-  assert.match(text, /\nProcess ends: idle-timeout 1$/);
+  assert.match(text, /\nProcess ends: idle-timeout 1\nAPI-equivalent cost: not priced on any of the 2 turns \(the setting was off, or the trace is from before it\)$/); // the recorded turns have no `priced` field
   assert.doesNotMatch(text, /claude-opus-5-5|sess-1\b(?!\.jsonl)/, 'metadata only: no model or session text beyond the file name');
   assert.deepEqual(owner.menus, [], 'nothing is asked');
 });
