@@ -2,8 +2,10 @@
 // break with nothing failing until a release goes wrong: where a pre-release is published, who may publish, and what the
 // first changelog looks like. docs/releasing.md explains the flow.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
@@ -46,7 +48,7 @@ test('only the publish job can mint the OIDC token, and no job stores an npm tok
 });
 
 test('the release is published after the package is on npm, and npm only after the checks', () => {
-  assert.match(job('publish'), /\n {4}needs: \[release-please, verify\]\n/);
+  assert.match(job('publish'), /\n {4}needs: \[release-please, verify, pack\]\n/);
   assert.match(job('publish-release'), /\n {4}needs: \[release-please, publish\]\n/);
   assert.match(job('verify'), /npm run typecheck\n[\s\S]*npm test\n/);
 });
@@ -77,4 +79,77 @@ test('CHANGELOG.md has a version heading, so release-please writes above it inst
   const changelog = read('CHANGELOG.md');
   assert.ok(changelog.startsWith('# Changelog\n'));
   assert.match(changelog, /\n###? v?[0-9[]/);
+});
+
+test('a release that stops after its tag is always reported, and its package outlives the approval wait', () => {
+  // The action can fail after it made the tag; the tag must still reach the later jobs and the alert.
+  assert.match(job('release-please'), /- id: tag\n\s+if: \$\{\{ !cancelled\(\) \}\}/);
+  // A rejected, expired or cancelled approval is not always a failure().
+  assert.match(job('alert'), /if: \$\{\{ always\(\) && needs\.release-please\.outputs\.tag != '' && needs\.publish-release\.result != 'success' \}\}/);
+  // GitHub drops an approval after 30 days.
+  assert.ok(Number(job('pack').match(/retention-days: (\d+)/)?.[1]) > 30);
+});
+
+test('the package is packed where no dependency has run', () => {
+  assert.match(job('pack'), /npm pack --ignore-scripts/);
+  assert.doesNotMatch(job('pack'), /npm ci|npm test|npm run/);
+  assert.doesNotMatch(job('verify'), /npm pack|upload-artifact/);
+});
+
+// The publish step itself, with an `npm` that answers from variables and records what it is asked to publish.
+test('the publish step publishes once, only what was packed, and never moves latest back', { skip: process.platform !== 'linux' && 'the step runs on Linux' }, () => {
+  const step = job('publish').match(/\n {6}- env:\n {10}TAG:[\s\S]*?\n {8}run: \|\n([\s\S]*)$/)?.[1];
+  assert.ok(step, 'the publish job ends with its publish step');
+  const script = step.replace(/^ {10}/gm, '').replace('sleep 3', 'true');
+  const run = (version: string, registry: { published?: 'same' | 'other'; latest?: string; broken?: boolean }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'release-step-'));
+    try {
+      const file = `pi-provider-claude-${version}.tgz`;
+      mkdirSync(join(dir, 'package'));
+      mkdirSync(join(dir, 'bin'));
+      writeFileSync(join(dir, 'package', 'package.json'), JSON.stringify({ name: 'pi-provider-claude', version }));
+      execFileSync('tar', ['-czf', join(dir, 'package', file), '-C', dir, 'package/package.json']);
+      const tarball = readFileSync(join(dir, 'package', file));
+      const integrity = registry.published === 'same' ? `sha512-${createHash('sha512').update(tarball).digest('base64')}` : 'sha512-other';
+      writeFileSync(join(dir, 'bin', 'npm'), `#!/bin/bash
+if [ "$1" = publish ]; then echo "$*" >> "${dir}/published"; exit 0; fi
+if [ -n "$BROKEN" ]; then echo "npm error code E500" >&2; exit 1; fi
+case "$*" in
+  *dist-tags*) if [ -n "$LATEST" ]; then echo "{\\"latest\\":\\"$LATEST\\"}"; else echo "npm error code E404" >&2; exit 1; fi ;;
+  *dist.integrity*) if [ -n "$PUBLISHED" ]; then echo "$INTEGRITY"; else echo "npm error code E404" >&2; exit 1; fi ;;
+  *) echo "unexpected: $*" >&2; exit 9 ;;
+esac
+`);
+      chmodSync(join(dir, 'bin', 'npm'), 0o755);
+      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
+        encoding: 'utf8',
+        env: {
+          PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RUNNER_TEMP: dir, GITHUB_STEP_SUMMARY: join(dir, 'summary'), TAG: `v${version}`, FILE: file,
+          SHA256: createHash('sha256').update(tarball).digest('hex'), INTEGRITY: integrity, PUBLISHED: registry.published ?? '', LATEST: registry.latest ?? '', BROKEN: registry.broken ? '1' : '',
+        },
+      });
+      let published = '';
+      try { published = readFileSync(join(dir, 'published'), 'utf8').replace(dir, ''); } catch { /* nothing was published */ }
+      return { status: result.status, published, output: result.stdout + result.stderr };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const command = (version: string, tag: string) => `publish /package/pi-provider-claude-${version}.tgz --tag ${tag} --provenance --access public\n`;
+
+  const first = run('1.0.0-rc.1', {});
+  assert.deepEqual([first.status, first.published], [0, command('1.0.0-rc.1', 'next')], first.output);
+  const stable = run('1.10.0', { latest: '1.9.0' });
+  assert.deepEqual([stable.status, stable.published], [0, command('1.10.0', 'latest')], stable.output);
+  const afterCandidate = run('1.0.0', { latest: '1.0.0-rc.1' });
+  assert.deepEqual([afterCandidate.status, afterCandidate.published], [0, command('1.0.0', 'latest')], afterCandidate.output);
+
+  const already = run('1.0.0-rc.1', { published: 'same', latest: '1.0.0-rc.1' });
+  assert.deepEqual([already.status, already.published], [0, ''], already.output);
+  const other = run('1.0.0-rc.1', { published: 'other', latest: '1.0.0-rc.1' });
+  assert.deepEqual([other.status, other.published], [1, ''], other.output);
+  const older = run('1.9.0', { latest: '1.10.0' });
+  assert.deepEqual([older.status, older.published], [1, ''], older.output);
+  const broken = run('1.0.0', { broken: true });
+  assert.deepEqual([broken.status, broken.published], [1, ''], broken.output);
 });

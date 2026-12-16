@@ -6,9 +6,11 @@ Merging a release pull request tags the commit, creates the GitHub release and p
 
 1. Every push to `main`, release-please keeps one pull request open, `chore(main): release X`: the version, `CHANGELOG.md`, `package.json`, the lock file and the manifest. It is opened with the GitHub App of the other workflows, so `ci` runs on it and the required checks apply.
 2. **You merge that pull request**, and later approve the `npm` environment. Those are the two manual gates. release-please then creates the tag `vX` and a **draft** GitHub release (marked pre-release when the version has a hyphen).
-3. `verify`: the tag equals the version in `package.json` and in the manifest, the tagged commit is on `main`, then `npm run typecheck`, `npm test` (which includes `test/package.test.ts`, the packed contents, and `test/release.test.ts`), and `npm pack`.
-4. `publish`, in the GitHub environment `npm`, with only `id-token: write` and `contents: read` and no secret, publishes that tarball with provenance. A version with a hyphen goes to the dist-tag `next`, any other to `latest`. A version already on npm is not published twice, so a re-run is safe.
-5. `publish-release` turns the draft into the published release. It runs last on purpose: a failed npm publish leaves a draft, never a published release without its package. If a step after the tag fails, `alert` opens the issue "Release vX did not finish".
+3. `verify`: the tag equals the version in `package.json` and in the manifest, the tagged commit is on `main`, then `npm run typecheck`, `npm test` (which includes `test/package.test.ts`, the packed contents, and `test/release.test.ts`). Beside it, `pack` makes the tarball from a clean checkout with no dependency installed.
+4. `publish`, in the GitHub environment `npm`, with only `id-token: write` and `contents: read` and no secret, publishes that tarball with provenance. A version with a hyphen goes to the dist-tag `next`, any other to `latest`. A version already on npm is not published twice, and must be the same file, so a re-run is safe. A stable version older than `latest` is refused.
+5. `publish-release` turns the draft into the published release. It runs last on purpose: a failed npm publish leaves a draft, never a published release without its package. If anything after the tag fails, is rejected or is cancelled, `alert` opens the issue "Release vX did not finish".
+
+While `publish` waits for your approval, no other run of this workflow starts, so the release pull request is not updated. GitHub drops an approval after 30 days.
 
 ## Cutting a release
 
@@ -25,23 +27,23 @@ After the first version (one-time step 6), never run `npm publish`, `gh release 
 2. **GitHub App.** The App behind the variable `CLAUDE_CODE_UPDATE_APP_ID` and the secret `CLAUDE_CODE_UPDATE_APP_KEY` (the one `pi-update.yml` uses) must be installed on this repository with Contents and Pull requests write. Nothing more: no Workflows, no Issues, no Administration. Labelling a pull request needs only Pull requests write. If `pi-update` works, there is nothing to do. "Allow GitHub Actions to create and approve pull requests" is not needed, because the App opens the pull request, not `GITHUB_TOKEN`.
 3. **Environment.** Settings, Environments, New environment `npm`. Deployment branches: selected branches, `main`. No secrets, no variables. Add yourself as a required reviewer (leave "Prevent self-review" off): every publish then waits for your click, and the first one needs that pause (step 6).
 4. **Immutable releases**, before the first release is published (it applies only to releases published afterwards): Settings, General, "Enable release immutability", or `gh api -X PUT repos/NotMxx/pi-provider-claude/immutable-releases`. Once a release is published, its tag and assets are locked and the tag name can never be reused.
-5. **Set the bootstrap** of the first changelog (below), merge it, then merge the release pull request, `chore(main): release 1.0.0-rc.1`. `verify` packs the package and `publish` waits for your approval. Do not approve it yet.
-6. **Publish the first version by hand.** npm's trusted publishing needs a package that exists, so it cannot create one. Publish the exact file `verify` checked, with two-factor authentication on your npm account:
+5. **Set the bootstrap** of the first changelog (below), merge it, then merge the release pull request, `chore(main): release 1.0.0-rc.1`. `pack` makes the package and `publish` waits for your approval. Do not approve it yet.
+6. **Publish the first version by hand.** npm's trusted publishing needs a package that exists, so it cannot create one. Publish the exact file `pack` made, with two-factor authentication on your npm account:
 
    ```sh
-   gh run list --workflow release.yml --limit 1                 # the id of the waiting run
+   gh run list --workflow release.yml --status waiting           # the id of the waiting run
    gh run download <id> --name package --dir /tmp/first-publish
    npm login
    npm publish /tmp/first-publish/pi-provider-claude-1.0.0-rc.1.tgz --tag next --access public
    ```
 
-   Then approve the waiting `publish` job. It sees the version on npm, does not publish it again, and the GitHub release is published. This one version has no provenance; every later one does.
+   Then approve the waiting `publish` job. It sees the same file on npm, does not publish it again, and the GitHub release is published. This one version has no provenance; every later one does.
 7. **Trusted publisher, less than 2 days before the next release** (npm expires a configuration whose first publish does not happen in 2 days; then delete it and create it again). On npmjs.com, package, Settings, Trusted publishing, GitHub Actions: user `NotMxx`, repository `pi-provider-claude`, workflow filename `release.yml`, environment `npm`, allowed action `npm publish`. Or `npm trust github pi-provider-claude --file release.yml --repo NotMxx/pi-provider-claude --env npm --allow-publish`. npm does not check it when you save: a typo shows up only as a failed publish.
 8. After the first publish from the workflow: package Settings, Publishing access, "Require two-factor authentication and disallow tokens". Trusted publishing keeps working.
 
 ## The first changelog
 
-The history is about 140 commits and the first changelog must be short and written for users. release-please starts from `bootstrap-sha` in `release-please-config.json` (a commit on `main`; it is ignored once a release pull request has merged) and reads every commit after it. A commit message may carry several `feat:` paragraphs, each becoming one entry, and a `Release-As:` footer that sets the version. So the bootstrap is one commit, made when everything for 1.0.0-rc.1 is on `main`:
+The history is about 140 commits and the first changelog must be short and written for users. release-please starts from `bootstrap-sha` in `release-please-config.json` (a commit on `main`; it counts only while release-please finds no earlier release) and reads every commit after it. A commit message may carry several `feat:` paragraphs, each becoming one entry, and a `Release-As:` footer that sets the version. So the bootstrap is one commit, made when everything for 1.0.0-rc.1 is on `main`:
 
 ```sh
 git switch -c chore/bootstrap-release origin/main
@@ -88,7 +90,7 @@ Pull request titled `chore: release 1.0.0`, squash merged with that body; if Git
 
 ## Merge commits and the changelog
 
-Pull requests are squash merged, with the pull request title as the whole commit message: one commit, one changelog entry, dated at the merge. So the title must follow Conventional Commits.
+Pull requests are squash merged, with the pull request title as the whole commit message: one commit, one changelog entry, dated at the merge. The repository settings that do it are squash merging only, with the default message "Pull request title". So the title must follow Conventional Commits.
 
 The history before 1.0.0 has merge commits instead. With release-please 17.12.1's release builder on a copy of it, a title that repeats its branch commit appeared twice or three times in the changelog, and a commit older than the previous release's merge was lost, sometimes with its version bump. Do not go back to merge commits without solving that.
 
@@ -100,9 +102,11 @@ First look: `gh run list --workflow release.yml`, `gh release list`, `git ls-rem
 
 | State | What to do |
 | --- | --- |
-| Release pull request merged, no tag (the `release-please` job failed) | Re-run the failed job, or run the workflow by hand with no input. The pull request keeps `autorelease: pending` until the tag exists. |
+| The `release-please` job failed and the merged pull request is labelled `autorelease: pending` | Re-run the failed job, or run the workflow by hand with no input. Then check `gh release list` for a second draft of the same tag and delete the extra one. |
+| The merged pull request is labelled `autorelease: tagged`, but the release did not go on | Run the workflow with `tag` = `vX`. A re-run without it does nothing. |
+| The approval of `npm` was rejected, or expired after 30 days | When you want to publish, run the workflow with `tag` = `vX` and approve it. If a later push to `main` replaces that run while it is queued, start it again. |
 | Tag and draft exist, `verify` failed on a flaky or infrastructure error | Re-run failed jobs. |
-| Tag and draft exist, `verify` failed because of a real defect | Nothing was published and a draft is not immutable. Delete it: `gh release delete vX --cleanup-tag`. Fix on `main` with a normal pull request and release again with `Release-As:` in a commit (rc.2, or the next patch); leave the gap in numbering. |
+| Tag and draft exist, `verify` failed because of a real defect | Nothing was published and a draft is not immutable. Delete it: `gh release delete vX --cleanup-tag`. Without the tag release-please loses its place, so set `"last-release-sha"` in `release-please-config.json` to the commit of the release before it, and remove that line after the next release. Fix on `main` with a normal pull request and release again with `Release-As:` in a commit (rc.2, or the next patch); leave the gap in numbering. |
 | `publish` failed with an authentication error (ENEEDAUTH, 404 on publish) | The trusted publisher does not match: owner, repository, workflow filename `release.yml` and environment `npm` are case sensitive; or it expired (2 days). Fix it on npmjs.com, then Re-run failed jobs, or run the workflow with `tag` = `vX`. |
 | npm has the version, the release is still a draft | Re-run failed jobs (only `publish-release` runs), or run the workflow with `tag` = `vX`: the publish job sees the version on npm and does not publish again. |
 | The release was published by hand but npm has no version | Run the workflow with `tag` = `vX`; `publish-release` sees it published and does nothing. |

@@ -4,7 +4,7 @@
 #   push to main -> release-please keeps ONE pull request open (version, CHANGELOG.md, package.json, lock file, manifest).
 #   The owner merges it -> release-please creates the tag and a DRAFT release (draft: true, force-tag-creation: true, so the
 #   tag exists and the next run finds it) -> verify (typecheck, tests, the packed-contents test, tag == package.json
-#   version) packs the tarball -> publish sends that tarball to npm -> publish-release turns the draft into the published,
+#   version) and pack (the tarball, from a clean checkout) -> publish sends that tarball to npm -> publish-release turns the draft into the published,
 #   immutable GitHub release. The release is published last, so a failed npm publish leaves a draft, never a published
 #   release without its package; alert opens an issue when any step after the tag failed.
 #
@@ -13,7 +13,7 @@
 # opened with the default token would not start ci.yml, so the release PR could not satisfy the required checks. It edits
 # package.json, the lock file, CHANGELOG.md and the manifest, never a workflow, so the App has no `Workflows` permission.
 # The publish job has no secret and no checkout: it holds only id-token: write and contents: read, runs in the environment
-# `npm` and publishes the tarball verify packed (checked by sha256), never code of its own. It is kept apart from verify
+# `npm` and publishes the tarball pack made (checked by sha256), never code of its own. It is kept apart from verify
 # because `npm ci` runs the dev dependencies' code and that job must not be able to ask for the OIDC token.
 # Pre-releases (a version with a hyphen, 1.0.0-rc.1) go to the npm dist-tag `next`, never `latest`.
 name: release
@@ -63,7 +63,9 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
       # Only a well-formed tag travels on: the later jobs use it to check out, to publish and to edit the release.
+      # It runs when the action failed too: the action can fail after it made the tag, and that release must not stall unseen.
       - id: tag
+        if: ${{ !cancelled() }}
         env:
           INPUT_TAG: ${{ inputs.tag }}
           CREATED: ${{ steps.release-please.outputs.release_created }}
@@ -82,8 +84,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [ -n "$tag" ]; then echo "Releasing $tag" >> "$GITHUB_STEP_SUMMARY"; fi
 
-  # Everything that must hold before anything leaves the repository. No secret, no id-token. The tarball it packs is the
-  # one that gets published.
+  # Everything that must hold before anything leaves the repository. No secret, no id-token.
   verify:
     needs: release-please
     if: needs.release-please.outputs.tag != ''
@@ -91,9 +92,6 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-    outputs:
-      file: ${{ steps.pack.outputs.file }}
-      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,6 +121,29 @@ jobs:
       - run: npm run typecheck
       # The whole suite, which includes test/package.test.ts (what the package contains) and test/release.test.ts.
       - run: npm test
+
+  # The package, from a clean checkout where no dependency is installed: code of a dev dependency that runs in verify
+  # cannot change what gets published. The artifact outlives the 30 days an approval of the environment may wait.
+  pack:
+    needs: release-please
+    if: needs.release-please.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      file: ${{ steps.pack.outputs.file }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       - id: pack
         run: |
           version=$(node -p "require('./package.json').version")
@@ -137,12 +158,12 @@ jobs:
           name: package
           path: ${{ runner.temp }}/package/${{ steps.pack.outputs.file }}
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 35
 
   # The only job that can ask for the OIDC token. npm accepts it only from this repository, this workflow file and the
   # environment `npm` (the trusted publisher of the package, set on npmjs.com). Provenance is added by npm itself.
   publish:
-    needs: [release-please, verify]
+    needs: [release-please, verify, pack]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: npm
@@ -163,8 +184,8 @@ jobs:
       - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       - env:
           TAG: ${{ needs.release-please.outputs.tag }}
-          FILE: ${{ needs.verify.outputs.file }}
-          SHA256: ${{ needs.verify.outputs.sha256 }}
+          FILE: ${{ needs.pack.outputs.file }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
         run: |
           case "$FILE" in pi-provider-claude-[0-9]*.tgz) ;; *) echo "::error::Unexpected file $FILE"; exit 1 ;; esac
           tarball="$RUNNER_TEMP/package/$FILE"
@@ -177,11 +198,31 @@ jobs:
           fi
           # A pre-release (any version with a hyphen) never takes `latest`: only `next`.
           case "$VERSION" in *-*) dist_tag=next ;; *) dist_tag=latest ;; esac
-          # A re-run after a published version (the release step failed later) must not fail on "already published". The
-          # reads use no credentials: the placeholder token setup-node writes is not for them.
-          if seen=$(NPM_CONFIG_USERCONFIG=/dev/null npm view "pi-provider-claude@$VERSION" version 2>&1); then
+          # The reads use no credentials: the placeholder token setup-node writes is not for them.
+          ask() { NPM_CONFIG_USERCONFIG=/dev/null npm view "$@" 2>&1; }
+          # Already there (a re-run, or the first version, published by hand): fine when it is this very file.
+          if seen=$(ask "pi-provider-claude@$VERSION" dist.integrity); then
+            mine=$(node -p "'sha512-' + require('crypto').createHash('sha512').update(require('fs').readFileSync(process.argv[1])).digest('base64')" "$tarball")
+            if [ "$seen" != "$mine" ]; then
+              echo "::error::pi-provider-claude@$VERSION is on npm with other contents ($seen, not $mine)"
+              exit 1
+            fi
             echo "pi-provider-claude@$VERSION is already on npm; not published again." >> "$GITHUB_STEP_SUMMARY"
           elif [[ "$seen" == *E404* ]]; then
+            # Recovering an old tag must not move `latest` back to it.
+            if [ "$dist_tag" = latest ]; then
+              if current=$(ask pi-provider-claude dist-tags --json); then
+                node -e '
+                  const parts = (version) => version.split("-")[0].split(".").map(Number);
+                  const [current, next] = [JSON.parse(process.argv[1]).latest ?? "0.0.0", process.argv[2]].map(parts);
+                  const at = next.findIndex((part, index) => part !== current[index]);
+                  process.exit(at !== -1 && next[at] < current[at] ? 1 : 0);
+                ' "$current" "$VERSION" || { echo "::error::latest is already newer than $VERSION ($current)"; exit 1; }
+              elif [[ "$current" != *E404* ]]; then
+                echo "::error::Could not ask npm for the dist-tags: $current"
+                exit 1
+              fi
+            fi
             npm publish "$tarball" --tag "$dist_tag" --provenance --access public
             echo "Published pi-provider-claude@$VERSION with the dist-tag $dist_tag." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -224,8 +265,8 @@ jobs:
 
   # A tag exists but the release did not finish: one issue per tag, so it is not missed.
   alert:
-    needs: [release-please, verify, publish, publish-release]
-    if: ${{ failure() && needs.release-please.outputs.tag != '' }}
+    needs: [release-please, verify, pack, publish, publish-release]
+    if: ${{ always() && needs.release-please.outputs.tag != '' && needs.publish-release.result != 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
