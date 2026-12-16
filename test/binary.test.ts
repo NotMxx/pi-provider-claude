@@ -935,7 +935,8 @@ test('S1 sweep: a use registration removes the records of dead processes and of 
   userEntry(paths, OLD, 1_999_999_999, '1999999999 1');
   userEntry(paths, OLD, process.ppid, `${process.ppid} ${startOf(process.ppid)}`);
   const reused = process.ppid === 1 ? 2 : 1;
-  userEntry(paths, OLD, reused, `${reused} 1`);
+  // A start time that is not that process's: pid 1 may well have started at tick 1.
+  userEntry(paths, OLD, reused, `${reused} ${Number(startOf(reused)) + 7}`);
   writeFileSync(join(folderOf(paths, OLD), '.users', 'junk'), 'not a record');
   assert.equal(await installedBinary(paths, { version: OLD }), join(folderOf(paths, OLD), 'claude'));
   assert.deepEqual(readdirSync(join(folderOf(paths, OLD), '.users')).sort(), [String(process.pid), String(process.ppid)].sort(), 'only the live users remain');

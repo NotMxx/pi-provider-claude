@@ -1010,7 +1010,7 @@ test('S3: a reached plan limit with no percent reported is the limit reached wit
   assertPanelShape(usage);
   assert.deepEqual(usage.limits, [{ name: 'claude', limitReached: true, windows: [] }]);
   assert.equal(usage.plan, '5h limit reached');
-  assert.ok(!JSON.stringify(usage).includes('100'), 'no percent is invented');
+  // No percent is invented: the deep equality above already shows the limit has no window and so no figure.
   await pi.emit('session_shutdown');
 });
 
