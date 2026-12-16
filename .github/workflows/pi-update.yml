@@ -1,4 +1,4 @@
-# The daily canary of pi. pi is chosen by the user and runs the extension in-process, so it is tested, never pinned for
+# The canary of pi, twice a day. pi is chosen by the user and runs the extension in-process, so it is tested, never pinned for
 # users: each day the newest pi on npm (the `latest` dist-tag of @earendil-works/pi-coding-agent) is compared with the
 # newest one CI tests (the `newest` key of .github/pi-versions.json, and the README's sentence about it; scripts/pin-pi.ts).
 # When it is newer, a read-only job runs the typecheck, the tests and the e2e in a real pi against it. If it passes, a
@@ -20,7 +20,9 @@ name: pi-update
 
 on:
   schedule:
-    - cron: '37 5 * * *'
+    # pi publishes about every 6 days, between 11:00 and 23:00 UTC (npm, 2026-10..12): twice a day is enough. Odd
+    # minutes: GitHub delays or drops runs at the top of the hour.
+    - cron: '37 13,23 * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -296,7 +298,7 @@ jobs:
             fi
           done <<< "$stale"
 
-  # One issue per version and reason (label pi-update); the daily runs do not add to it. A break of the extension, a run
+  # One issue per version and reason (label pi-update); the scheduled runs do not add to it. A break of the extension, a run
   # that could not check, and a change that could not land are told apart.
   report:
     needs: [resolve, canary, pr]
