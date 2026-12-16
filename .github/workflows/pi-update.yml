@@ -271,8 +271,9 @@ jobs:
           # Merges itself, with a merge commit, once the checks main requires pass on the PR.
           gh pr merge "$branch" --auto --merge
           echo "pi $VERSION: pull request $(gh pr view "$branch" --json url --jq .url), set to merge when the checks pass." >> "$GITHUB_STEP_SUMMARY"
-      # Older ones (pi/* branches of this repository) are superseded by the one just opened: close them and delete their
-      # branches. Housekeeping only: a failure here warns and never fails the run or the change.
+      # Older ones (pi/X.Y.Z branches of this repository, strictly older than the one just opened, compared numerically)
+      # are superseded by it: close them and delete their branches. A newer one (a manual run of an older release while a
+      # newer PR is pending) is left alone. Housekeeping only: a failure here warns and never fails the run or the change.
       - if: steps.pin.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -291,6 +292,13 @@ jobs:
           while read -r number old; do
             [ -n "$number" ] || continue
             case "$old" in pi/[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::warning::Left #$number alone: unexpected branch $old"; continue ;; esac
+            old_version="${old#pi/}"
+            case "$old_version" in *[!0-9.]*|*..*|*.|*.*.*.*) echo "::warning::Left #$number alone: unexpected branch $old"; continue ;; esac
+            # Strictly older only: the first of the two in version order is the other one, and they differ.
+            if [ "$old_version" = "$VERSION" ] || [ "$(printf '%s\n%s\n' "$old_version" "$VERSION" | sort -V | head -n 1)" != "$old_version" ]; then
+              echo "::notice::Left #$number ($old) open: it is not older than pi $VERSION."
+              continue
+            fi
             if gh pr close "$number" --comment "Superseded by #$current (pi $VERSION)."; then
               gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$old" > /dev/null || echo "::warning::Closed #$number but could not delete its branch $old."
             else

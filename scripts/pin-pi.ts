@@ -1,10 +1,10 @@
 // Moves "the newest pi tested": `node scripts/pin-pi.ts [latest|<version>]` (default `latest`, the npm `latest`
 // dist-tag of @earendil-works/pi-coding-agent). The version is written to the one place of .github/pi-versions.json
-// that names it (the `newest` key; ci.yml's pi jobs read the file, so no workflow is ever edited and the App that lands
-// the change needs no Workflows permission) and to the one sentence of the README that says it ("the newest pi it was
-// tested with, X.Y.Z"). A wanted version that is not newer is left alone: it never
-// goes backwards. Only a release (X.Y.Z) is accepted, never a pre-release or a tag name. It prints one JSON line:
-// { from, to, changed }, or { failed, message } with exit code 1.
+// that names it (the `newest` key; ci.yml's pi jobs read the file, so no workflow is ever edited and the App that
+// lands the change needs no Workflows permission) and to the one sentence of the README that says it ("the newest pi
+// it was tested with, X.Y.Z"). A wanted version that is not newer is left alone: it never goes backwards. Only a
+// release (X.Y.Z) is accepted, never a pre-release or a tag name. It prints one JSON line: { from, to, changed }, or
+// { failed, message } with exit code 1.
 // pi is chosen by the user and runs the extension in-process, so nothing here pins pi for users; this only records
 // what CI was shown to work with (pi-update.yml runs the canary first and lands the change through a pull request).
 // Tests drive the same code through `run(argv, sources)` with `sources` pointing at a local server and a scratch copy
