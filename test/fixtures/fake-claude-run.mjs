@@ -45,6 +45,13 @@ process.stdin.on('end', () => {
     useTool();
     return out({ type: 'result', is_error: false, result: 'the answer' });
   }
+  // The usage scope a turn on another model reports under `others` (Claude Code 2.1.348): 60% used, the reset in seconds.
+  if (mode === 'usage-scopes') {
+    rateLimit({ status: 'allowed', rateLimitType: 'five_hour', resetsAt: 1797392400, unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: 1797392400, status: 'allowed' } },
+      usageScopes: { others: { '264d05e766ec': { utilization: 0.6, resets_at: 1797494400, at_limit: false } } } });
+    useTool();
+    return out({ type: 'result', is_error: false, result: 'the answer' });
+  }
   if (mode === 'plan') {
     rateLimit({ status: 'allowed', isUsingOverage: false });
     useTool();

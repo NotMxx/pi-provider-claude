@@ -179,3 +179,15 @@ test('a run removes the account email from Claude Code\'s config with its contex
     assert.equal('emailAddress' in account, claudeCodeContext, `context ${claudeCodeContext ? 'on' : 'off'}`);
   }
 });
+
+test('S2: the listener of a run\'s rate-limit reports is told the model the run used', async () => {
+  const dir = scratch('ppc-run-');
+  const binary = join(dir, 'claude.mjs');
+  await copyFile(FIXTURE, binary);
+  await chmod(binary, 0o755);
+  await writeFile(join(dir, 'mode'), 'usage-scopes');
+  const seen: [unknown, string | undefined][] = [];
+  const run = claudeRunner(dataPaths(join(dir, 'data')), async () => binary, () => false, (info, model) => seen.push([info.usageScopes, model]));
+  assert.equal(await run({ prompt: 'p', system: 's', model: 'claude-haiku-5-5', tools: 'WebFetch' }), 'the answer');
+  assert.deepEqual(seen, [[{ others: { '264d05e766ec': { utilization: 0.6, resets_at: 1797494400, at_limit: false } } }, 'claude-haiku-5-5']]);
+});

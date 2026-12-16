@@ -95,8 +95,8 @@ function install(paths: DataPaths, script: unknown[]) {
   writeFileSync(join(paths.configDir, 'script.json'), JSON.stringify(script));
 }
 
-async function turn(provider: Provider, messages: Message[], sessionId = 'session-1') {
-  const model = provider.getModels().find((m) => m.id === 'claude-haiku-5-5')!;
+async function turn(provider: Provider, messages: Message[], sessionId = 'session-1', modelId = 'claude-haiku-5-5') {
+  const model = provider.getModels().find((m) => m.id === modelId)!;
   const stream = provider.streamSimple(model, normalizeContext({ systemPrompt: 'You are pi.', messages }), { sessionId });
   const kinds: string[] = [];
   for await (const e of stream as AsyncIterable<AssistantMessageEvent>) kinds.push(e.type);
@@ -1000,9 +1000,22 @@ test('S1: a web call alone gives usage before any conversation turn', async () =
   assert.deepEqual(windowsOf(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET)).map((w: any) => w.usedPercent), [50]);
 });
 
-test('S3: a reached plan limit with no percent reported is the limit reached with no window and no figure, and the plan says which', async () => {
+test('S1: a reached plan limit with no percent reported but with its reset is 100% until that reset, as the panel and the fallback cooldown read it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ limit: { rateLimitType: 'five_hour', resetsAt: RESET_5H } }] }]);
+  const pi = load(paths);
+  const r = await turn(pi.providers[0]!, [user('Hi')]);
+  assert.match(r.msg.errorMessage!, /^Claude subscription usage limit reached \(5-hour window\)/, 'the turn still ends as before');
+  const usage = await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET);
+  assertPanelShape(usage);
+  assert.deepEqual(usage.limits, [{ name: 'claude', limitReached: false, windows: [{ label: '5h', usedPercent: 100, windowSeconds: 18_000, resetAt: RESET_5H * 1000 }] }]);
+  assert.equal(usage.plan, undefined);
+  await pi.emit('session_shutdown');
+});
+
+test('S1: a reached plan limit with no percent and no reset is the limit reached with no window and no figure, and the plan says which', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ limit: { rateLimitType: 'five_hour' } }] }]);
   const pi = load(paths);
   const r = await turn(pi.providers[0]!, [user('Hi')]);
   assert.match(r.msg.errorMessage!, /^Claude subscription usage limit reached \(5-hour window\)/, 'the turn still ends as before');
@@ -1034,6 +1047,42 @@ test('S1: a window whose reset has passed is dropped (its reading is of a window
   assert.deepEqual(windowsOf(between).map((w: any) => w.label), ['week']);
   assert.deepEqual(await sources(pi)[0].fetch(undefined, fetch, RESET_7D * 1000 + 1), PENDING_USAGE(RESET_7D * 1000 + 1), 'with every window ended Gentle Shell is told so, not left with the last reading');
   await pi.emit('session_shutdown');
+});
+
+const SCOPE_ID = '264d05e766ec';
+const claimedScope = (utilization: number, atLimit = false) => ({ usageScopes: { claimed: { usage_scope: SCOPE_ID, utilization, resets_at: RESET_7D, at_limit: atLimit }, others: {} } });
+test('S2: a Fable turn that claims a usage scope shows it as that model\'s limit next to the claude limit, and a web call on Haiku updates it', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: RESET_5H, unifiedWindows: { five_hour: { utilization: 0.31, resetsAt: RESET_5H, status: 'allowed' } }, ...claimedScope(0.2) } }] }]);
+  const pi = load(paths);
+  await turn(pi.providers[0]!, [user('Hi')], 'session-1', 'claude-fable-5-2');
+  const first = await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET);
+  assertPanelShape(first);
+  assert.deepEqual(first.limits, [
+    { name: 'claude', limitReached: false, windows: [{ label: '5h', usedPercent: 31, windowSeconds: 18_000, resetAt: RESET_5H * 1000 }] },
+    { name: 'claude-fable-5-2', limitReached: false, windows: [{ label: 'week', usedPercent: 20, windowSeconds: 604_800, resetAt: RESET_7D * 1000 }] },
+  ]);
+  installWeb(paths, 'usage-scopes');
+  await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
+  const second = await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET);
+  assertPanelShape(second);
+  assert.deepEqual(second.limits.map((l: any) => [l.name, l.windows.map((w: any) => w.usedPercent)]), [['claude', [50]], ['claude-fable-5-2', [60]]]);
+  await pi.emit('session_shutdown');
+});
+
+test('S2: a spent Fable scope marks only the Fable limit reached, and a new session of the folder knows which model owns the scope', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: 4102444800, unifiedWindows: { five_hour: { utilization: 0.31, resetsAt: 4102444800, status: 'allowed' } },
+    usageScopes: { claimed: { usage_scope: SCOPE_ID, utilization: 1, resets_at: 4102531200, at_limit: true }, others: {} } } }] }]);
+  const pi = load(paths);
+  await turn(pi.providers[0]!, [user('Hi')], 'session-1', 'claude-fable-5-2');
+  await pi.emit('session_shutdown');
+  const next = load(paths);
+  const usage = await sources(next)[0].fetch(undefined, fetch, Date.now());
+  assertPanelShape(usage);
+  assert.deepEqual(usage.limits.map((l: any) => [l.name, l.limitReached]), [['claude', false], ['claude-fable-5-2', true]]);
+  assert.equal(JSON.parse(readFileSync(join(paths.data, 'usage.json'), 'utf8')).scopes[SCOPE_ID].models[0], 'claude-fable-5-2');
+  await next.emit('session_shutdown');
 });
 
 // Resets far in the future (2100): a session adopts the shared windows by the real clock, which must not outlive them.

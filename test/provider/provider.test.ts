@@ -25,7 +25,7 @@ const roots: string[] = [];
 after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 
 type Options = { binary?: string; settings?: () => ClaudeSettings; maxProcesses?: number; idleMs?: number; oneShotIdleMs?: number; extraUsage?: ExtraUsageHooks; maxReminderChars?: number;
-  onRateLimit?: (info: RateLimitInfo) => void; rates?: RatesLookup; onCostUnpriced?: (reason: string) => void };
+  onRateLimit?: (info: RateLimitInfo, model?: string) => void; rates?: RatesLookup; onCostUnpriced?: (reason: string) => void };
 
 /** A service whose `claude` is the fake, following `script`; `log()` returns what the fake was given. */
 function setup(script: unknown[], options: Options = {}) {
@@ -1489,6 +1489,18 @@ test('a throwing rate-limit listener does not skip the Extra Usage guard or fail
       assert.equal(ok.msg.stopReason, 'stop');
       assert.deepEqual(ok.msg.content, [{ type: 'text', text: 'plan' }]);
     } finally { await plain.service.close(); }
+  } finally { await env.service.close(); }
+});
+
+// S2: the listener is told which model the turn ran on, so a usage scope the turn claims is that model's limit.
+test('the rate-limit listener is given the model of the turn, with the usage scopes the report carries', async () => {
+  const seen: [string | undefined, unknown][] = [];
+  const scopes = { claimed: { usage_scope: '264d05e766ec', utilization: 0.25, resets_at: 1797494400, at_limit: false }, others: {} };
+  const env = setup([{ steps: [{ text: 'fable', rateLimit: { usageScopes: scopes } }] }], { onRateLimit: (info, model) => { seen.push([model, info.usageScopes]); } });
+  try {
+    const r = await step(env, [user('Hi')], { model: 'claude-fable-5-2' });
+    assert.equal(r.msg.stopReason, 'stop');
+    assert.deepEqual(seen, [['claude-fable-5-2', scopes]]);
   } finally { await env.service.close(); }
 });
 

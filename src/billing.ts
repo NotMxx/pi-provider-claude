@@ -47,12 +47,58 @@ const WINDOWS: Record<string, string> = {
  */
 export type WindowInfo = { utilization?: number; resetsAt?: number; status?: string; surpassedThreshold?: number };
 
+/** One usage scope as Claude Code 2.1.348 reports it: `utilization` is the fraction used, `resets_at` is seconds since the epoch. */
+export type ScopeInfo = { utilization?: number; resets_at?: number; at_limit?: boolean };
+/** A scope claimed by the model that made the request, and the other scopes Claude Code knows (an opaque id each). */
+export type UsageScopes = { claimed?: ScopeInfo & { usage_scope?: string }; others?: Record<string, ScopeInfo | undefined> };
+
+/** A scope report, read: the scope id, whether the model of the request claimed it, and what was given (the reset in milliseconds). */
+export type ScopeReport = { scope: string; claimed: boolean; utilization?: number; resetAt?: number; atLimit?: boolean };
+
+/** The ids Claude Code gives a usage scope: opaque, of letters, digits, `_` and `-`. */
+export const SCOPE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** At most this many scopes of one report are read: Claude Code reports a handful, and a report is never trusted for more. */
+export const MOST_SCOPES = 8;
+const num = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * The usage scopes a report carries (`usageScopes`, Claude Code 2.1.348): first the one the request's own model claimed, then
+ * the others, which a request on any other model reports. Only what is well formed is read: an id of letters, digits, `_` and
+ * `-`; `utilization` a number of 0 or more (the fraction used), `resets_at` a time, `at_limit` a boolean. A field that is
+ * not is left out, never an error, and a report that is no object says nothing.
+ */
+export function scopeReports(info: RateLimitInfo): ScopeReport[] {
+  const scopes: unknown = info?.usageScopes;
+  if (!isRecord(scopes)) return [];
+  const read = (scope: string, claimed: boolean, raw: unknown): ScopeReport => {
+    const r = isRecord(raw) ? raw : {};
+    const resetAt = resetTime(r.resets_at);
+    return {
+      scope, claimed, ...(num(r.utilization) ? { utilization: r.utilization } : {}),
+      ...(resetAt !== undefined ? { resetAt } : {}), ...(typeof r.at_limit === 'boolean' ? { atLimit: r.at_limit } : {}),
+    };
+  };
+  const reports: ScopeReport[] = [];
+  const mine = scopes.claimed;
+  if (isRecord(mine) && typeof mine.usage_scope === 'string' && SCOPE_ID.test(mine.usage_scope)) reports.push(read(mine.usage_scope, true, mine));
+  if (isRecord(scopes.others)) {
+    for (const [scope, raw] of Object.entries(scopes.others)) {
+      if (reports.length >= MOST_SCOPES) break;
+      if (SCOPE_ID.test(scope) && !reports.some((r) => r.scope === scope)) reports.push(read(scope, false, raw));
+    }
+  }
+  return reports;
+}
+
 export type RateLimitInfo = {
   status?: string; rateLimitType?: string; resetsAt?: number; isUsingOverage?: boolean; overageInUse?: boolean;
   /** The utilization of the window `rateLimitType` names, when Claude Code reports it at the top level. */
   utilization?: number;
   /** Every plan window Claude Code tracks, by `rateLimitType` name (`five_hour`, `seven_day`, ...). */
   unifiedWindows?: Record<string, WindowInfo | undefined>;
+  /** The limits that belong to a model (Fable's weekly one) and are not in `unifiedWindows`; see `scopeReports`. */
+  usageScopes?: UsageScopes;
 };
 
 /**

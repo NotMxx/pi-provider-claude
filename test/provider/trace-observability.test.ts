@@ -265,6 +265,20 @@ test('4: a rate-limit report records the plan windows and whether the limit is r
   } finally { await env.service.close(); }
 });
 
+test('4: a report with usage scopes records them (id, percent, whether at limit, the model that claimed it), and again only when they changed', async () => {
+  const scope = (utilization: number, atLimit = false) => ({ rateLimit: { usageScopes: { claimed: { usage_scope: '264d05e766ec', utilization, resets_at: 1797494400, at_limit: atLimit }, others: {} } } });
+  const env = setup([{ steps: [{ text: 'a', ...scope(0.25) }, { text: 'b', repeatReport: true, ...scope(0.25) }, { text: 'c', ...scope(1, true) }] }]);
+  try {
+    const messages: Message[] = [];
+    for (const text of ['one', 'two', 'three']) { messages.push(user(text)); messages.push((await step(env, messages, { model: 'claude-fable-5-2' })).msg); }
+    const usage = named(env.trace(), 'usage');
+    assert.equal(usage.length, 2, 'the second turn carried the same report');
+    assert.deepEqual(usage[0].scopes, [{ scope: '264d05e766ec', percent: 25, atLimit: false, resetsAt: 1797494400, models: ['claude-fable-5-2'] }]);
+    assert.deepEqual(usage[1].scopes, [{ scope: '264d05e766ec', percent: 100, atLimit: true, resetsAt: 1797494400, models: ['claude-fable-5-2'] }]);
+    assert.equal(usage[1].limitReached, false, 'a spent scope is not the plan limit');
+  } finally { await env.service.close(); }
+});
+
 test('4: a window with no figure is recorded without a percent, never an invented one', async () => {
   const env = setup([{ steps: [{ limit: { rateLimitType: 'five_hour' } }] }]);
   try {

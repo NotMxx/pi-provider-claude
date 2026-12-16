@@ -76,7 +76,7 @@ export function toUsage(u: ResultUsage): Usage {
  * a conversation's process does; on, it is left for the conversations that keep Claude Code's context. `onRateLimit` is
  * given every rate-limit report of a run (the plan's usage windows; see usage.ts).
  */
-export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false, onRateLimit?: (info: RateLimitInfo) => void): RunClaude {
+export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, claudeCodeContext: () => boolean = () => false, onRateLimit?: (info: RateLimitInfo, model?: string) => void): RunClaude {
   return async (run) => {
     let file: string;
     try {
@@ -122,7 +122,7 @@ export function claudeRunner(paths: DataPaths, binary: () => Promise<string>, cl
           try { e = JSON.parse(line); } catch { return; }
           events.push(e);
           if (e?.type === 'rate_limit_event') {
-            try { onRateLimit?.(e.rate_limit_info ?? {}); } catch { /* a listener never breaks a run */ }
+            try { onRateLimit?.(e.rate_limit_info ?? {}, run.model); } catch { /* a listener never breaks a run */ }
           }
           if (e?.type === 'rate_limit_event' && !billed && run.onBilled && billedToExtraUsage(e.rate_limit_info ?? {})) {
             billed = true;

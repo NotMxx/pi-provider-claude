@@ -97,7 +97,7 @@ export interface ServiceOptions {
   /** How the owner is warned about, and asked to accept, a turn billed to Extra Usage (see `ExtraUsageHooks`). */
   extraUsage?: ExtraUsageHooks;
   /** Given every rate-limit report Claude Code sends during a turn (the plan's usage windows; see usage.ts). */
-  onRateLimit?: (info: RateLimitInfo) => void;
+  onRateLimit?: (info: RateLimitInfo, model?: string) => void;
   /** The price lookup of the API-equivalent cost (default `apiListRates`, pi-ai's catalog); tests replace it. */
   rates?: RatesLookup;
   /** Told why, each time a turn with the API-equivalent cost on could not be priced because the catalog could not be read. */
@@ -834,7 +834,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const noteUsage = (info: RateLimitInfo) => {
       if (tr === noTrace) return;
       try {
-        const windows = reportedUsage(info);
+        const windows = reportedUsage(info, model.id);
         const key = JSON.stringify(windows);
         if (usageSeen.get(session) === key) return;
         usageSeen.delete(session);
@@ -845,7 +845,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     };
     const billing = async (info: RateLimitInfo) => {
       // A listener (the usage tracker) never skips the Extra Usage guard below or fails the turn, as in web/run.ts.
-      try { options.onRateLimit?.(info); } catch { /* observation only */ }
+      try { options.onRateLimit?.(info, model.id); } catch { /* observation only */ }
       noteUsage(info);
       proc.overage = billedToExtraUsage(info);
       if (proc.overage) await guard(info);
