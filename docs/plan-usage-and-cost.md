@@ -38,6 +38,8 @@ Anthropic can bill a request to Extra Usage (usage credits) instead of your plan
 
 The web tools follow the same mode, and share the session's answer: a no to one stops the other's later requests too.
 
+Fast mode is always off. Claude Code says it draws from usage credits, not from your plan, so the extension starts every Claude Code process with `CLAUDE_CODE_DISABLE_FAST_MODE=1`, turns and web tools alike.
+
 A request Anthropic refuses as "out of extra usage" without a plan limit having been reached was classified as Extra Usage. The error says so; the wording of the system prompt can cause it, and turning Claude Code context on in `/claude-settings` may help. A reached plan limit ends the turn with its window and when it resets.
 
 ## API-equivalent cost
