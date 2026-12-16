@@ -4,7 +4,7 @@
 // the service against the fake `claude`.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after } from 'node:test';
@@ -69,6 +69,12 @@ function leftovers(env: Env) {
   utimesSync(stale, old, old);
   return { run, record: join(projects, `${id}.jsonl`), expired, stale };
 }
+/** Every file under `dir`, recursively. */
+function files(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((d) => d.isDirectory() ? [join(dir, d.name), ...files(join(dir, d.name))] : [join(dir, d.name)]);
+}
+const isLeftover = (left: ReturnType<typeof leftovers>, f: string) => [left.run, left.record, ...left.expired, left.stale].some((l) => f === l || f.startsWith(`${l}/`)) || f.endsWith('script.json');
 const remaining = (left: ReturnType<typeof leftovers>) => [left.run, left.record, ...left.expired, left.stale].filter((f) => existsSync(f));
 
 test('1: the first request is written before the scans of the first turn run, and they still run', async () => {
@@ -77,11 +83,15 @@ test('1: the first request is written before the scans of the first turn run, an
   try {
     const s = stream(env, [user('Hello')]);
     let leftAtStart: string[] | undefined;
-    for await (const e of s) if (e.type === 'start') leftAtStart = remaining(left);
+    let liveAtStart: string[] = [];
+    for await (const e of s) if (e.type === 'start') { leftAtStart = remaining(left); liveAtStart = files(env.paths.data).filter((f) => !isLeftover(left, f)); }
     assert.equal((await s.result()).stopReason, 'stop');
     // `start` is pushed right after the request is written to Claude Code: nothing has been swept yet.
     assert.deepEqual(leftAtStart, [left.run, left.record, ...left.expired, left.stale], 'the request was written first');
     await until(() => remaining(left).length === 0, 'the leftovers of a dead pi, the expired notes and transcripts and the stale record are removed');
+    // The sweep now runs beside a live Claude Code process: what this pi and that process had written stays.
+    assert.ok(liveAtStart.some((f) => f.startsWith(join(env.paths.runDir, String(process.pid)))), 'this pi has its own run folder entry');
+    assert.deepEqual(liveAtStart.filter((f) => !existsSync(f)), [], 'nothing of the live process was swept');
   } finally { await env.service.close(); }
 });
 
