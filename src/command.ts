@@ -12,6 +12,7 @@ import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
 import { markLoggedOut } from './provider/context.ts';
 import { formatTraceSummary, summarizeTrace } from './trace-summary.ts';
 import { TRACE_ENV, traceFileName } from './trace.ts';
+import { USAGE_FILE } from './usage.ts';
 import { CONTEXT_WINDOWS, EXTRA_USAGE_MODES, IDLE_COMPACTIONS, readClaudeSettings, writeClaudeSettings, type ClaudeSettings, type ContextWindow, type ExtraUsageMode, type IdleCompaction } from './settings.ts';
 
 export interface Owner {
@@ -226,6 +227,8 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   await rm(paths.traceDir, { recursive: true, force: true });
   // And the error output of a Claude Code process that exited mid-turn: it can quote the conversation.
   await rm(join(paths.data, 'claude-stderr.log'), { force: true });
+  // And the plan usage shared by the sessions: it is this account's, not the next one's.
+  await rm(join(paths.data, USAGE_FILE), { force: true });
   out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
   return 0;
 }

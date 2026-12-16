@@ -11,7 +11,7 @@ import { Type } from 'typebox';
 import { signInState } from './account.ts';
 import { assertNotBlocked, declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
 import { homedir } from 'node:os';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DownloadDeclined, ensureBinary as nodeEnsureBinary, installedBinary, newerVersion, PinReplaced, PINNED, previousBinary } from './binary.ts';
 import { COMMANDS, runCommand, type CommandName, type Owner } from './command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, PROVIDER_ID, type DataPaths } from './env.ts';
@@ -23,7 +23,7 @@ import { missingPiApis, piTooOldMessage, runningPiVersion } from './pi-check.ts'
 import { openClaudeService, type ClaudeService } from './provider/provider.ts';
 import { CONTEXT_WINDOW_TOKENS, readClaudeSettings, type ContextWindow } from './settings.ts';
 import { openTrace, type Trace } from './trace.ts';
-import { UsageTracker, USAGE_SOURCE_EVENT, usageSource } from './usage.ts';
+import { UsageTracker, USAGE_FILE, USAGE_SOURCE_EVENT, usageSource } from './usage.ts';
 import { formatResults } from './web/prompts.ts';
 import { forModel } from './web/errors.ts';
 import { ClaudeRunError, claudeRunner } from './web/run.ts';
@@ -185,7 +185,7 @@ export function createExtension(options: ExtensionOptions = {}) {
     };
 
     // The plan usage Claude Code reports with turns and web calls, offered to harnesses that show it (src/usage.ts).
-    const planUsage = new UsageTracker();
+    const planUsage = new UsageTracker(join(paths.data, USAGE_FILE));
     const source = usageSource(planUsage);
     let announced = 0;
     // pi's event bus does not replay, and a harness may load after this extension: the source is announced at load, at every

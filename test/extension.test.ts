@@ -917,6 +917,8 @@ function assertPanelShape(usage: any) {
   }
 }
 const windowsOf = (usage: any) => usage.limits[0].windows;
+/** What the source answers with while it knows nothing: not `undefined`, which Gentle Shell shows as "fetch failed". */
+const PENDING_USAGE = (now: number) => ({ provider: PROVIDER_ID, plan: 'usage arrives with the first response', fetchedAt: now, limits: [] });
 
 test('S1: loading registers the claude-subscription usage source on pi.events, and a session start registers it again', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
@@ -927,7 +929,9 @@ test('S1: loading registers the claude-subscription usage source on pi.events, a
   assert.equal(source.schema, 'gentle-pi.usage-source/v1');
   assert.equal(source.provider, PROVIDER_ID);
   assert.equal(source.pendingNote, 'usage arrives with the first response');
-  assert.equal(await source.fetch(undefined, fetch, BEFORE_RESET), undefined, 'nothing is reported before the first response');
+  const pending = await source.fetch(undefined, fetch, BEFORE_RESET);
+  assert.deepEqual(pending, PENDING_USAGE(BEFORE_RESET), 'a fresh session answers with the pending note, not with nothing (Gentle Shell shows "fetch failed" for nothing)');
+  assertPanelShape(pending);
   // pi's event bus does not replay: a Gentle Shell that subscribed after this extension loaded gets it at session start.
   await pi.emit('session_start', { reason: 'startup' });
   assert.equal(sources(pi).length, 2);
@@ -991,12 +995,12 @@ test('S1: a web call alone gives usage before any conversation turn', async () =
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   installWeb(paths, 'usage');
   const pi = load(paths);
-  assert.equal(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET), undefined);
+  assert.deepEqual(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET), PENDING_USAGE(BEFORE_RESET));
   await pi.callTool('claude_web_fetch', { url: 'https://example.com/a' });
   assert.deepEqual(windowsOf(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET)).map((w: any) => w.usedPercent), [50]);
 });
 
-test('S1: a reached plan limit with no percent reported shows the window at 100 and the limit reached, not an invented figure', async () => {
+test('S3: a reached plan limit with no percent reported is the limit reached with no window and no figure, and the plan says which', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ limit: { rateLimitType: 'five_hour', resetsAt: RESET_5H } }] }]);
   const pi = load(paths);
@@ -1004,16 +1008,18 @@ test('S1: a reached plan limit with no percent reported shows the window at 100 
   assert.match(r.msg.errorMessage!, /^Claude subscription usage limit reached \(5-hour window\)/, 'the turn still ends as before');
   const usage = await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET);
   assertPanelShape(usage);
-  assert.deepEqual(usage.limits, [{ name: 'claude', limitReached: true, windows: [{ label: '5h', usedPercent: 100, windowSeconds: 18_000, resetAt: RESET_5H * 1000 }] }]);
+  assert.deepEqual(usage.limits, [{ name: 'claude', limitReached: true, windows: [] }]);
+  assert.equal(usage.plan, '5h limit reached');
+  assert.ok(!JSON.stringify(usage).includes('100'), 'no percent is invented');
   await pi.emit('session_shutdown');
 });
 
-test('S1: a report with no utilization for a window that is not rejected gives no percent: the source reports nothing rather than 0', async () => {
+test('S1: a report with no utilization for a window that is not rejected gives no percent: the source reports no limits rather than 0', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: RESET_5H } }] }]);
   const pi = load(paths);
   await turn(pi.providers[0]!, [user('Hi')]);
-  assert.equal(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET), undefined);
+  assert.deepEqual(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET), PENDING_USAGE(BEFORE_RESET));
   await pi.emit('session_shutdown');
 });
 
@@ -1026,8 +1032,43 @@ test('S1: a window whose reset has passed is dropped (its reading is of a window
   const between = await sources(pi)[0].fetch(undefined, fetch, RESET_5H * 1000 + 1);
   assertPanelShape(between);
   assert.deepEqual(windowsOf(between).map((w: any) => w.label), ['week']);
-  assert.equal(await sources(pi)[0].fetch(undefined, fetch, RESET_7D * 1000 + 1), undefined);
+  assert.deepEqual(await sources(pi)[0].fetch(undefined, fetch, RESET_7D * 1000 + 1), PENDING_USAGE(RESET_7D * 1000 + 1), 'with every window ended Gentle Shell is told so, not left with the last reading');
   await pi.emit('session_shutdown');
+});
+
+// Resets far in the future (2100): a session adopts the shared windows by the real clock, which must not outlive them.
+const FAR_5H = 4102444800;
+const FAR_7D = 4102531200;
+test('S3: the plan usage is shared through usage.json: a second session of the same data folder shows the windows before its first turn, and a session start announces it', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: {
+    five_hour: { utilization: 0.31, resetsAt: FAR_5H }, seven_day: { utilization: 0.43, resetsAt: FAR_7D } } } }] }]);
+  const first = load(paths);
+  assert.equal(existsSync(join(paths.data, 'usage.json')), false, 'nothing is written before a report');
+  await turn(first.providers[0]!, [user('Hi')]);
+  assert.equal(existsSync(join(paths.data, 'usage.json')), true);
+  const second = load(paths);
+  await second.emit('session_start', { reason: 'startup' });
+  const usage = await sources(second)[0].fetch(undefined, fetch, BEFORE_RESET);
+  assertPanelShape(usage);
+  assert.deepEqual(windowsOf(usage).map((w: any) => [w.label, w.usedPercent, w.resetAt]), [['5h', 31, FAR_5H * 1000], ['week', 43, FAR_7D * 1000]]);
+  await second.emit('agent_end');
+  assert.equal(sources(second).length, 2, 'what was read from the file is not announced as new usage at the end of a turn');
+  await first.emit('session_shutdown');
+  // A file that is not ours is ignored: the session starts as if fresh.
+  writeFileSync(join(paths.data, 'usage.json'), 'garbage');
+  assert.deepEqual(await sources(load(paths))[0].fetch(undefined, fetch, BEFORE_RESET), PENDING_USAGE(BEFORE_RESET));
+});
+
+test('S3: a session sees what another session of the data folder reported since it loaded, when Gentle Shell fetches', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: { five_hour: { utilization: 0.31, resetsAt: FAR_5H } } } }] }]);
+  const reader = load(paths);
+  assert.deepEqual(await sources(reader)[0].fetch(undefined, fetch, BEFORE_RESET), PENDING_USAGE(BEFORE_RESET));
+  const writer = load(paths);
+  await turn(writer.providers[0]!, [user('Hi')]);
+  assert.deepEqual(windowsOf(await sources(reader)[0].fetch(undefined, fetch, BEFORE_RESET)).map((w: any) => [w.label, w.usedPercent]), [['5h', 31]]);
+  await writer.emit('session_shutdown');
 });
 
 test('PRESERVE: a turn\'s answer and the billing guard are unchanged by the usage source', async () => {
