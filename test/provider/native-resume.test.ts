@@ -23,7 +23,7 @@ after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true })
 
 const settings = (): ClaudeSettings => ({ claudeCodeContext: false, extraUsage: 'strict', webTools: true, contextWindow: '400k', trace: true });
 
-function setup(script: unknown[], options: { idleMs?: number; maxProcesses?: number } = {}) {
+function setup(script: unknown[], options: { idleMs?: number; maxProcesses?: number; maxReminderChars?: number } = {}) {
   const current = settings();
   const root = mkdtempSync(join(tmpdir(), 'ppc-native-'));
   roots.push(root);
@@ -617,5 +617,206 @@ test('(side turn) Claude Code\'s own idle compaction is turned off on its comman
     assert.equal(flag(args, '--settings'), '{"idleCompaction":false}', 'the flag settings are read whatever the setting sources are');
     assert.equal(flag(args, '--setting-sources'), '');
     assert.equal(existsSync(join(env.paths.configDir, 'settings.json')), false, 'no settings.json is written in the config folder');
+  } finally { await env.service.close(); }
+});
+
+// The system prompt of a native resume (odd/tasks/system-prompt-reuse.md, S2-S5): the process a resume starts has the prompt
+// the process before it started with, and the system messages pi added since reach the model as the warm path's reminder, so
+// the prompt cache is read instead of written again.
+const sys = (content: string, sections?: Record<string, string | null>): Message =>
+  ({ role: 'system', content, ...(sections ? { sections } : {}), timestamp: Date.now() });
+const reminder = (text: string) => ({ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` });
+const prompts = (env: Env) => env.log().filter((l) => l.kind === 'initialize').map((l) => l.system);
+const lastDecision = (env: Env) => decisions(env).at(-1);
+
+/** One process's two turns, the second with a system message `Be brief.` added (the warm process was told it), then pi restarts and `later` follows. */
+async function resumeAfterReminder(env: Env, ...later: Message[]) {
+  const messages: Message[] = [user('one')];
+  messages.push(await step(env, messages), sys('Be brief.'), user('two'));
+  messages.push(await step(env, messages), ...later, user('three'));
+  await restart(env);
+  return messages;
+}
+
+test('(S2) the saved index keeps, per answer, how many system messages the process started with and has been told, with a digest and no text', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const messages: Message[] = [user('one')];
+    messages.push(await step(env, messages), sys('Be brief.'), user('two'));
+    messages.push(await step(env, messages));
+    await restart(env);
+    const raw = readFileSync(indexPath(env), 'utf8');
+    const marks = JSON.parse(raw).marks;
+    assert.deepEqual(marks.map((m: any) => [m.system.spawn, m.system.told]), [[1, 1], [1, 2]]);
+    for (const m of marks) assert.match(m.system.prefix, /^[0-9a-f]{64}$/);
+    assert.notEqual(marks[0].system.prefix, marks[1].system.prefix, 'the digest follows the system messages told');
+    for (const text of ['You are pi.', 'Be brief.']) assert.ok(!raw.includes(text), `the saved index holds no system prompt text (${text})`);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) a native resume starts with the prompt the previous process had and sends the later system messages as the reminder, so the cache is read', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const messages = await resumeAfterReminder(env, sys('Use metric units.'));
+    const reply = await step(env, messages);
+    assert.deepEqual(reply.content, [{ type: 'text', text: 'three' }]);
+    assert.deepEqual(prompts(env), ['You are pi.', 'You are pi.'], 'the resumed process has the first process\'s prompt, not the folded current one');
+    const [, resumed] = spawns(env);
+    assert.equal(flag(resumed.args, '--resume-session-at') !== undefined, true);
+    assert.deepEqual(live(env, resumed.pid), [[reminder('Use metric units.'), { type: 'text', text: 'three' }]], 'only the system messages it was not told yet');
+    const [, previous, next] = requests(env);
+    assert.deepEqual(next.slice(0, previous.length), previous, 'the request starts with the previous one');
+    const last = lastDecision(env);
+    assert.deepEqual([last.resume, last.system, last.systemMiss], ['native', 'kept', undefined]);
+    assert.equal(last.reminderChars, reminder('Use metric units.').text.length);
+
+    // It is told them: the warm process goes on with no reminder, and a later one resumed again keeps the first prompt and sends only what is new.
+    messages.push(reply, sys('Be formal.'), user('four'));
+    await restart(env);
+    await step(env, messages);
+    assert.deepEqual(prompts(env), ['You are pi.', 'You are pi.', 'You are pi.']);
+    assert.deepEqual(live(env, spawns(env)[2].pid), [[reminder('Be formal.'), { type: 'text', text: 'four' }]]);
+    assert.equal(lastDecision(env).system, 'kept');
+    const printed: string[] = [];
+    assert.equal(await runCommand('claude-trace', '', owner(printed), env.paths, {}, 's1'), 0);
+    assert.match(printed.join('\n'), /native resume, system prompt kept/);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) the reminder of a resume that has nothing later to say is empty, and the prompt is the same either way', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const messages = await resumeAfterReminder(env);
+    await step(env, messages);
+    assert.deepEqual(prompts(env), ['You are pi.', 'You are pi.']);
+    assert.deepEqual(live(env, spawns(env)[1].pid), [[{ type: 'text', text: 'three' }]]);
+    assert.deepEqual([lastDecision(env).resume, lastDecision(env).system], ['native', 'kept']);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) system messages that are not the first ones the process was told (one edited) start the process with the current prompt, and say why', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const messages = await resumeAfterReminder(env, sys('Use metric units.'));
+    const edited = messages.map((m) => m.role === 'system' && (m as any).content === 'Be brief.' ? sys('Be terse.') : m);
+    const reply = await step(env, edited);
+    assert.deepEqual(reply.content, [{ type: 'text', text: 'three' }]);
+    assert.deepEqual(prompts(env), ['You are pi.', 'You are pi.\n\nBe terse.\n\nUse metric units.']);
+    assert.deepEqual(live(env, spawns(env)[1].pid), [[{ type: 'text', text: 'three' }]], 'no reminder: the prompt has it all');
+    const last = lastDecision(env);
+    assert.deepEqual([last.resume, last.system, last.systemMiss, last.reminderChars], ['native', 'current', 'messages-differ', undefined]);
+    const printed: string[] = [];
+    assert.equal(await runCommand('claude-trace', '', owner(printed), env.paths, {}, 's1'), 0);
+    assert.match(printed.join('\n'), /native resume, system prompt current: messages-differ/);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) a changed leading prompt is not the one the process had: current prompt', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const messages = await resumeAfterReminder(env);
+    await step(env, messages, { system: 'You are pi, now terser.' });
+    assert.deepEqual(prompts(env).at(-1), 'You are pi, now terser.\n\nBe brief.');
+    assert.deepEqual([lastDecision(env).resume, lastDecision(env).system, lastDecision(env).systemMiss], ['native', 'current', 'messages-differ']);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) a reminder past the cap (the larger of maxReminderChars and the conversation) starts the process with the current prompt', async () => {
+  const env = setup([{ steps: A_TURNS }], { maxReminderChars: 60 });
+  try {
+    const long = 'Use metric units. '.repeat(100);
+    const messages = await resumeAfterReminder(env, sys(long));
+    await step(env, messages);
+    assert.deepEqual(prompts(env), ['You are pi.', `You are pi.\n\nBe brief.\n\n${long}`]);
+    assert.deepEqual(live(env, spawns(env)[1].pid), [[{ type: 'text', text: 'three' }]]);
+    const last = lastDecision(env);
+    assert.deepEqual([last.resume, last.system, last.systemMiss], ['native', 'current', 'reminder-cap']);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) the cap counts the reminders the process before it was told too: the first process\'s reminders and a new one together past it start a new baseline', async () => {
+  const [spanish, brief, metric] = ['Answer in Spanish. ', 'Be brief. ', 'Use metric units. '].map((t) => t.repeat(Math.ceil(500 / t.length)).slice(0, 500));
+  const env = setup([{ steps: A_TURNS }], { maxReminderChars: 60 });
+  try {
+    const messages: Message[] = [user('o'.repeat(1_000))];
+    messages.push(await step(env, messages), sys(spanish), user('two'));
+    messages.push(await step(env, messages), sys(brief), user('three'));
+    messages.push(await step(env, messages), sys(metric), user('four'));
+    await restart(env);
+    await step(env, messages);
+    assert.deepEqual(prompts(env), ['You are pi.', `You are pi.\n\n${spanish}\n\n${brief}\n\n${metric}`]);
+    assert.equal(lastDecision(env).systemMiss, 'reminder-cap');
+  } finally { await env.service.close(); }
+});
+
+test('(S3) a record saved before the system counts existed resumes natively with the current prompt', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const messages = await resumeAfterReminder(env, sys('Use metric units.'));
+    rewriteIndex(env, (saved) => { for (const m of saved.marks) delete m.system; });
+    const reply = await step(env, messages);
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    assert.deepEqual(prompts(env), ['You are pi.', 'You are pi.\n\nBe brief.\n\nUse metric units.']);
+    assert.deepEqual(live(env, spawns(env)[1].pid), [[{ type: 'text', text: 'three' }]]);
+    const last = lastDecision(env);
+    assert.deepEqual([last.resume, last.system, last.systemMiss], ['native', 'current', 'not-recorded']);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) a malformed system record is read as none', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const messages = await resumeAfterReminder(env, sys('Use metric units.'));
+    rewriteIndex(env, (saved) => { for (const m of saved.marks) m.system = { spawn: 'one', told: -1, prefix: 3 }; });
+    const reply = await step(env, messages);
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    assert.deepEqual([lastDecision(env).resume, lastDecision(env).system, lastDecision(env).systemMiss], ['native', 'current', 'not-recorded']);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) a reminder with only tool results to go with waits for the next user input of the resumed process', async () => {
+  const call = { name: 'read_note', args: { name: 'a' } };
+  const env = setup([{ steps: [{ toolCalls: [call] }, { text: 'Mango.' }, { text: 'Bye.' }] }]);
+  try {
+    const messages: Message[] = [user('Fruit?')];
+    const asked = await step(env, messages);
+    messages.push(asked, result('toolu_fake_1_0', 'read_note', 'mango'), sys('Be brief.'));
+    await restart(env);
+    messages.push(await step(env, messages), user('Thanks'));
+    const resumed = spawns(env)[1];
+    assert.deepEqual(prompts(env), ['You are pi.', 'You are pi.'], 'the resumed process has the prompt the first one had');
+    assert.deepEqual(live(env, resumed.pid), [[{ type: 'tool_result', tool_use_id: 'toolu_fake_1_0', content: [{ type: 'text', text: 'mango' }] }]]);
+    assert.deepEqual([lastDecision(env).resume, lastDecision(env).system], ['native', 'kept']);
+    await step(env, messages);
+    assert.equal(spawns(env).length, 2, 'the same warm process goes on');
+    assert.deepEqual(live(env, resumed.pid).at(-1), [reminder('Be brief.'), { type: 'text', text: 'Thanks' }]);
+  } finally { await env.service.close(); }
+});
+
+test('(S3) with tool results and a user message, the reminder goes after the results and before the message', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Brief.' }] }]);
+  try {
+    const messages: Message[] = [user('Go')];
+    const asked = await step(env, messages);
+    messages.push(asked, result('toolu_fake_1_0', 'read_note', 'A'), sys('Be brief.'), user('Also: thanks.'));
+    await restart(env);
+    await step(env, messages);
+    assert.deepEqual(prompts(env), ['You are pi.', 'You are pi.']);
+    assert.deepEqual(live(env, spawns(env)[1].pid), [[
+      { type: 'tool_result', tool_use_id: 'toolu_fake_1_0', content: [{ type: 'text', text: 'A' }] }, reminder('Be brief.'), { type: 'text', text: 'Also: thanks.' }]]);
+  } finally { await env.service.close(); }
+});
+
+test('(S4) a rebuilt process is unchanged: the current prompt, no reminder, and the trace says current without a reason', async () => {
+  const env = setup([{ steps: A_TURNS }]);
+  try {
+    const messages = await resumeAfterReminder(env, sys('Use metric units.'));
+    const edited = [user('HELLO, edited'), ...messages.slice(1)];
+    await step(env, edited);
+    assert.deepEqual(prompts(env), ['You are pi.', 'You are pi.\n\nBe brief.\n\nUse metric units.']);
+    assert.deepEqual(live(env, spawns(env)[1].pid), [[{ type: 'text', text: 'three' }]]);
+    const last = lastDecision(env);
+    assert.deepEqual([last.resume, last.nativeMiss, last.system, last.systemMiss], ['rebuilt', 'history-mismatch', 'current', undefined]);
+    assert.deepEqual([decisions(env)[0].resume, decisions(env)[0].system, decisions(env)[0].systemMiss], ['rebuilt', 'current', undefined]);
   } finally { await env.service.close(); }
 });

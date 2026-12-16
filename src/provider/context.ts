@@ -152,8 +152,18 @@ export function pruneContext(dir: string, now = Date.now()) {
 // it, as a digest, and the `uuid` of the answer's last entry (an answer of several blocks is several entries, and the cut
 // must be at the last one). It lives as long as the context notes do (`CONTEXT_TTL_MS`); one that expired is not used.
 
-/** Where pi's conversation stood after one of the process's answers, and the answer's last transcript entry. */
-export type Mark = { messages: number; prefix: string; uuid: string; calls: string[] };
+/**
+ * The system messages (pi's, counted in order) a process had at an answer: `spawn`, how many its system prompt was made
+ * from when it started, `told`, how many it had been given by then (those and the ones sent as reminders), and `prefix`,
+ * the digest of the `told` messages' keys. Counts and a digest, never text: a later resume checks with them that they are
+ * still the conversation's first ones.
+ */
+export type SystemMarks = { spawn: number; told: number; prefix: string };
+/**
+ * Where pi's conversation stood after one of the process's answers, and the answer's last transcript entry; `system` is
+ * missing in a record saved before it was kept (it is read as absent when it is not what this code writes).
+ */
+export type Mark = { messages: number; prefix: string; uuid: string; calls: string[]; system?: unknown };
 /**
  * What is saved of a process's transcript: its session and the folder Claude Code recorded it in, the model and whether
  * thinking was on (the answers' signatures and the cache belong to them), whether Claude Code's context was on (the
@@ -171,8 +181,30 @@ const isMark = (m: any): m is Mark => typeof m === 'object' && m !== null && Num
   && typeof m.uuid === 'string' && m.uuid.length > 0 && Array.isArray(m.calls) && m.calls.every((c: unknown) => typeof c === 'string');
 const baseOf = (dir: string, key: string) => join(dir, createHash('sha256').update(key).digest('hex').slice(0, 32));
 
-/** The mark of an answer: pi's conversation `fingerprints` up to and including it, its last entry's `uuid` and the tool calls (ids) it made. */
-export const markOf = (fingerprints: string[], uuid: string, calls: string[]): Mark => ({ messages: fingerprints.length, prefix: digest(fingerprints), uuid, calls });
+/**
+ * The mark of an answer: pi's conversation `fingerprints` up to and including it, its last entry's `uuid` and the tool calls
+ * (ids) it made, with the process's system messages: `spawn` of them made its prompt and `told` (the keys `told`) it has been given.
+ */
+export const markOf = (fingerprints: string[], uuid: string, calls: string[], spawn?: number, told?: string[]): Mark => ({
+  messages: fingerprints.length, prefix: digest(fingerprints), uuid, calls,
+  ...(spawn !== undefined && told ? { system: { spawn, told: told.length, prefix: digest(told) } satisfies SystemMarks } : {}),
+});
+
+/** Why a native resume cannot start with the previous process's system prompt. */
+export type SystemMiss = 'not-recorded' | 'messages-differ';
+
+/**
+ * The system messages the process of `mark` had, when they are still the first ones of the conversation whose system message
+ * keys are `keys`; otherwise why not: the mark holds no counts (a record saved before they were kept, or one that is not what
+ * this code writes), or the first `told` system messages are not the ones it was told (an edit, another leading prompt, fewer).
+ */
+export function keptSystem(mark: Mark, keys: string[]): { spawn: number; told: number } | { miss: SystemMiss } {
+  const s = mark.system as Partial<SystemMarks> | null | undefined;
+  if (typeof s !== 'object' || s === null || !Number.isInteger(s.spawn) || !Number.isInteger(s.told) || typeof s.prefix !== 'string'
+    || s.spawn! < 0 || s.told! < s.spawn!) return { miss: 'not-recorded' };
+  if (s.told! > keys.length || digest(keys.slice(0, s.told)) !== s.prefix) return { miss: 'messages-differ' };
+  return { spawn: s.spawn!, told: s.told! };
+}
 
 /**
  * Keeps the transcript `text` of the process `saved.session` for `key`, with the marks whose entry it holds (one Claude
