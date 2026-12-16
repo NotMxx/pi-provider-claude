@@ -136,7 +136,7 @@ Other projects serve a Claude subscription to pi. They differ in how, and the ri
 
 Choose this project when you want a pinned, hash-checked Claude Code binary with a sign-in kept apart from `~/.claude`, a warm process that resumes Claude Code's own transcript to keep reading the cache, and the plan usage, Extra Usage brake and trace described above. Choose another when you need macOS or Windows to be stable today, want to use the Claude Code you already installed, or do not want a download of Claude Code at all. The list is not complete: the [pi package gallery](https://pi.dev/packages) has more.
 
-Benchmark: TODO (maintainer): the link to the offline benchmark against these projects goes here. Nothing is claimed until it is published.
+An [offline benchmark](bench/README.md) runs four of these projects, this one included, through the same conversation in a real pi ([results of 2026-12-16](bench/results/2026-12-16.md)). It counts request sizes, how much of each request repeats the one before, process starts and added delay, not dollars or real cache hits. In short: this extension repeats 97% of the earlier request after pi restarts (95% in a long conversation) and answers a follow-up from a warm process. It also sends the largest first request of its group, because its two web tools are on by default, and takes about 0.1 seconds longer after a tool call, which matches the time it waits for Claude Code's billing report.
 
 ## Documentation
 
