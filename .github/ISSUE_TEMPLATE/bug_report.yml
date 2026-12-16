@@ -1,0 +1,87 @@
+name: Bug report
+description: Something does not work as the documentation says
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste credentials, the sign-in file (`.credentials.json` in the extension's data folder), tokens or codes, or a full conversation.** Anything you paste here is public. Remove what you do not want public.
+
+        Security problems do not belong here: use "Report a security vulnerability" on the issue chooser.
+  - type: input
+    id: extension-version
+    attributes:
+      label: pi-provider-claude version
+      description: The npm version, or the git commit if you installed from git.
+    validations:
+      required: true
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Where you run it
+      options:
+        - pi
+        - Gentle Shell
+    validations:
+      required: true
+  - type: input
+    id: harness-version
+    attributes:
+      label: pi or Gentle Shell version
+      description: The output of `pi --version`, or the Gentle Shell version.
+    validations:
+      required: true
+  - type: input
+    id: claude-code-version
+    attributes:
+      label: Claude Code version
+      description: The first line of `/claude-status`.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux x64
+        - Linux arm64
+        - macOS (experimental)
+        - Windows (experimental)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: node-version
+    attributes:
+      label: Node.js version
+      description: The output of `node --version`.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The exact error text, if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: The output of `/claude-status`, or the `/claude-trace` summary when Trace was on. The trace holds metadata only, but look at what you paste before you send it.
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Before you send
+      options:
+        - label: I did not paste credentials, the sign-in file, tokens or a full conversation.
+          required: true
