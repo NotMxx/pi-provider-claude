@@ -318,8 +318,18 @@ test('the web tools say what they use and take a query, or a URL and an optional
   const search = pi.tools.get('claude_web_search');
   const fetch = pi.tools.get('claude_web_fetch');
   assert.match(search.description, /Claude Code's WebSearch/);
-  assert.match(search.description, /Claude subscription/);
+  assert.match(search.description, /one Haiku turn on your Claude plan per call/);
+  assert.match(search.description, /up to 8 results/i);
+  assert.match(search.description, /claude_web_fetch/, 'a result is read with the fetch tool');
   assert.match(fetch.description, /Claude Code's WebFetch/);
+  assert.match(fetch.description, /one Haiku turn on your Claude plan per call/);
+  assert.match(fetch.description, /untrusted/, 'a page is data, not instructions');
+  assert.match(fetch.description, /24 KB.*narrower question/, 'the model knows the answer is cut, and what to do');
+  assert.match(fetch.description, /without a question|no question|omit/i, 'the model knows the question is optional');
+  for (const tool of [search, fetch]) assert.match(tool.promptSnippet, /Claude Code/);
+  // Both descriptions and both snippets go in every request: 586 bytes before, kept under 500.
+  const sent = [search, fetch].reduce((n, tool) => n + Buffer.byteLength(tool.description) + Buffer.byteLength(tool.promptSnippet), 0);
+  assert.ok(sent <= 500, `descriptions and snippets are ${sent} bytes`);
   assert.deepEqual(search.parameters.required, ['query']);
   assert.deepEqual(Object.keys(fetch.parameters.properties).sort(), ['question', 'url']);
   assert.deepEqual(fetch.parameters.required, ['url']);
@@ -354,6 +364,90 @@ test('claude_web_fetch answers the page text from WebFetch', async () => {
   const out = await load(paths).callTool('claude_web_fetch', { url: 'https://example.com/a' });
   assert.deepEqual(out.content, [{ type: 'text', text: 'the page text' }]);
   assert.equal(out.usage.totalTokens, 132);
+});
+
+/**
+ * A web stand-in whose run uses its allowed tool and answers exactly the text in `answer.json` (its copy sits in its own
+ * folder, so a test sets the answer), as Claude Code does with a long page or a long list of results.
+ */
+function installAnswer(paths: DataPaths, answer: string) {
+  const dir = scratch('ppc-ext-answer-');
+  writeFileSync(join(dir, 'answer.json'), JSON.stringify(answer));
+  writeFileSync(join(dir, 'claude.mjs'), [
+    "import { readFileSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    "process.stdin.resume().on('data', () => {}).on('end', () => {",
+    "  const argv = process.argv.slice(2);",
+    "  const tool = argv[argv.indexOf('--tools') + 1];",
+    "  const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+    "  out({ type: 'assistant', message: { content: [{ type: 'server_tool_use', name: tool, input: {} }] } });",
+    "  out({ type: 'result', is_error: false, result: JSON.parse(readFileSync(join(import.meta.dirname, 'answer.json'), 'utf8')), usage: { input_tokens: 1, output_tokens: 1 } });",
+    '});',
+  ].join('\n'));
+  mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
+  writeFileSync(binaryPath(paths), `#!/bin/sh\nif [ "$1" = --version ]; then echo "${CLAUDE_CODE_VERSION} (Claude Code)"; exit 0; fi\nexec "${process.execPath}" "${join(dir, 'claude.mjs')}" "$@"\n`, { mode: 0o700 });
+  mkdirSync(paths.configDir, { recursive: true });
+  writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
+}
+
+const FETCH_CAP = 24 * 1024;
+const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+/** What claude_web_fetch gives the model for a page answer. */
+async function fetched(answer: string) {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installAnswer(paths, answer);
+  const out = await load(paths).callTool('claude_web_fetch', { url: 'https://example.com/a', question: 'q' });
+  assert.equal(out.content.length, 1);
+  assert.equal(out.content[0].type, 'text');
+  return out.content[0].text as string;
+}
+
+test('claude_web_fetch cuts a long answer to 24 KB in all, with a marker that says it was cut and how to get the rest', async () => {
+  const text = await fetched('a'.repeat(100_000));
+  assert.equal(bytes(text), FETCH_CAP, 'the answer and its marker fill 24 KB (24576 bytes) exactly');
+  const [, kept, marker] = /^(a+)(\n[\s\S]*)$/.exec(text)!;
+  assert.match(marker, /cut/);
+  assert.match(marker, /narrower question/);
+  assert.ok(kept.length > 24_000 && marker.length < 200, 'the marker is short and the page text is what the cap keeps');
+  assert.equal(marker.startsWith('\n'), true, 'the marker is apart from the page text');
+});
+
+test('claude_web_fetch cuts on a character boundary: no multi-byte character is split at the limit', async () => {
+  const marker = /^a+(\n[\s\S]*)$/.exec(await fetched('a'.repeat(100_000)))![1];
+  const keep = FETCH_CAP - bytes(marker);
+  // A character of 2, 3 and 4 bytes starting at every offset around the cut: the cut backs off to its start.
+  for (const [char, size] of [['é', 2], ['€', 3], ['😀', 4]] as const) {
+    for (let offset = 0; offset < size; offset++) {
+      const before = keep - size + offset; // the character starts `size - offset` bytes before the cut, so the cut falls inside it when offset > 0
+      const text = await fetched(`${'a'.repeat(before)}${char.repeat(200)}`);
+      assert.ok(!text.includes('\uFFFD'), `${char} at ${offset}: no broken character`);
+      assert.ok(bytes(text) <= FETCH_CAP, `${char} at ${offset}: within the limit`);
+      assert.ok(bytes(text) > FETCH_CAP - size, `${char} at ${offset}: only the character that does not fit is dropped`);
+      assert.ok(text.endsWith(marker), `${char} at ${offset}: ends with the marker`);
+      const page = text.slice(0, -marker.length);
+      assert.equal(page, `${'a'.repeat(before)}${char.repeat((bytes(page) - before) / size)}`, `${char} at ${offset}: whole characters of the page`);
+    }
+  }
+});
+
+test('claude_web_fetch leaves an answer within 24 KB as it is, even of multi-byte characters', async () => {
+  const exact = `${'a'.repeat(FETCH_CAP - 3)}€`;
+  assert.equal(bytes(exact), FETCH_CAP);
+  assert.equal(await fetched(exact), exact, 'exactly at the limit');
+  assert.equal(await fetched('the page says hi'), 'the page says hi');
+  const accented = 'ñandú 日本語 😀\n'.repeat(500);
+  assert.ok(bytes(accented) < FETCH_CAP);
+  assert.equal(await fetched(accented), accented);
+});
+
+test('claude_web_search keeps its own cap on the results: at most 8, a snippet of at most 300 characters, and no 24 KB marker', async () => {
+  const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
+  installAnswer(paths, JSON.stringify(Array.from({ length: 12 }, (_, n) => ({ title: `T${n}`, url: `https://example.com/${n}`, snippet: 's'.repeat(2000) }))));
+  const out = await load(paths).callTool('claude_web_search', { query: 'q' });
+  assert.equal(out.details.results.length, 8);
+  assert.ok(out.details.results.every((r: { snippet: string }) => r.snippet === 's'.repeat(300)));
+  assert.equal(out.content[0].text, out.details.results.map((r: { title: string; url: string; snippet: string }, i: number) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.snippet}`).join('\n'));
+  assert.ok(!/cut/.test(out.content[0].text));
 });
 
 test('extra usage, ask (default): a billed web request asks pi\'s UI; a no stops it, and the session\'s later requests and turns stop before Claude Code', async () => {
