@@ -15,7 +15,7 @@ Status: release candidate (1.0.0-rc). Linux is ready for daily use. macOS and Wi
 - Platform: Linux x64 or arm64 (glibc) is stable. macOS and Windows are experimental: see [docs/install.md](docs/install.md#platforms).
 
 `/claude-login` downloads Claude Code once, after you say yes:
-about 153 MB, 300 MB on disk, on x64; 157 MB and 322 MB on arm64.
+about 154 MB, 302 MB on disk, on x64; 158 MB and 324 MB on arm64.
 
 ## Install
 
@@ -80,7 +80,7 @@ Install the pi extension pi-provider-claude for me. Do not change anything until
 - Adds two web tools, `claude_web_search` and `claude_web_fetch`, that use Claude Code's own web search and fetch on the same sign-in. [Web tools](docs/web-tools.md)
 - Summarizes a long conversation left idle shortly before its 1-hour prompt cache expires, without writing the cache again. [Idle compaction](docs/idle-compaction.md)
 - Shows plan usage in `/claude-status`, in pi's footer and in Gentle Shell's usage panel, and asks before a request is billed to Extra Usage. [Plan usage and cost](docs/plan-usage-and-cost.md)
-- Uses a pinned Claude Code release (2.1.348) from the npm registry, checked against a pinned hash.
+- Uses a pinned Claude Code release (2.1.351) from the npm registry, checked against a pinned hash.
 - Keeps your sign-in in a folder of its own, separate from your `~/.claude`. [Where data lives](docs/data-and-privacy.md)
 
 ## Commands
