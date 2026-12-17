@@ -6,7 +6,7 @@ through Claude Code. Everything runs in a real pi against a scripted API on `127
 ```sh
 npm run bench                       # install, measure (5 repeats, short and long), write bench/results/<date>.{md,json}
 BENCH_REPEATS=1 BENCH_SIZES=short BENCH_ONLY=ours npm run bench   # a quick look
-node --test test/bench.test.ts      # the metric calculations
+node --test test/bench.test.ts test/bench/*.test.ts   # the metric calculations, the scenario, the report, the sandbox, the wrapper, pi's RPC client
 npx tsc -p bench                    # typecheck the runner (npm run typecheck covers the test and the metrics)
 ```
 
@@ -40,6 +40,8 @@ by the fourth request). The scripted API is `test/conformance/mock-api.ts`, and 
 
 Bytes were identical in every repeat of every cell in the 2026-12-16 run; the table shows a range if they ever differ.
 Each cell is run 5 times after one warm-up run that is thrown away (the first start of a 300 MB binary reads it from disk).
+A run counts as ok only when the scenario really happened: exactly the four conversation requests above, in that order, and a tool round (the first
+answered with tool calls, the second carrying a `tool_result`). Any other run is a failed run, listed in the report with its reason and left out of every number.
 
 ### What it does not measure
 
@@ -99,7 +101,7 @@ The projects are other people's code. They run with:
   folders, and an environment built from nothing: `PATH`, `HOME`, `TMPDIR`, `LANG`, the pi folders, and the proxy settings below. No `ANTHROPIC_*` variable, no token,
   nothing is inherited from the user's environment. `HTTP(S)_PROXY` points at a closed port and `NO_PROXY` is `127.0.0.1`.
 - **bubblewrap**: the measuring half (`measure.ts`) runs with no network but loopback, a read-only view of the system, `/home`, `/root`, `/tmp`, `/var/tmp` and `/run` replaced by empty
-  folders, and only the folders it needs mounted: this checkout, pi and each project (read-only), a scratch output folder. The real `~/.claude`, `~/.pi`
+  folders, and only the folders it needs mounted: this checkout, pi, each project and the folder of the running `node` (read-only; so a node under a home folder, such as nvm or fnm, starts), a scratch output folder. The real `~/.claude`, `~/.pi`
   and `~/.gentle-shell` do not exist there. The install step, which needs the network, runs before it and with `--ignore-scripts`.
 - Without bubblewrap only this checkout runs; the other projects are reported as not measured, unless you set `BENCH_UNSANDBOXED=1` (scratch `HOME` and a clean
   environment, but nothing stops code from reading an absolute path or opening a socket).
@@ -107,8 +109,8 @@ The projects are other people's code. They run with:
 ## Reproduce and check
 
 Needs Node ≥ 22.19, npm, git, bubblewrap (`bwrap`; Linux) and a network for the install step only. `npm run bench` takes about ten minutes.
-The install folders are removed at the end unless `BENCH_KEEP=1`. `BENCH_REPEATS`, `BENCH_SIZES` (`short,long`), `BENCH_ONLY` (project ids: `ours`, `pi-claude-bridge`, `pi-claude-subscription`, `pi-doppelclaude`,
-`pi-claude-code`) and `BENCH_UNSANDBOXED=1` change the run. The JSON holds, per run and per request, the bytes, the prefix and share, where a prefix ends, the times and
+The install folders are removed at the end unless `BENCH_KEEP=1`. `BENCH_REPEATS` (a positive whole number), `BENCH_SIZES` (`short,long`), `BENCH_ONLY` (project ids: `ours`, `pi-claude-bridge`, `pi-claude-subscription`, `pi-doppelclaude`,
+`pi-claude-code`) and `BENCH_UNSANDBOXED=1` change the run. A repeat count or a size that is not valid stops the run before anything is installed, with one line on stderr and exit code 1. The JSON holds, per run and per request, the bytes, the prefix and share, where a prefix ends, the times and
 the `claude` starts, so the tables can be recomputed: `node bench/report.ts bench/results/<date>.json`. It holds no absolute path (the runner refuses to write one).
 
 | File | What |
@@ -116,9 +118,12 @@ the `claude` starts, so the tables can be recomputed: `node bench/report.ts benc
 | `run.ts` | `npm run bench`: installs, builds the sandbox, runs `measure.ts` and `probe.ts` in it, writes the results |
 | `measure.ts` | runs each cell in a real pi against the scripted API, in the sandbox |
 | `probe.ts` | the one diagnosis of a project that cannot be run through the scripted API |
-| `scenario.ts` | the prompts, the two files and the scripted answers |
+| `options.ts` | `BENCH_REPEATS` and `BENCH_SIZES`, checked before anything is installed |
+| `scenario.ts` | the prompts, the two files, the scripted answers, and the check that a run played the scenario |
+| `sandbox.ts` | the bubblewrap command line |
+| `wrapper.ts` | the `claude` wrapper that logs each start (one `printf` per line) |
 | `projects.ts` | how each project is installed, loaded and set up, per variant |
-| `metrics.ts` | the calculations (`test/bench.test.ts`) |
+| `metrics.ts` | the calculations (`test/bench.test.ts`; the other files have tests in `test/bench/`) |
 | `pi-rpc.ts` | a small client for pi's RPC mode |
 | `report.ts` | JSON to tables |
 

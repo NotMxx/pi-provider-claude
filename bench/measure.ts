@@ -11,7 +11,8 @@ import { CLAUDE_CODE_VERSION } from '../src/env.ts';
 import { byteLength, cacheOrder, countProcesses, isConversation, partBytes, repeatOf, scrubPaths } from './metrics.ts';
 import { PiProcess } from './pi-rpc.ts';
 import { PROJECTS, type Project, type RunDirs, type Variant } from './projects.ts';
-import { files, prompts, replyFor, type Size } from './scenario.ts';
+import { checkScenario, files, prompts, replyFor, type Size } from './scenario.ts';
+import { wrapperScript } from './wrapper.ts';
 
 export interface Plan {
   out: string;
@@ -67,20 +68,6 @@ export interface RunRecord {
 
 const now = () => performance.timeOrigin + performance.now();
 const readText = (file: string): string => { try { return readFileSync(file, 'utf8'); } catch { return ''; } };
-
-function wrapperScript(binary: string, apiUrl: string, log: string): string {
-  // Appends a line per start with the time and the flag names only (never their values), then runs the real binary.
-  return [
-    '#!/bin/sh',
-    `printf '%s\\t' "$(date +%s%N)" >> '${log}'`,
-    `case "$1" in -*) ;; *) printf '%s ' "$1" >> '${log}' ;; esac`,
-    `for a in "$@"; do case "$a" in -*) printf '%s ' "\${a%%=*}" >> '${log}' ;; esac; done`,
-    `printf '\\n' >> '${log}'`,
-    `export ANTHROPIC_BASE_URL='${apiUrl}'`,
-    `exec '${binary}' "$@"`,
-    '',
-  ].join('\n');
-}
 
 /** The environment of every process of a run: scratch folders, a made-up sign-in's config folder, no credential, a sealed network. */
 function confinedEnv(plan: Plan, dirs: RunDirs, extra: Record<string, string>): Record<string, string> {
@@ -175,6 +162,12 @@ async function runOnce(plan: Plan, project: Project, variant: Variant, extension
     record.ok = true;
   } catch (error) {
     record.error = scrubPaths(String((error as Error).message ?? error)).slice(0, 400);
+  }
+
+  // A run counts as ok only when the scenario really happened: the conversation requests in order and a tool round.
+  if (record.ok) {
+    const problem = checkScenario(captured);
+    if (problem) { record.ok = false; record.error = problem; }
   }
 
   // The requests, in arrival order, with what each repeats of the conversation request before it.

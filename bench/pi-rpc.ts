@@ -7,6 +7,8 @@ export class PiProcess {
   readonly events: PiRecord[] = [];
   stderr = '';
   exit: Promise<number | null>;
+  /** Set before the waiters are woken by the exit, so that they (and any waiter registered later) see it. */
+  private exited = false;
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly waiters = new Set<() => void>();
   private pending = '';
@@ -25,19 +27,17 @@ export class PiProcess {
     });
     this.child.stderr.setEncoding('utf8').on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-20_000); });
     this.child.stdin.on('error', () => { /* the process is gone: `exit` says so */ });
-    this.exit = new Promise((resolve) => this.child.on('close', (code) => { resolve(code); for (const wake of [...this.waiters]) wake(); }));
+    this.exit = new Promise((resolve) => this.child.on('close', (code) => { this.exited = true; resolve(code); for (const wake of [...this.waiters]) wake(); }));
   }
 
   /** Resolves with the first record from index `from` on that satisfies `test`, or rejects after `ms` or when pi exits. */
   waitFor(test: (record: PiRecord) => boolean, ms: number, from = 0, what = 'a record'): Promise<PiRecord> {
     return new Promise((resolve, reject) => {
-      let exited = false;
-      void this.exit.then(() => { exited = true; });
       const timer = setTimeout(() => finish(new Error(`timed out after ${ms} ms waiting for ${what}`)), ms);
       const check = () => {
         const found = this.events.slice(from).find(test);
         if (found) finish(undefined, found);
-        else if (exited) finish(new Error(`pi exited while waiting for ${what}: ${this.stderr.trim().split('\n').slice(-3).join(' | ')}`));
+        else if (this.exited) finish(new Error(`pi exited while waiting for ${what}: ${this.stderr.trim().split('\n').slice(-3).join(' | ')}`));
       };
       const finish = (error?: Error, record?: PiRecord) => { clearTimeout(timer); this.waiters.delete(check); if (error) reject(error); else resolve(record!); };
       this.waiters.add(check);

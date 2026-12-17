@@ -5,9 +5,9 @@
 // loopback and no view of the real home folder, with a scratch HOME, a made-up sign-in and no credential in the environment.
 // Without bubblewrap only our own extension runs, unless BENCH_UNSANDBOXED=1 says the other projects may run on the bare host.
 //
-// BENCH_REPEATS (default 5), BENCH_SIZES (short,long), BENCH_ONLY (project ids, comma-separated), BENCH_UNSANDBOXED=1,
+// BENCH_REPEATS (a positive whole number, default 5), BENCH_SIZES (short,long; an invalid one stops the run at once, exit code 1), BENCH_ONLY (project ids, comma-separated), BENCH_UNSANDBOXED=1,
 // BENCH_KEEP=1 (keep the install folders, `ppc-bench-*` in the OS temp folder, to look at them).
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { arch, cpus, platform, release, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -18,16 +18,25 @@ import type { Plan, RunRecord } from './measure.ts';
 import type { Diagnosis } from './probe.ts';
 import { PROJECTS, type Project } from './projects.ts';
 import { render, type Result } from './report.ts';
-import { SIZES, type Size } from './scenario.ts';
+import { readOptions } from './options.ts';
+import { sandboxAvailable, sandboxed } from './sandbox.ts';
+import { SIZES } from './scenario.ts';
 
 const PI_VERSION = '1.10.0';
 const root = resolve(import.meta.dirname, '..');
 const bench = import.meta.dirname;
 
-const repeats = Math.max(1, Number(process.env.BENCH_REPEATS ?? 5));
-const sizes = (process.env.BENCH_SIZES?.split(',').map((s) => s.trim()) ?? [...SIZES]) as Size[];
-const only = process.env.BENCH_ONLY?.split(',').map((s) => s.trim());
 const log = (text: string) => process.stderr.write(`${text}\n`);
+// Checked before anything is installed or run: a bad setting ends the run here, with one line and exit code 1.
+let options: ReturnType<typeof readOptions>;
+try {
+  options = readOptions(process.env);
+} catch (error) {
+  log(`bench: ${(error as Error).message}`);
+  process.exit(1);
+}
+const { repeats, sizes } = options;
+const only = process.env.BENCH_ONLY?.split(',').map((s) => s.trim());
 
 /** Runs a command to completion and returns its stdout; a failure throws with its stderr. */
 function run(command: string, args: string[], cwd?: string): string {
@@ -75,20 +84,6 @@ const sdkVersion = (dir: string): string | undefined => {
 
 /** The extension's entry file: the package's own `pi.extensions[0]`. */
 const entryOf = (packageDir: string): string => join(packageDir, readJson(join(packageDir, 'package.json')).pi.extensions[0]);
-
-/** Whether bubblewrap can build the sandbox here (it needs unprivileged user namespaces). */
-function sandboxAvailable(): boolean {
-  return spawnSync('bwrap', ['--unshare-all', '--ro-bind', '/', '/', 'true'], { stdio: 'ignore' }).status === 0;
-}
-
-/** The command that runs `argv` with no network but loopback, no view of the home folder, an empty environment and only these folders. */
-function sandboxed(argv: string[], readonly: string[], writable: string[]): { command: string; args: string[] } {
-  const args = ['--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/home', '--tmpfs', '/root', '--tmpfs', '/tmp', '--tmpfs', '/var/tmp', '--tmpfs', '/run'];
-  for (const dir of readonly) args.push('--ro-bind', dir, dir);
-  for (const dir of writable) args.push('--bind', dir, dir);
-  args.push('--clearenv', '--setenv', 'PATH', `${dirname(process.execPath)}:/usr/bin:/bin`, '--setenv', 'HOME', '/tmp/bench-home', ...argv);
-  return { command: 'bwrap', args };
-}
 
 function execute(argv: string[], sandbox: boolean, readonly: string[], writable: string[], scratch: string): Promise<number | null> {
   const launch = sandbox ? sandboxed(argv, readonly, writable) : { command: argv[0]!, args: argv.slice(1) };
