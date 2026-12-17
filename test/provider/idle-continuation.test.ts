@@ -1,4 +1,4 @@
-// The summary asked as a continuation of the conversation (idle compaction, S2): the service records, per pi session, the
+// The summary asked as a continuation of the conversation (idle compaction): the service records, per pi session, the
 // context of the last answer it served with tools, and `continueConversation` sends exactly that conversation plus one
 // user message through the normal path, so the warm process (or a native resume) continues it and the prompt cache is read.
 // Against the scripted fake `claude`; test/conformance/idle-compaction.conformance.ts checks it on the pinned binary.
@@ -13,6 +13,7 @@ import { dataPaths, PROVIDER_ID } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import { ContinuationError, openClaudeService, WARM_IDLE_MS, type ExtraUsageHooks } from '../../src/provider/provider.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
+import { until } from '../fixtures/until.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -50,11 +51,6 @@ async function step(env: Env, messages: Message[], extra: { tools?: typeof tools
 const spawns = (env: Env) => env.log().filter((l) => l.kind === 'spawn');
 const userInputs = (env: Env) => env.log().filter((l) => l.kind === 'stdin' && l.msg.type === 'user').map((l) => l.msg.message.content);
 const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];
-const until = async (what: string, ok: () => boolean) => {
-  const end = Date.now() + 8000;
-  while (!ok() && Date.now() < end) await new Promise((r) => setTimeout(r, 30));
-  assert.ok(ok(), what);
-};
 
 /** A conversation of two answers; returns its messages as pi keeps them. */
 async function converse(env: Env, extra: SimpleStreamOptions = {}): Promise<Message[]> {
@@ -178,7 +174,7 @@ test('a summary turn that calls a tool is discarded: its process, which waits fo
     const end = env.service.lastEnd('s1');
     await assert.rejects(env.service.continueConversation('s1', ASK), (e: unknown) => e instanceof ContinuationError && e.reason === 'tool-call');
     assert.deepEqual(env.service.lastEnd('s1'), end);
-    await until('the process closed', () => env.trace().some((e) => e.event === 'process-end' && e.cause === 'side-turn-tool-call'));
+    await until(() => env.trace().some((e) => e.event === 'process-end' && e.cause === 'side-turn-tool-call'), 'the process closed');
     messages.push(user('third'));
     assert.deepEqual((await step(env, messages)).content, [{ type: 'text', text: 'three' }]);
     assert.equal(spawns(env).length, 2, 'the next turn starts a process; the one waiting for a tool result is not left in the pool');
@@ -316,7 +312,7 @@ test('a billing report that came after the last answer is not asked about by the
   const env = setup([{ steps: [{ text: 'one' }, { overageInUse: true, billingDelayMs: 300, text: 'two' }, { text: 'never' }, { overageInUse: true, text: 'three' }] }], { settings: () => askSettings, extraUsage: h.extra });
   try {
     const messages = await converse(env);
-    await until('the late report was sent', () => env.log().some((l) => l.kind === 'late-billing'));
+    await until(() => env.log().some((l) => l.kind === 'late-billing'), 'the late report was sent');
     await new Promise((r) => setTimeout(r, 50));
     const sent = userInputs(env).length;
     await assert.rejects(env.service.continueConversation('s1', ASK), (e: unknown) => e instanceof ContinuationError && e.reason === 'extra-usage');

@@ -57,6 +57,7 @@ import type { BinaryNote } from '../binary.ts';
 import { apiListRates, withListRates, type RatesLookup } from '../cost.ts';
 import { reportedUsage } from '../usage.ts';
 import { readClaudeSettings, type ClaudeSettings } from '../settings.ts';
+import { isAlive } from '../process-tree.ts';
 import { openTrace, type Trace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
 import {
@@ -203,10 +204,6 @@ function effortOf(model: Model<string>, level?: string): string | undefined {
   if (typeof mapped === 'string') return mapped;
   return level === 'minimal' ? 'low' : level;
 }
-
-const isAlive = (pid: number) => {
-  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
-};
 
 /**
  * A pooled process: its settings, the pi session it serves, whether it started with no tools (a one-shot call), the

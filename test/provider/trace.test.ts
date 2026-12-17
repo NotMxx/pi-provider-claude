@@ -12,6 +12,7 @@ import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { inspectContext, keepContext } from '../../src/provider/context.ts';
 import { openClaudeService, usageFields } from '../../src/provider/provider.ts';
+import { until } from '../fixtures/until.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 15_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -56,11 +57,6 @@ async function step(env: Env, messages: Message[], extra: { model?: string; syst
 
 const named = (events: any[], event: string) => events.filter((e) => e.event === event);
 const decisions = (env: Env, session?: string) => named(env.trace(session), 'decision').map((e) => e.decision);
-async function until(check: () => boolean) {
-  const end = Date.now() + 8_000;
-  while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(check(), 'the expected trace event did not appear');
-}
 
 test('trace is off by default: no trace folder or file is written, with or without the variable set to something else', async () => {
   const env = setup([{ steps: [{ text: 'Hi.' }, { text: 'Again.' }] }], { settings: () => settings({ trace: false }) });
@@ -171,14 +167,14 @@ test('user messages after only some of the awaited tool results start a new proc
     const [skip] = named(env.trace(), 'skip');
     assert.equal(skip.reason, 'new-input-not-continuable');
     assert.deepEqual(skip.roles, ['toolResult', 'user']);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'not-continuable');
     assert.equal(skip.process, named(env.trace(), 'process-end')[0].process);
     assert.notEqual(skip.process, named(env.trace(), 'decision')[1].process);
   } finally { await env.service.close(); }
 });
 
-test('S2: tool results followed by user messages are recorded as continued-tool-results with the number of user messages, and no skip', async () => {
+test('tool results followed by user messages are recorded as continued-tool-results with the number of user messages, and no skip', async () => {
   const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Done.' }] }], { settings: () => settings() });
   try {
     const first = await step(env, [user('Fruit?')]);
@@ -221,7 +217,7 @@ test('a changed conversation records the first differing message and ends the si
     await step(env, [messages[0]!, messages[1]!, user('a different second message')]);
     const [skip] = named(env.trace(), 'skip');
     assert.deepEqual([skip.reason, skip.index], ['history-prefix-mismatch', 2]);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'session-sibling');
   } finally { await env.service.close(); }
 });
@@ -230,7 +226,7 @@ test('process ends record the cause: idle timeout, pool eviction, an error, an a
   const idle = setup([{ steps: [{ text: 'a' }] }], { settings: () => settings(), idleMs: 100 });
   try {
     await step(idle, [user('hi')]);
-    await until(() => named(idle.trace(), 'process-end').length === 1);
+    await until(() => named(idle.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(idle.trace(), 'process-end')[0].cause, 'idle-timeout');
   } finally { await idle.service.close(); }
 
@@ -238,7 +234,7 @@ test('process ends record the cause: idle timeout, pool eviction, an error, an a
   try {
     await step(pool, [user('hi')]);
     await step(pool, [user('hi')], { sessionId: 's2' });
-    await until(() => named(pool.trace('s1'), 'process-end').length === 1);
+    await until(() => named(pool.trace('s1'), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(pool.trace('s1'), 'process-end')[0].cause, 'pool-eviction');
   } finally { await pool.service.close(); }
 
@@ -246,7 +242,7 @@ test('process ends record the cause: idle timeout, pool eviction, an error, an a
   try {
     assert.equal((await step(failing, [user('hi')])).msg.stopReason, 'error');
     assert.equal((await step(failing, [user('again')], { sessionId: 's3' })).msg.stopReason, 'error');
-    await until(() => named(failing.trace('s1'), 'process-end').length === 1 && named(failing.trace('s3'), 'process-end').length === 1);
+    await until(() => named(failing.trace('s1'), 'process-end').length === 1 && named(failing.trace('s3'), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(failing.trace('s1'), 'process-end')[0].cause, 'error');
     assert.equal(named(failing.trace('s1'), 'turn-end')[0].stopReason, 'error');
     const exited = named(failing.trace('s3'), 'process-end')[0];
@@ -259,7 +255,7 @@ test('process ends record the cause: idle timeout, pool eviction, an error, an a
     const stream = abort.service.streamSimple(claudeModel('claude-haiku-5-5')!, normalizeContext({ systemPrompt: 'p', messages: [user('hi')], tools }), { sessionId: 's1', signal: controller.signal });
     for await (const e of stream) if (e.type === 'text_delta') controller.abort();
     assert.equal((await stream.result()).stopReason, 'aborted');
-    await until(() => named(abort.trace(), 'process-end').length === 1);
+    await until(() => named(abort.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(abort.trace(), 'process-end')[0].cause, 'abort');
   } finally { await abort.service.close(); }
 });
@@ -292,11 +288,11 @@ test('a trace that cannot be written never fails a turn', async () => {
   } finally { await env.service.close(); }
 });
 
-// ---- T1b: accurate skip and context-miss reasons, file names, and the error path.
+// ---- accurate skip and context-miss reasons, file names, and the error path.
 const sys = (content: string) => ({ role: 'system', content, timestamp: Date.now() }) as never;
 const reasons = (env: Env, session?: string) => named(env.trace(session), 'skip').map((s) => s.reason);
 
-test('R3-001: another session\'s process is recorded as other-session whatever its state or history, and is neither continued nor closed', async () => {
+test('another session\'s process is recorded as other-session whatever its state or history, and is neither continued nor closed', async () => {
   const idle = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
   try {
     await step(idle, [user('one')]);
@@ -322,7 +318,7 @@ test('R3-001: another session\'s process is recorded as other-session whatever i
   } finally { await busy.service.close(); }
 });
 
-test('R3-002: a one-shot call is no continuation of a conversation with tools, and its context miss is one-shot', async () => {
+test('a one-shot call is no continuation of a conversation with tools, and its context miss is one-shot', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
   try {
     const messages: Message[] = [user('one')];
@@ -335,7 +331,7 @@ test('R3-002: a one-shot call is no continuation of a conversation with tools, a
   } finally { await env.service.close(); }
 });
 
-test('R3-002: a changed leading system prompt, and a changed later system message, are told apart; a config change comes first', async () => {
+test('a changed leading system prompt, and a changed later system message, are told apart; a config change comes first', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }, { text: 'e' }] }], { settings: () => settings() });
   try {
     const messages: Message[] = [user('one')];
@@ -358,7 +354,7 @@ test('R3-002: a changed leading system prompt, and a changed later system messag
   } finally { await env.service.close(); }
 });
 
-test('R3-002: reminders past maxReminderChars and the conversation are reminder-cap-reached', async () => {
+test('reminders past maxReminderChars and the conversation are reminder-cap-reached', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings(), maxReminderChars: 60 });
   try {
     const messages: Message[] = [user('one')];
@@ -369,17 +365,17 @@ test('R3-002: reminders past maxReminderChars and the conversation are reminder-
     messages.push((await step(env, messages)).msg, sys('x'.repeat(2_000)), user('four'));
     await step(env, messages);
     assert.deepEqual(named(env.trace(), 'skip').map((s) => s.reason), ['reminder-cap-reached']);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'not-continuable');
   } finally { await env.service.close(); }
 });
 
-// ---- S9: the reminder allowance is the larger of maxReminderChars and the size of the conversation a new process would rewrite.
+// ---- the reminder allowance is the larger of maxReminderChars and the size of the conversation a new process would rewrite.
 const big = (n: number, c = 'x') => c.repeat(n);
 const spawns = (env: Env) => env.log().filter((l) => l.kind === 'spawn').length;
 const lastInput = (env: Env) => env.log().filter((l) => l.kind === 'stdin' && l.msg.type === 'user').at(-1).msg.message.content;
 
-test('S9: a system message past maxReminderChars goes in as a reminder when the conversation is larger, on the user-input path', async () => {
+test('a system message past maxReminderChars goes in as a reminder when the conversation is larger, on the user-input path', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
   try {
     const messages: Message[] = [user(big(60_000, 'h'))];
@@ -393,7 +389,7 @@ test('S9: a system message past maxReminderChars goes in as a reminder when the 
   } finally { await env.service.close(); }
 });
 
-test('S9: the same on the tool-results path with messages after the results', async () => {
+test('the same on the tool-results path with messages after the results', async () => {
   const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Steered.' }] }], { settings: () => settings() });
   try {
     const messages: Message[] = [user(big(60_000, 'h'))];
@@ -407,7 +403,7 @@ test('S9: the same on the tool-results path with messages after the results', as
   } finally { await env.service.close(); }
 });
 
-test('S9: a reminder larger than both maxReminderChars and the conversation still starts a new process, and the skip says the sizes', async () => {
+test('a reminder larger than both maxReminderChars and the conversation still starts a new process, and the skip says the sizes', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
   try {
     const messages: Message[] = [user('hi')];
@@ -422,7 +418,7 @@ test('S9: a reminder larger than both maxReminderChars and the conversation stil
   } finally { await env.service.close(); }
 });
 
-test('S9: the same cap on the tool-results path, with the sizes in the skip', async () => {
+test('the same cap on the tool-results path, with the sizes in the skip', async () => {
   const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Fresh.' }] }], { settings: () => settings() });
   try {
     const messages: Message[] = [user('Go')];
@@ -437,7 +433,7 @@ test('S9: the same cap on the tool-results path, with the sizes in the skip', as
   } finally { await env.service.close(); }
 });
 
-test('S9: reminders accumulate across turns and stop at the allowance, which grows with the conversation', async () => {
+test('reminders accumulate across turns and stop at the allowance, which grows with the conversation', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }, { text: 'e' }, { text: 'f' }] }], { settings: () => settings(), maxReminderChars: 10 });
   try {
     const messages: Message[] = [user(big(2_000, 'h'))];
@@ -457,7 +453,7 @@ test('S9: reminders accumulate across turns and stop at the allowance, which gro
   } finally { await env.service.close(); }
 });
 
-test('R3-002: input a process cannot take is told apart: missing tool results, user messages instead of results, results nobody asked for', async () => {
+test('input a process cannot take is told apart: missing tool results, user messages instead of results, results nobody asked for', async () => {
   const calls = { toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'get_weather', args: { city: 'x' } }] };
   const missing = setup([{ steps: [calls, { text: 'ok' }] }], { settings: () => settings() });
   try {
@@ -483,7 +479,7 @@ test('R3-002: input a process cannot take is told apart: missing tool results, u
   } finally { await unasked.service.close(); }
 });
 
-test('R3-002: a model the plan refuses on the warm process is update-refused, the turn ends with an error and the process ends with that cause', async () => {
+test('a model the plan refuses on the warm process is update-refused, the turn ends with an error and the process ends with that cause', async () => {
   const env = setup([{ refuseModels: ['claude-sonnet-5-5'], steps: [{ text: 'a' }, { text: 'b' }] }], { settings: () => settings() });
   try {
     const messages: Message[] = [user('one')];
@@ -492,7 +488,7 @@ test('R3-002: a model the plan refuses on the warm process is update-refused, th
     assert.equal(second.msg.stopReason, 'error');
     assert.equal(second.events.at(-1)?.type, 'error');
     assert.deepEqual(reasons(env), ['update-refused']);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'update-refused');
     assert.equal(named(env.trace(), 'turn-end').at(-1).stopReason, 'error');
   } finally { await env.service.close(); }
@@ -515,7 +511,7 @@ async function secondProcess(tamper: (file: string) => void, extra: Parameters<t
 }
 const edit = (change: (kept: any) => void) => (file: string) => { const kept = JSON.parse(readFileSync(file, 'utf8')); change(kept); writeFileSync(file, JSON.stringify(kept)); };
 
-test('R3-002/R3-004: each reason kept context notes are not used is recorded as its own', async () => {
+test('each reason kept context notes are not used is recorded as its own', async () => {
   const reused = await secondProcess(() => {});
   assert.deepEqual([reused.contextReused, reused.contextMiss], [true, undefined], 'untouched notes are reused');
   const long = 2 * 3600_000;
@@ -524,7 +520,7 @@ test('R3-002/R3-004: each reason kept context notes are not used is recorded as 
   assert.equal((await secondProcess(edit((k) => { k.day = '1999-1-1'; }))).contextMiss, 'other-day');
   assert.equal((await secondProcess(() => {}, { maxTokens: 2000, model: 'claude-sonnet-5-5' })).contextMiss, 'other-model');
   assert.equal((await secondProcess(edit((k) => { k.prefix = 'x'; }))).contextMiss, 'prefix-differs');
-  // R3-004: a notes file that is damaged or does not fit is not "none kept".
+  // A notes file that is damaged or does not fit is not "none kept".
   assert.equal((await secondProcess((file) => writeFileSync(file, 'not json {'))).contextMiss, 'unreadable');
   assert.equal((await secondProcess((file) => writeFileSync(file, 'null'))).contextMiss, 'unreadable');
   assert.equal((await secondProcess(edit((k) => { k.entries = 'x'; }))).contextMiss, 'unreadable');
@@ -535,7 +531,7 @@ test('R3-002/R3-004: each reason kept context notes are not used is recorded as 
   assert.equal((await secondProcess(edit((k) => { k.messages = 99; }))).contextMiss, 'ahead-of-conversation');
 });
 
-test('R3-004: inspectContext tells a missing notes file from a damaged or unreadable one, and reuse is unchanged', () => {
+test('inspectContext tells a missing notes file from a damaged or unreadable one, and reuse is unchanged', () => {
   const root = mkdtempSync(join(tmpdir(), 'ppc-ctx-'));
   roots.push(root);
   const dir = join(root, 'context');
@@ -552,7 +548,7 @@ test('R3-004: inspectContext tells a missing notes file from a damaged or unread
   assert.deepEqual(inspectContext(dir, 'k', 'm', false, fps, now), { miss: 'unreadable' }, 'a folder where the file should be');
 });
 
-test('R3-006: the end of a turn reports only counters that are numbers, whatever the usage is, and an error turn still ends with an error event', async () => {
+test('the end of a turn reports only counters that are numbers, whatever the usage is, and an error turn still ends with an error event', async () => {
   const { ms, ...none } = usageFields({} as never, undefined, Date.now());
   assert.equal(typeof ms, 'number');
   assert.deepEqual(none, { process: undefined, input: null, output: null, cacheRead: null, cacheWrite: null, stopReason: undefined }, 'no usage at all');
@@ -566,7 +562,7 @@ test('R3-006: the end of a turn reports only counters that are numbers, whatever
   } finally { await env.service.close(); }
 });
 
-// T5c: kept context notes belong to the Claude Code context setting they were saved with (they hold the account's email when it was on).
+// Kept context notes belong to the Claude Code context setting they were saved with (they hold the account's email when it was on).
 // A new process after the first one, rebuilt (nothing kept to resume natively), the setting `first` for the first and `second` for the second.
 async function contextSwitch(first: boolean, second: boolean, tamper: (file: string) => void = () => {}) {
   let on = first;
@@ -584,17 +580,17 @@ async function contextSwitch(first: boolean, second: boolean, tamper: (file: str
   } finally { await env.service.close(); }
 }
 
-test('T5c: notes saved with Claude Code context on are not put back with it off, and the decision says context-changed', async () => {
+test('notes saved with Claude Code context on are not put back with it off, and the decision says context-changed', async () => {
   const { decision } = await contextSwitch(true, false);
   assert.deepEqual([decision.decision, decision.contextReused, decision.contextMiss], ['new-process', false, 'context-changed']);
 });
 
-test('T5c: notes saved with Claude Code context off are not put back with it on either', async () => {
+test('notes saved with Claude Code context off are not put back with it on either', async () => {
   const { decision } = await contextSwitch(false, true);
   assert.deepEqual([decision.contextReused, decision.contextMiss], [false, 'context-changed']);
 });
 
-test('T5c (preserve): with the same setting the kept notes are still reused, on or off', async () => {
+test('with the same setting the kept notes are still reused, on or off', async () => {
   for (const on of [true, false]) {
     const { decision, kept } = await contextSwitch(on, on);
     assert.deepEqual([decision.contextReused, decision.contextMiss], [true, undefined], `context ${on}`);
@@ -602,13 +598,13 @@ test('T5c (preserve): with the same setting the kept notes are still reused, on 
   }
 });
 
-test('T5c: notes saved before the setting was stored are not put back, and are replaced by the new process\'s own', async () => {
+test('notes saved before the setting was stored are not put back, and are replaced by the new process\'s own', async () => {
   const { decision, kept } = await contextSwitch(false, false, edit((k) => { delete k.claudeCodeContext; }));
   assert.deepEqual([decision.contextReused, decision.contextMiss], [false, 'context-changed']);
   assert.equal(kept.claudeCodeContext, false, 'dropped once: the new process kept its own notes');
 });
 
-test('T5c: inspectContext names context-changed, and keeps its other reasons', () => {
+test('inspectContext names context-changed, and keeps its other reasons', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ppc-ctx-'));
   roots.push(dir);
   const now = Date.now();
@@ -621,7 +617,7 @@ test('T5c: inspectContext names context-changed, and keeps its other reasons', (
 
 // ---------------------------------------------------------------- trace-summary-gaps
 
-test('S3: a new-input-not-continuable skip carries counts of the tool results awaited, matched and not matched, and no ids or content', async () => {
+test('a new-input-not-continuable skip carries counts of the tool results awaited, matched and not matched, and no ids or content', async () => {
   const calls = { toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'get_weather', args: { city: 'x' } }] };
   const some = setup([{ steps: [calls, { text: 'ok' }] }], { settings: () => settings() });
   try {
@@ -650,13 +646,13 @@ test('S3: a new-input-not-continuable skip carries counts of the tool results aw
   } finally { await unasked.service.close(); }
 });
 
-test('S4: a new process says how long it took from spawn to ready, rebuilt and native', async () => {
+test('a new process says how long it took from spawn to ready, rebuilt and native', async () => {
   const delay = 150;
   const env = setup([{ initDelayMs: delay, steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings(), idleMs: 100 });
   try {
     const messages: Message[] = [user('one')];
     messages.push((await step(env, messages)).msg, user('two'));
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     await step(env, messages);
     const news = named(env.trace(), 'decision').filter((d) => d.decision === 'new-process');
     assert.deepEqual(news.map((d) => d.resume), ['rebuilt', 'native']);
@@ -666,7 +662,7 @@ test('S4: a new process says how long it took from spawn to ready, rebuilt and n
   } finally { await env.service.close(); }
 });
 
-test('S1: a reminder that goes in with tool results is recorded as reminderChars, and none is recorded when there was none', async () => {
+test('a reminder that goes in with tool results is recorded as reminderChars, and none is recorded when there was none', async () => {
   const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Steered.' }] }], { settings: () => settings() });
   try {
     const messages: Message[] = [user('hi')];

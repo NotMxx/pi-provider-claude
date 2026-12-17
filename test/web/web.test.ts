@@ -1,5 +1,5 @@
 // The web tools' requests (src/web/web.ts) on a stand-in runner: what each asks Claude Code, and what comes back.
-// Ported from sottile-plugin-claude's web tests, for pi's tools instead of Sottile's RPC methods.
+// For pi's tools: search and fetch.
 import assert from 'node:assert/strict';
 import { test as nodeTest } from 'node:test';
 import { EXTRACT_SYSTEM, formatResults, parseModelResults } from '../../src/web/prompts.ts';

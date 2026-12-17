@@ -1,4 +1,4 @@
-// A user message that starts with "/" reaches the model as the user's text (release-gaps S7). The pinned Claude Code reads a
+// A user message that starts with "/" reaches the model as the user's text. The pinned Claude Code reads a
 // message whose last block is a text starting with the name of one of its commands as a command and answers it itself
 // (test/conformance/slash.conformance.ts pins that on the real binary, and that a blank text block after it is dropped before the
 // API, so the model reads exactly what the user wrote). The fake `claude` models both; here the extension's own service is driven

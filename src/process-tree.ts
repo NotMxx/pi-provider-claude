@@ -4,6 +4,17 @@
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { windowsProgram } from './env.ts';
 
+/** Whether a process with this pid exists: a signal of 0 only checks. A process another user owns answers EPERM and counts as alive. */
+export function isAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 export interface KillOptions {
   /** The signal on POSIX (default `SIGKILL`); Windows has only the one end. */
   signal?: NodeJS.Signals;

@@ -80,7 +80,7 @@ const PASSED = {
     'ProgramW6432', 'CommonProgramFiles', 'ALLUSERSPROFILE', 'TEMP', 'TMP', 'USERNAME', 'USERDOMAIN', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'CLAUDE_CODE_GIT_BASH_PATH'],
 };
 
-test('S8: the names a Claude Code process gets from the environment are exactly these on each system: every name of the others\' lists and every token or key is left out', () => {
+test('the names a Claude Code process gets from the environment are exactly these on each system: every name of the others\' lists and every token or key is left out', () => {
   const everyName = [...new Set(Object.values(PASSED).flat())];
   const decoys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'NPM_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'SYSTEMROOTX', 'Path2'];
   const from = Object.fromEntries([...everyName, ...decoys].map((name) => [name, `value of ${name}`]));
@@ -94,12 +94,12 @@ test('S8: the names a Claude Code process gets from the environment are exactly 
   }
 });
 
-test('L29: fast mode is switched off in every Claude Code process, by the name Claude Code documents (code.claude.com/docs/en/env-vars), on every system', () => {
+test('fast mode is switched off in every Claude Code process, by the name Claude Code documents (code.claude.com/docs/en/env-vars), on every system', () => {
   assert.equal(SWITCHES.CLAUDE_CODE_DISABLE_FAST_MODE, '1');
   for (const platform of ['linux', 'darwin', 'win32']) assert.equal(claudeEnv(dataPaths('/d'), {}, {}, platform).CLAUDE_CODE_DISABLE_FAST_MODE, '1', platform);
 });
 
-test('S1/S2: Claude Code\'s "not logged in" answer is recognized by its words, and only by them; what the owner is told names /claude-login, which is this extension\'s command (/login is pi\'s own)', () => {
+test('Claude Code\'s "not logged in" answer is recognized by its words, and only by them; what the owner is told names /claude-login, which is this extension\'s command (/login is pi\'s own)', () => {
   for (const text of ['Not logged in · Please run /login', 'Not logged in', '  not logged in · Please run /login\n']) assert.equal(isNotLoggedIn(text), true, text);
   for (const text of ['API Error: 401 Please run /login', 'Invalid API key · Fix external API key', 'You are not logged in to the web', 'Claude Code failed (success)', '', 'Logged in as me']) assert.equal(isNotLoggedIn(text), false, text);
   for (const value of [undefined, null, 7, {}, ['Not logged in']]) assert.equal(isNotLoggedIn(value), false);

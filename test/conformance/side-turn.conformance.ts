@@ -2,7 +2,7 @@
 // request on the conversation that pi does not keep (idle compaction's summary is asked as a continuation of the cached
 // conversation) goes into the warm process, which then holds a turn pi's history lacks. The next real turn of pi, without
 // it, must retire that process and resume its transcript natively at the last answer pi has, so its request starts with
-// the one before the side turn and the prompt cache is read (odd/tasks/idle-compaction.md, T1/S3).
+// the one before the side turn and the prompt cache is read.
 // Run: node --test --test-concurrency=1 test/conformance/side-turn.conformance.ts
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync } from 'node:fs';

@@ -1,4 +1,4 @@
-// T7: Claude Code makes another request in the same turn without pi, and pi gets the turn's real final answer as one turn.
+// Claude Code makes another request in the same turn without pi, and pi gets the turn's real final answer as one turn.
 // Two cases (recorded on the real binary, see test/conformance/claude-code.conformance.ts):
 //  A) the API answers with an empty message: Claude Code asks again by itself (a synthetic "no visible output" nudge) and the
 //     turn's one `result` comes after the second response;

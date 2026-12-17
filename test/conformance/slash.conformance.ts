@@ -1,4 +1,4 @@
-// Messages that start with "/" on the real pinned binary (release-gaps T5/S7). Claude Code 2.1.346 reads the LAST content block
+// Messages that start with "/" on the real pinned binary. Claude Code 2.1.346 reads the LAST content block
 // of a user message: when it is a text that starts with the name of one of its commands (/help, /compact, /context, /clear) it
 // answers itself with a synthetic message and no request to the API; a name it does not know (/foo) reaches the model with a
 // `<system-reminder>` of its own in front, and a text such as "/home/max/file.txt" reaches the model with its block rewritten (a

@@ -2,6 +2,7 @@
 // Gentle Shell and RPC clients all show) for the states the owner must act on, and the plan usage text of `/claude-status`.
 // Nothing here reads a file or runs a process: the extension passes in what it knows.
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { localTime } from './billing.ts';
 import { PENDING_NOTE, type ProviderUsage } from './usage.ts';
 
 /** The footer status key: the extension's own, so it never replaces or clears another extension's status. */
@@ -85,13 +86,6 @@ export class WatchedMap<K, V> extends Map<K, V> {
     if (had) this.changed();
   }
 }
-
-const pad = (n: number) => String(n).padStart(2, '0');
-/** A reset time as the owner's local clock reads it, as the billing messages give it. */
-const localTime = (ms: number) => {
-  const at = new Date(ms);
-  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
-};
 
 /** The plan usage for `/claude-status`: each limit with its windows (percent and reset), or the pending note while nothing is known. */
 export function usageText(usage: ProviderUsage): string {

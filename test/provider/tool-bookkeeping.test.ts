@@ -1,4 +1,4 @@
-// T8: across a long run of tool turns (single calls, parallel calls, tool results followed by user messages), every held call
+// Across a long run of tool turns (single calls, parallel calls, tool results followed by user messages), every held call
 // of Claude Code gets the real result of the call it is, also after a call that Claude Code answered without asking pi (a tool pi
 // does not have) or that matched nothing pi waited for.
 import assert from 'node:assert/strict';
@@ -101,7 +101,7 @@ for (const [name, turns] of Object.entries({
   'the same, with a user message after its results': [{ calls: [note('a'), ghost('x')], users: ['steer'] }, { calls: [note('b')] }, { calls: [city('x')], users: ['one', 'two'] }, { calls: [note('c')] }],
   'two of them in one answer, then parallel calls': [{ calls: [ghost('x'), note('a'), ghost('y')] }, { calls: [city('x'), city('y')] }, { calls: [note('b')] }],
 }) as Array<[string, Turn[]]>) {
-  test(`T8: ${name}: the later calls get their own result and none is refused`, async () => {
+  test(`${name}: the later calls get their own result and none is refused`, async () => {
     const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
     try {
       const got = await run(env, turns);
@@ -115,7 +115,7 @@ for (const [name, turns] of Object.entries({
 
 // PRESERVE: without the tool_use id (a Claude Code that sends no `_meta`), a call that matches nothing pi waits for by name and
 // arguments is still refused, with the same message, and the turns after it work.
-test('T8: a call that matches nothing pi waits for gets the refusal, and the calls after it are answered', async () => {
+test('a call that matches nothing pi waits for gets the refusal, and the calls after it are answered', async () => {
   const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { args: { name: 'other' }, id: null })] }, { calls: [note('c')] }, { calls: [city('x'), city('y')] }, { calls: [note('d')] }];
   const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
   try {
@@ -131,7 +131,7 @@ test('T8: a call that matches nothing pi waits for gets the refusal, and the cal
 // names its tool_use in `_meta["claudecode/toolUseId"]`: it gets the result of that call, whatever its arguments.
 const BACKSLASH = String.fromCharCode(92);
 const WORD_JOINER = String.fromCharCode(0x2060);
-test('T8: a call whose arguments Claude Code rewrote gets the result of the tool_use it names', async () => {
+test('a call whose arguments Claude Code rewrote gets the result of the tool_use it names', async () => {
   const rewritten = call('read_note', { name: `#${BACKSLASH}u2060 1` }, { args: { name: `#${WORD_JOINER} 1` } });
   const turns: Turn[] = [{ calls: [note('a'), rewritten] }, { calls: [note('b')] }];
   const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
@@ -143,7 +143,7 @@ test('T8: a call whose arguments Claude Code rewrote gets the result of the tool
 });
 
 // A call naming a tool_use pi does not wait for is refused, with the same message, even when its name and arguments match one it does.
-test('T8: a call naming a tool_use pi does not wait for is refused, and the calls after it are answered', async () => {
+test('a call naming a tool_use pi does not wait for is refused, and the calls after it are answered', async () => {
   const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { id: 'toolu_unknown' })] }, { calls: [note('c')] }];
   const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
   try {
@@ -154,7 +154,7 @@ test('T8: a call naming a tool_use pi does not wait for is refused, and the call
 });
 
 // A call naming the right tool_use under another name is refused, and the turns after it work.
-test('T8: a call naming the right tool_use with another name is refused', async () => {
+test('a call naming the right tool_use with another name is refused', async () => {
   const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { name: 'get_weather' })] }, { calls: [note('c')] }];
   const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
   try {
@@ -165,7 +165,7 @@ test('T8: a call naming the right tool_use with another name is refused', async 
 });
 
 // A `_meta` tool_use id that is not a string is not an id: the call is matched by name and arguments.
-test('T8: a call whose tool_use id is not a string is matched by name and arguments', async () => {
+test('a call whose tool_use id is not a string is matched by name and arguments', async () => {
   const turns: Turn[] = [{ calls: [note('a'), call('read_note', { name: 'b' }, { id: 42 as unknown as string })] }];
   const env = setup([{ steps: [...turns.map((t) => ({ toolCalls: t.calls })), { text: 'Done.' }] }]);
   try {

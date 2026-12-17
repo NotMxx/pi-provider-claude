@@ -8,6 +8,7 @@ import { join, win32 } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { scriptTest as test } from '../fixtures/platform.ts';
 import { ClaudeProcess } from '../../src/provider/claude-process.ts';
+import { until } from '../fixtures/until.ts';
 
 const roots: string[] = [];
 after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -120,7 +121,7 @@ nodeTest('on Windows kill() and the kill after the grace period end the process 
   const slow = launchWith('win32', stopping);
   slow.graceMs = 20;
   const stopped = slow.stop();
-  await new Promise((r) => setTimeout(r, 120));
+  await until(() => stopping.calls.length > 1, 'the kill of a process that ignores the interrupt');
   assert.deepEqual(stopping.calls.slice(1).map((c) => c.file), [TASKKILL], 'a process that ignores the interrupt is killed as a tree');
   stopping.children[0]!.emit('exit', 1, null);
   await stopped;

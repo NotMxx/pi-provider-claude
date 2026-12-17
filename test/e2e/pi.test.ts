@@ -1,4 +1,4 @@
-// The extension in a real pi (S1, S5): `PI_CLI` names a pi CLI (its dist/bundle/cli.js), and the test loads the
+// The extension in a real pi: `PI_CLI` names a pi CLI (its dist/bundle/cli.js), and the test loads the
 // extension there with -e, lists its models and runs a turn whose answer calls pi's `read` tool, against the fake
 // Claude Code in a throwaway home. Skipped without `PI_CLI`; CI runs it on the oldest and newest pi it supports.
 import assert from 'node:assert/strict';

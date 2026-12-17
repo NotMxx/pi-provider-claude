@@ -1,6 +1,6 @@
 // Two responses of the API the extension has not met in the wild, checked on the real pinned binary against the scripted
-// API (release-gaps T2): (S3) one response with a call to a pi tool and a call to a tool Claude Code does not have (the one
-// case that could hang a turn: the provider stops waiting for pi's call if Claude Code is seen to go on by itself), and (S4)
+// API: (1) one response with a call to a pi tool and a call to a tool Claude Code does not have (the one
+// case that could hang a turn: the provider stops waiting for pi's call if Claude Code is seen to go on by itself), and (2)
 // a first response with only a thinking block. The process cases record what Claude Code does event by event; the service
 // cases drive the extension's own service as pi would and check what pi gets.
 import assert from 'node:assert/strict';
@@ -100,7 +100,7 @@ function deliverPiResult(p: Started) {
   p.proc.deliver(new Map([[PI_CALL.id, { content: 'mango' }]]));
 }
 
-// S3: the event sequences, recorded on 2.1.346. Claude Code runs a response's calls one at a time, in the order of the response.
+// Mixed calls: the event sequences, recorded on 2.1.346. Claude Code runs a response's calls one at a time, in the order of the response.
 // A call to a tool it does not have is answered by Claude Code itself with an error tool_result (a plain `user` event: not
 // `isSynthetic`), and no new request (`system` status `requesting`) starts before every call of the response has a result, so
 // nothing "goes on by itself" while pi's call is pending: the provider's settle() keeps pi's call.
@@ -153,7 +153,7 @@ for (const order of ['pi first', 'missing first'] as const) {
   });
 }
 
-// S4: a first response with only a thinking block. Claude Code treats it as an empty response, the same as one with no content:
+// Thinking only: a first response with only a thinking block. Claude Code treats it as an empty response, the same as one with no content:
 // its own "no visible output" user message (synthetic) and a new request, with the thinking-only message left out of it.
 test('a first response with only thinking: Claude Code nudges once with its synthetic "no visible output" message, drops the thinking-only message from the next request, and answers with the retry', async () => {
   const p = await open();

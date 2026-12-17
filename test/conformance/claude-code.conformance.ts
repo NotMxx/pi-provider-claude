@@ -1,4 +1,4 @@
-// What the extension depends on in Claude Code, checked on the real binary of the pin (S3 of the update plan): the
+// What the extension depends on in Claude Code, checked on the real binary of the pin: the
 // extension's own service drives it, as pi would, against a scripted Anthropic API (mock-api.ts) with a made-up
 // subscription sign-in, and nothing leaves the machine. Each case checks something the extension relies on and breaks if
 // Claude Code stops doing it: none compares Claude Code's own prompt text, which changes with every release.
@@ -594,7 +594,7 @@ test('a web search runs Claude Code\'s WebSearch and its results come back', asy
   assert.ok(!since(from).some((r) => JSON.stringify(r.body).includes(EMAIL)), 'the search run sent the account email with Claude Code context off');
 });
 
-// Claude Code makes another request in the same turn without pi (T7), recorded on the pinned binary. Either the API answers with an
+// Claude Code makes another request in the same turn without pi, recorded on the pinned binary. Either the API answers with an
 // empty message and Claude Code asks again by itself (a synthetic user message, "[Your previous response had no visible output...]",
 // merged into the next request's user message as a <system-reminder> block, the empty assistant message dropped), or every call of
 // an answer is to a tool pi does not have and Claude Code answers them itself and goes on to a new response. Either way there is one
