@@ -1,0 +1,288 @@
+# Releases: merging the release pull request tags the commit, creates the GitHub release and publishes the package to npm,
+# with no npm token stored anywhere (npm trusted publishing). docs/releasing.md has the owner steps and the recovery.
+#
+#   push to main -> release-please keeps ONE pull request open (version, CHANGELOG.md, package.json, lock file, manifest).
+#   The owner merges it -> release-please creates the tag and a DRAFT release (draft: true, force-tag-creation: true, so the
+#   tag exists and the next run finds it) -> verify (typecheck, tests, the packed-contents test, tag == package.json
+#   version) and pack (the tarball, from a clean checkout) -> publish sends that tarball to npm -> publish-release turns the draft into the published,
+#   immutable GitHub release. The release is published last, so a failed npm publish leaves a draft, never a published
+#   release without its package; alert opens an issue when any step after the tag failed.
+#
+# Secrets: only the release-please job holds one, the GitHub App of claude-code-update.yml and pi-update.yml
+# (CLAUDE_CODE_UPDATE_APP_ID / CLAUDE_CODE_UPDATE_APP_KEY), narrowed to Contents and Pull requests write. A pull request
+# opened with the default token would not start ci.yml, so the release PR could not satisfy the required checks. It edits
+# package.json, the lock file, CHANGELOG.md and the manifest, never a workflow, so the App has no `Workflows` permission.
+# The publish job has no secret and no checkout: it holds only id-token: write and contents: read, runs in the environment
+# `npm` and publishes the tarball pack made (checked by sha256), never code of its own. It is kept apart from verify
+# because `npm ci` runs the dev dependencies' code and that job must not be able to ask for the OIDC token.
+# Pre-releases (a version with a hyphen, 1.0.0-rc.1) go to the npm dist-tag `next`, never `latest`.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Recovery: run verify, publish and publish-release again for this existing tag (vX.Y.Z or vX.Y.Z-rc.N). Leave empty to run release-please.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+# Never cancel a release half way.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # The release pull request, and the tag and draft release when it was merged. `tag` is empty on every run that did not
+  # release (and the recovery dispatch passes its own).
+  release-please:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # the default token is not used: the App's token does the writing
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: app-token
+        if: ${{ !inputs.tag }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.CLAUDE_CODE_UPDATE_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - id: release-please
+        if: ${{ !inputs.tag }}
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      # Only a well-formed tag travels on: the later jobs use it to check out, to publish and to edit the release.
+      # It runs when the action failed too: the action can fail after it made the tag, and that release must not stall unseen.
+      - id: tag
+        if: ${{ !cancelled() }}
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          CREATED: ${{ steps.release-please.outputs.release_created }}
+          CREATED_TAG: ${{ steps.release-please.outputs.tag_name }}
+        run: |
+          tag=""
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [ "$CREATED" = true ]; then
+            tag="$CREATED_TAG"
+          fi
+          if [ -n "$tag" ] && [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::Unexpected tag: $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then echo "Releasing $tag" >> "$GITHUB_STEP_SUMMARY"; fi
+
+  # Everything that must hold before anything leaves the repository. No secret, no id-token.
+  verify:
+    needs: release-please
+    if: needs.release-please.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      # The tag is the version, in package.json and in the manifest, and the tagged commit is on main.
+      - env:
+          TAG: ${{ needs.release-please.outputs.tag }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          manifest=$(node -p "require('./.release-please-manifest.json')['.']")
+          if [ "v$version" != "$TAG" ] || [ "$manifest" != "$version" ]; then
+            echo "::error::Tag $TAG, package.json $version and the manifest $manifest must be the same version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$TAG is not on main"
+            exit 1
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      # The whole suite, which includes test/package.test.ts (what the package contains) and test/release.test.ts.
+      - run: npm test
+
+  # The package, from a clean checkout where no dependency is installed: code of a dev dependency that runs in verify
+  # cannot change what gets published. The artifact outlives the 30 days an approval of the environment may wait.
+  pack:
+    needs: release-please
+    if: needs.release-please.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      file: ${{ steps.pack.outputs.file }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
+      - id: pack
+        run: |
+          version=$(node -p "require('./package.json').version")
+          mkdir "$RUNNER_TEMP/package"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+          file="pi-provider-claude-$version.tgz"
+          test -f "$RUNNER_TEMP/package/$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/package/$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+          retention-days: 35
+
+  # The only job that can ask for the OIDC token. npm accepts it only from this repository, this workflow file and the
+  # environment `npm` (the trusted publisher of the package, set on npmjs.com). Provenance is added by npm itself.
+  publish:
+    needs: [release-please, verify, pack]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      id-token: write # the OIDC token npm exchanges for a publish credential
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # npm 11.5.1 is the first with trusted publishing; the same npm as ci.yml.
+      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
+      - env:
+          TAG: ${{ needs.release-please.outputs.tag }}
+          FILE: ${{ needs.pack.outputs.file }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
+        run: |
+          case "$FILE" in pi-provider-claude-[0-9]*.tgz) ;; *) echo "::error::Unexpected file $FILE"; exit 1 ;; esac
+          tarball="$RUNNER_TEMP/package/$FILE"
+          echo "$SHA256  $tarball" | sha256sum --check --strict
+          # What is published is what the tag says, read from the tarball itself.
+          VERSION=$(tar -xzOf "$tarball" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "::error::The tarball is $VERSION but the tag is $TAG"
+            exit 1
+          fi
+          # A pre-release (any version with a hyphen) never takes `latest`: only `next`.
+          case "$VERSION" in *-*) dist_tag=next ;; *) dist_tag=latest ;; esac
+          # The reads use no credentials: the placeholder token setup-node writes is not for them.
+          ask() { NPM_CONFIG_USERCONFIG=/dev/null npm view "$@" 2>&1; }
+          # Already there (a re-run, or the first version, published by hand): fine when it is this very file.
+          if seen=$(ask "pi-provider-claude@$VERSION" dist.integrity); then
+            mine=$(node -p "'sha512-' + require('crypto').createHash('sha512').update(require('fs').readFileSync(process.argv[1])).digest('base64')" "$tarball")
+            if [ "$seen" != "$mine" ]; then
+              echo "::error::pi-provider-claude@$VERSION is on npm with other contents ($seen, not $mine)"
+              exit 1
+            fi
+            echo "pi-provider-claude@$VERSION is already on npm; not published again." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$seen" == *E404* ]]; then
+            # Recovering an old tag must not move `latest` back to it.
+            if [ "$dist_tag" = latest ]; then
+              if current=$(ask pi-provider-claude dist-tags --json); then
+                node -e '
+                  const parts = (version) => version.split("-")[0].split(".").map(Number);
+                  const [current, next] = [JSON.parse(process.argv[1]).latest ?? "0.0.0", process.argv[2]].map(parts);
+                  const at = next.findIndex((part, index) => part !== current[index]);
+                  process.exit(at !== -1 && next[at] < current[at] ? 1 : 0);
+                ' "$current" "$VERSION" || { echo "::error::latest is already newer than $VERSION ($current)"; exit 1; }
+              elif [[ "$current" != *E404* ]]; then
+                echo "::error::Could not ask npm for the dist-tags: $current"
+                exit 1
+              fi
+            fi
+            npm publish "$tarball" --tag "$dist_tag" --provenance --access public
+            echo "Published pi-provider-claude@$VERSION with the dist-tag $dist_tag." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Could not ask npm about pi-provider-claude@$VERSION: $seen"
+            exit 1
+          fi
+          # npm may give the very first version of a package `latest` whatever --tag says: not an error, but said out loud.
+          tags=""
+          for _ in 1 2 3 4 5; do
+            if tags=$(NPM_CONFIG_USERCONFIG=/dev/null npm view pi-provider-claude dist-tags --json 2>/dev/null) && [ -n "$tags" ]; then break; fi
+            sleep 3
+          done
+          echo "dist-tags: ${tags:-unknown}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$dist_tag" = next ] && node -e 'process.exit(JSON.parse(process.argv[1]).latest === process.argv[2] ? 0 : 1)' "${tags:-null}" "$VERSION" 2>/dev/null; then
+            echo "::warning::npm put the pre-release $VERSION on latest (the first publish of a package). It moves to the stable version when that is published; see docs/releasing.md."
+          fi
+
+  # Last: the draft becomes the published release (immutable when the repository setting is on; the tag is locked from here).
+  publish-release:
+    needs: [release-please, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # edits the release to published; nothing else is written
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag }}
+        run: |
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false ]; then
+            echo "The release $TAG is already published." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          case "$TAG" in
+            *-*) gh release edit "$TAG" --draft=false --prerelease --verify-tag ;;
+            *) gh release edit "$TAG" --draft=false --prerelease=false --latest --verify-tag ;;
+          esac
+          echo "Published the release $TAG: $(gh release view "$TAG" --json url,isImmutable --jq '"\(.url), immutable: \(.isImmutable)"')" >> "$GITHUB_STEP_SUMMARY"
+
+  # A tag exists but the release did not finish: one issue per tag, so it is not missed.
+  alert:
+    needs: [release-please, verify, pack, publish, publish-release]
+    if: ${{ always() && needs.release-please.outputs.tag != '' && needs.publish-release.result != 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write # opens the one issue
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Release $TAG did not finish"
+          if ! open=$(gh issue list --state open --limit 100 --json title --jq '.[].title'); then
+            echo "::error::Could not list the open issues."
+            exit 1
+          fi
+          if ! grep -qxF "$title" <<< "$open"; then
+            gh issue create --title "$title" --body "The release workflow stopped after the tag $TAG was created: its GitHub release is still a draft, or npm has no such version. Run: $RUN. Recovery: docs/releasing.md, 'If a release did not finish'."
+          fi
