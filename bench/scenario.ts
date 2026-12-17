@@ -3,6 +3,7 @@
 // then pi is closed and started again on the same session and one more prompt is sent. Short and long differ only in the size
 // of the text: the prompts, the two files the tools read and the answers.
 import type { Captured, Reply } from '../test/conformance/mock-api.ts';
+import { isConversation } from './metrics.ts';
 
 export const SIZES = ['short', 'long'] as const;
 export type Size = (typeof SIZES)[number];
@@ -52,7 +53,7 @@ export function lastUserText(body: any): string {
   return typeof last?.content === 'string' ? last.content : JSON.stringify(last?.content ?? '');
 }
 
-const hasToolResult = (body: any): boolean => {
+export const hasToolResult = (body: any): boolean => {
   const last = [...(body.messages ?? [])].reverse().find((m: any) => m.role === 'user');
   return Array.isArray(last?.content) && last.content.some((block: any) => block?.type === 'tool_result');
 };
@@ -78,4 +79,22 @@ export function replyFor(size: Size, request: Captured): Reply {
   }
   const label = text.includes(MARKERS[2]) ? 'Summary after the restart' : 'The second is longer';
   return { blocks: [{ type: 'text', text: answerText(size, label) }] };
+}
+
+/** The turns of the conversation requests, in order: the first prompt and its tool round, the follow-up, the prompt after the restart. */
+export const EXPECTED_TURNS = ['first', 'first', 'follow-up', 'resumed'] as const;
+
+/**
+ * Whether a run really played the scenario, from what the scripted API captured (the turn, the request and whether it answered with
+ * tool calls): the conversation requests are the expected ones, in order, and the first was answered with tool calls that the second
+ * answers with a tool_result. Returns why not, or nothing. Auxiliary requests (titles, quota checks) are not counted.
+ */
+export function checkScenario(captured: Array<{ turn: string; body: any; toolCalled: boolean }>): string | undefined {
+  const conversation = captured.filter((c) => isConversation(c.body));
+  const turns = conversation.map((c) => c.turn);
+  if (conversation.length !== EXPECTED_TURNS.length) return `expected ${EXPECTED_TURNS.length} conversation requests, saw ${conversation.length}${turns.length ? ` (${turns.join(', ')})` : ''}`;
+  if (turns.some((turn, i) => turn !== EXPECTED_TURNS[i])) return `expected the conversation requests in the order ${EXPECTED_TURNS.join(', ')}, saw ${turns.join(', ')}`;
+  if (!conversation[0]!.toolCalled) return 'no tool round: the first request was not answered with tool calls';
+  if (!hasToolResult(conversation[1]!.body)) return 'no tool round: the second request does not carry a tool_result';
+  return undefined;
 }
