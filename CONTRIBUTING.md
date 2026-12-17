@@ -32,6 +32,7 @@ CI runs the typecheck, the tests, pi's oldest, dev and newest supported versions
 
 - Keep one pull request to one change. Say what and why, and link the issue.
 - Add or update tests that show the change works. Test the behavior a user sees, not the internals.
+- Name a test file after what it tests, not after a review or a task. When a test must wait for something to happen, wait for it with `until()` from `test/fixtures/until.ts` instead of a fixed sleep; keep a sleep only where the test is about time passing or nothing happening.
 - Update the docs and help text that describe the change.
 - Write the title in the style of the history: `fix: ...`, `feat: ...`, `docs: ...`, `test: ...`, `ci: ...`, `chore: ...`.
 - Fill in the pull request template.
