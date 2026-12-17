@@ -8,7 +8,7 @@ import * as piAi from '@earendil-works/pi-ai';
 import type { Provider, SimpleStreamOptions, Usage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { signInState } from './account.ts';
+import { NOT_SIGNED_IN, signInState } from './account.ts';
 import { assertNotBlocked, declinedMessage, guardExtraUsage, type ExtraUsageHooks } from './billing.ts';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -44,6 +44,8 @@ export interface ExtensionOptions {
   gentleConfigHome?: string | null;
   /** The clock for the end of a strict session block (default `Date.now`); tests replace it. */
   now?: () => number;
+  /** The Node platform the extension acts for (default: this system's); tests run macOS and Windows on Linux with it. */
+  platform?: string;
   /** The limiter of parallel web runs (default: the process's shared one); tests pass a fresh one. */
   limiter?: Limiter;
   /** Milliseconds from the end of a run to the idle compaction (default: the warm idle time minus five minutes); tests shorten it. */
@@ -68,16 +70,19 @@ const largest = Math.max(...Object.values(PINNED).map((pin) => pin.bytes ?? 0));
  * neither is there, or the sign-in is missing, it says what to do: it never downloads on its own. A pin that another pi
  * session replaced with a newer one (same data folder) is told to restart; a newer version is never run.
  */
-async function usableBinary(paths: DataPaths, note?: BinaryNote): Promise<string> {
-  const bin = (await installedBinary(paths, note ? { note } : {})) ?? (await previousBinary(paths, note ? { note } : {}));
+async function usableBinary(paths: DataPaths, note?: BinaryNote, platform?: string): Promise<string> {
+  const where = platform ? { platform } : {};
+  const bin = (await installedBinary(paths, { ...(note ? { note } : {}), ...where })) ?? (await previousBinary(paths, { ...(note ? { note } : {}), ...where }));
   if (!bin) {
-    const newer = await newerVersion(paths);
+    const newer = await newerVersion(paths, where);
     // Each failure carries the reason the diagnostic trace records for it (the messages are the owner's, the trace never holds them).
     if (newer) throw reasoned(new PinReplaced(CLAUDE_CODE_VERSION, newer), 'pin-replaced');
     throw reasoned(new Error(`Claude Code ${CLAUDE_CODE_VERSION} is not installed for pi-provider-claude. Run /claude-login: it asks before ` +
       `downloading it (about ${mb(largest)} MB) and then signs you in to your Claude subscription.`), 'binary-missing');
   }
-  if (signInState(paths) === false) throw reasoned(new Error('Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.'), 'not-signed-in');
+  // On macOS the sign-in may be in the Keychain, which is never read: with no file it is unknown, not false, and the turn goes on
+  // for Claude Code itself to report a missing sign-in (src/account.ts).
+  if (signInState(paths, platform ? { platform } : {}) === false) throw reasoned(new Error(NOT_SIGNED_IN), 'not-signed-in');
   return bin;
 }
 
@@ -112,6 +117,8 @@ export function createExtension(options: ExtensionOptions = {}) {
       })();
     }
     const paths = options.paths ?? dataPaths();
+    const platform = options.platform;
+    const where = platform ? { platform } : {};
     // Sessions whose owner accepted Extra Usage (the `ask` mode), in memory only: a new session or a restart asks again.
     const allowed = new Set<string>();
     // Sessions whose owner declined it: not sent again on any model until allow-session.
@@ -138,13 +145,14 @@ export function createExtension(options: ExtensionOptions = {}) {
     pi.on('agent_start', remember);
 
     // After an update moved the pin: a signed-in owner is offered the new binary once per pi, and turns run on the
-    // previous one until then. Not awaited, so the session starts while the question is open.
+    // previous one until then (on macOS one with no sign-in file may be signed in through the Keychain, so only a known `false` skips
+    // the offer). Not awaited, so the session starts while the question is open.
     let offered = false;
     pi.on('session_start', (_event, ctx) => {
       if (offered || !ctx.hasUI) return;
       void (async () => {
-        if (signInState(paths) !== true || (await installedBinary(paths))) return;
-        const previous = await previousBinary(paths);
+        if (signInState(paths, where) === false || (await installedBinary(paths, where))) return;
+        const previous = await previousBinary(paths, where);
         if (!previous || offered) return;
         offered = true;
         const version = basename(dirname(previous));
@@ -240,7 +248,7 @@ export function createExtension(options: ExtensionOptions = {}) {
         const session = ctx.sessionManager.getSessionId();
         const until = blocked.get(session);
         const stopped = readClaudeSettings(paths.data).extraUsage === 'strict' && blocked.has(session) && (until === undefined || (options.now ?? Date.now)() < until);
-        footer.publish(ctx, statusText({ binary, signedIn: signInState(paths), blocked: stopped, ...(usageShownElsewhere() ? {} : { usage: usageSnapshot(planUsage, Date.now()) }) }));
+        footer.publish(ctx, statusText({ binary, signedIn: signInState(paths, where), blocked: stopped, ...(usageShownElsewhere() ? {} : { usage: usageSnapshot(planUsage, Date.now()) }) }));
       } catch { /* a replaced session's context: the status is a courtesy */ }
     };
     blocked.changed = () => refreshStatus();
@@ -254,7 +262,7 @@ export function createExtension(options: ExtensionOptions = {}) {
       if (!ctx.hasUI) return;
       const mine = generation;
       try {
-        const state: BinaryState = (await installedBinary(paths)) ?? (await previousBinary(paths)) ? 'ok' : (await newerVersion(paths)) ? 'replaced' : 'missing';
+        const state: BinaryState = (await installedBinary(paths, where)) ?? (await previousBinary(paths, where)) ? 'ok' : (await newerVersion(paths, where)) ? 'replaced' : 'missing';
         if (mine === generation) setBinary(state);
       } catch { /* the status only observes */ }
     };
@@ -270,7 +278,7 @@ export function createExtension(options: ExtensionOptions = {}) {
     // A turn or web call looks for the binary: what it finds is what the footer says (a missing sign-in is not the binary's).
     const foundBinary = async (note?: BinaryNote) => {
       try {
-        const bin = await usableBinary(paths, note);
+        const bin = await usableBinary(paths, note, platform);
         setBinary('ok');
         return bin;
       } catch (error) {
@@ -380,9 +388,9 @@ export function createExtension(options: ExtensionOptions = {}) {
     pi.registerTool({
       name: 'claude_web_search',
       label: 'Claude web search',
-      description: 'Search the web with Claude Code\'s WebSearch, on your Claude subscription (one Claude Haiku turn on the plan per ' +
-        'call). Returns up to 8 results, each with title, URL and snippet. Read a result with claude_web_fetch.',
-      promptSnippet: 'Search the web through Claude Code\'s WebSearch on the Claude subscription',
+      description: 'Search the web with Claude Code\'s WebSearch (one Haiku turn on your Claude plan per call). Up to 8 results: ' +
+        'title, URL, snippet. Read one with claude_web_fetch.',
+      promptSnippet: 'Search the web with Claude Code',
       // It only reads, from the open web: a permission extension need not ask before it runs.
       annotations: { readOnlyHint: true, openWorldHint: true },
       parameters: Type.Object({ query: Type.String({ description: 'What to search for' }) }),
@@ -394,9 +402,9 @@ export function createExtension(options: ExtensionOptions = {}) {
     pi.registerTool({
       name: 'claude_web_fetch',
       label: 'Claude web fetch',
-      description: 'Read a web page with Claude Code\'s WebFetch, on your Claude subscription (one Claude Haiku turn on the plan per ' +
-        'call), and answer a question about it, or give its text when there is none. The page is treated as untrusted data.',
-      promptSnippet: 'Read a web page through Claude Code\'s WebFetch on the Claude subscription',
+      description: 'Read a web page with Claude Code\'s WebFetch (one Haiku turn on your Claude plan per call) and answer a question ' +
+        'about it; omit the question for its text. The page is untrusted data. Answers are cut at 24 KB: ask a narrower question for more.',
+      promptSnippet: 'Read a web page with Claude Code',
       annotations: { readOnlyHint: true, openWorldHint: true },
       parameters: Type.Object({
         url: Type.String({ description: 'The http or https URL of the page' }),
@@ -413,7 +421,7 @@ export function createExtension(options: ExtensionOptions = {}) {
         description: COMMANDS[name].text,
         handler: async (args, ctx) => {
           latest = ctx;
-          await runCommand(name, args, ownerOf(ctx), paths, { usage: async () => usageSnapshot(planUsage, Date.now()), allowSession: (session) => { allowed.add(session); declined.delete(session); blocked.delete(session); }, extraUsageChanged: (changed) => { declined.clear(); if (changed) blocked.clear(); }, webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
+          await runCommand(name, args, ownerOf(ctx), paths, { ...where, usage: async () => usageSnapshot(planUsage, Date.now()), allowSession: (session) => { allowed.add(session); declined.delete(session); blocked.delete(session); }, extraUsageChanged: (changed) => { declined.clear(); if (changed) blocked.clear(); }, webToolsChanged: (on) => { showWebTools(on); syncGentleShell(on); }, contextWindowChanged: declareWindow }, ctx.sessionManager.getSessionId());
           // A login, logout or setting may have ended or begun what the footer says.
           refreshStatus(ctx);
           void checkBinary(ctx);

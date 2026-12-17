@@ -18,7 +18,7 @@ import { PENDING_NOTE, UsageTracker, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA, us
 import { loadGentleShell, type GentleShell } from './load.ts';
 
 const dir = process.env.GENTLE_SHELL_DIR;
-const skip = !dir && 'GENTLE_SHELL_DIR is not set (the directory of an installed gentle-pi, e.g. <prefix>/node_modules/gentle-pi: see "Gentle Shell updates" in the README)';
+const skip = !dir && 'GENTLE_SHELL_DIR is not set (the directory of an installed gentle-pi, e.g. <prefix>/node_modules/gentle-pi: see "Gentle Shell updates" in docs/maintaining.md)';
 // Not loaded when skipped: a run without Gentle Shell never touches it.
 const gs: GentleShell = dir ? await loadGentleShell(dir) : (undefined as never);
 

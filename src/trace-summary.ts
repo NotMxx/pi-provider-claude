@@ -63,6 +63,8 @@ export interface TraceSummary {
   binary: BinaryTotals;
   /** The API-equivalent cost of the turns that had one; `unpricedTurns`: answered turns with no price (priced false, or no `priced` field). */
   cost: { total: number; pricedTurns: number; unpricedTurns: number };
+  /** The latest percent used of the 5-hour and the weekly plan window that a turn's end carried (a window no turn had a figure for is absent). */
+  plan: { fiveHourPercent?: number; weekPercent?: number };
   /** The system-prompt reminders sent to warm or resumed processes: how many, their characters in all, and the largest. */
   reminders: { count: number; chars: number; largest?: { t: string; chars: number } };
   /** How long the new processes took from spawn to ready, for those that said (`readyMs`): the median, and the slowest. */
@@ -130,7 +132,7 @@ export function summarizeTrace(text: string): TraceSummary {
     turns: 0, cacheRead: 0, cacheWrite: 0, newProcesses: [], breaks: [], tokensLost: 0, ends: {}, idleCompactions: [], errors: {}, errorTurns: [],
     toolUse: { turns: 0, emitted: 0, answered: 0, unmatched: 0, orphans: 0, byId: 0, byArgs: 0, refused: 0 }, plateaus: [], endedBy: {}, externalEnds: [],
     binary: { lockWaits: 0, tookOver: 0, timedOut: 0, longestWaitMs: 0, usesRegistered: 0, recordsSwept: 0, foldersRemoved: 0 },
-    cost: { total: 0, pricedTurns: 0, unpricedTurns: 0 }, reminders: { count: 0, chars: 0 }, starts: { count: 0, medianMs: 0 }, malformed: 0, truncated: false,
+    cost: { total: 0, pricedTurns: 0, unpricedTurns: 0 }, plan: {}, reminders: { count: 0, chars: 0 }, starts: { count: 0, medianMs: 0 }, malformed: 0, truncated: false,
   };
   const startTimes: number[] = [];
   const created: { t: string; process: string; turn: Turn }[] = [];
@@ -189,6 +191,7 @@ export function summarizeTrace(text: string): TraceSummary {
         else if (e.priced === false || (typeof e.reason !== 'string' && e.priced === undefined)) summary.cost.unpricedTurns++;
         summary.cacheRead += read;
         summary.cacheWrite += written;
+        for (const key of ['fiveHourPercent', 'weekPercent'] as const) { const percent = counter(e[key]); if (percent !== undefined && percent >= 0) summary.plan[key] = percent; }
         if (written > BREAK_FLOOR && written > read) {
           summary.breaks.push({ t, tokens: written, reasons: [...turn.skips, ...(turn.decision ? [`${turn.decision}${missNote(turn)}`] : [])],
             ...(typeof e.cacheMissReason === 'string' && /^[a-z_]{1,64}$/.test(e.cacheMissReason) ? { cacheMissReason: e.cacheMissReason } : {}) });
@@ -303,6 +306,8 @@ export function formatTraceSummary(s: TraceSummary, file: string): string {
     ...(s.starts.count && s.starts.slowest ? [`Process start (spawn to ready), ${s.starts.count} timed: median ${seconds(s.starts.medianMs)}, slowest ${seconds(s.starts.slowest.ms)} (${s.starts.slowest.process} at ${s.starts.slowest.t})`] : []),
     ...(s.cost.pricedTurns ? [`API-equivalent cost: $${Number(s.cost.total.toFixed(4))} over ${s.cost.pricedTurns} turn${s.cost.pricedTurns === 1 ? '' : 's'}${s.cost.unpricedTurns ? ` (${s.cost.unpricedTurns} not priced)` : ''}`]
       : s.cost.unpricedTurns ? [`API-equivalent cost: not priced on any of the ${s.cost.unpricedTurns} turn${s.cost.unpricedTurns === 1 ? '' : 's'} (the setting was off, or the trace is from before it)`] : []),
+    ...(s.plan.fiveHourPercent !== undefined || s.plan.weekPercent !== undefined
+      ? [`Plan used at the last report: ${[...(s.plan.fiveHourPercent !== undefined ? [`5 hours ${s.plan.fiveHourPercent}%`] : []), ...(s.plan.weekPercent !== undefined ? [`week ${s.plan.weekPercent}%`] : [])].join(', ')}`] : []),
     ...(s.idleCompactions.length ? [`Idle compactions: ${s.idleCompactions.length}`, ...s.idleCompactions.slice(0, LISTED).map((c) =>
       `  ${c.t}  ${c.outcome}${c.reason ? ` (${c.reason})` : ''}  ${count(c.tokensBefore)} tokens` +
       `${c.cacheRead !== undefined ? `  cache ${count(c.cacheRead)} read, ${count(c.cacheWrite!)} written` : ''}  ${(c.ms / 1000).toFixed(1)} s`), ...more(s.idleCompactions)] : []),

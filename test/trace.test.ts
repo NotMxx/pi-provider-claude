@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { dataPaths } from '../src/env.ts';
 import { openTrace } from '../src/trace.ts';
+import { assertMode } from './fixtures/platform.ts';
 import { scratch } from './fixtures/scratch.ts';
 
 test('the trace file is named after the sanitized session id, or no-session, in a 0700 folder with 0600 files', () => {
@@ -17,8 +18,8 @@ test('the trace file is named after the sanitized session id, or no-session, in 
   assert.equal(names.length, 3);
   assert.deepEqual(names.filter((n) => !n.startsWith('.._.._evil_.._x-')), ['2026-12-14T06-23_abc.jsonl', 'no-session.jsonl'], 'a safe id keeps its plain name');
   assert.match(names.find((n) => n.startsWith('.._.._evil_.._x-'))!, /^\.\._\.\._evil_\.\._x-[0-9a-f]{12}\.jsonl$/);
-  assert.equal(statSync(paths.traceDir).mode & 0o777, 0o700);
-  assert.equal(statSync(join(paths.traceDir, 'no-session.jsonl')).mode & 0o777, 0o600);
+  assertMode(paths.traceDir, 0o700);
+  assertMode(join(paths.traceDir, 'no-session.jsonl'), 0o600);
   const [line] = readFileSync(join(paths.traceDir, '2026-12-14T06-23_abc.jsonl'), 'utf8').trim().split('\n');
   const { t, ...event } = JSON.parse(line!);
   assert.equal(new Date(t).toISOString(), t);

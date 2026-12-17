@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { hideAccountEmail } from '../src/privacy.ts';
+import { assertMode, POSIX_ONLY } from './fixtures/platform.ts';
 import { scratch } from './fixtures/scratch.ts';
 
 function config(value: unknown): { dir: string; file: string } {
@@ -17,7 +18,7 @@ test('the account email is removed from Claude Code\'s config, and everything el
   const { dir, file } = config({ oauthAccount: { accountUuid: 'a', emailAddress: 'owner@example.invalid', fullName: 'Owner' }, userID: 'u' });
   hideAccountEmail(dir);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { oauthAccount: { accountUuid: 'a', fullName: 'Owner' }, userID: 'u' });
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assertMode(file, 0o600);
 });
 
 test('a config without the email is left untouched, and a missing or unreadable one is no error', () => {
@@ -35,7 +36,7 @@ test('a config without the email is left untouched, and a missing or unreadable 
   assert.equal(readFileSync(file, 'utf8'), '{not json');
 });
 
-test('a config that cannot be written is left as it is, with no error and no temporary file left behind', () => {
+test('a config that cannot be written is left as it is, with no error and no temporary file left behind', { skip: POSIX_ONLY }, () => {
   const { dir, file } = config({ oauthAccount: { emailAddress: 'owner@example.invalid' } });
   const text = readFileSync(file, 'utf8');
   chmodSync(dir, 0o500);
@@ -48,7 +49,7 @@ test('a config that cannot be written is left as it is, with no error and no tem
   assert.deepEqual(readdirSync(dir), ['.claude.json']);
 });
 
-test('other shapes of config are not written, and a linked config is not followed', () => {
+test('other shapes of config are not written, and a linked config is not followed', { skip: POSIX_ONLY }, () => {
   for (const value of [{ oauthAccount: null }, [], 'x', null]) {
     const { dir, file } = config(value);
     const before = statSync(file).mtimeMs;

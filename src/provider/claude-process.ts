@@ -7,6 +7,7 @@
 // answered only when pi's own agent loop has run the tool, so the call waits as long as that takes. No extra process,
 // socket, proxy or secret.
 import { spawn, type ChildProcess } from 'node:child_process';
+import { killTree } from '../process-tree.ts';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -41,6 +42,10 @@ export interface ClaudeLaunch {
   cwd: string;
   /** Where the private folder for the session file goes. */
   runDir: string;
+  /** The Node platform (default: this system's): how the process is ended, which is by its tree on Windows. */
+  platform?: string;
+  /** Starts the process (default: `child_process.spawn`); a test replaces it. */
+  spawn?: typeof spawn;
 }
 
 export const SERVER = 'pi';
@@ -118,6 +123,8 @@ export class ClaudeProcess {
   /** The `uuid` of the transcript entry of the last answer the provider read: `stop` waits for it to be on disk when the record is kept. */
   entry?: string;
   private keeps = false;
+  private platform: string;
+  private starter: typeof spawn;
   private configDir?: string;
   private mark: string;
   /** The mark of the session this process resumes, which was put back in Claude Code's folder for it (see `RECORD`). */
@@ -175,7 +182,10 @@ export class ClaudeProcess {
 
     // With Claude Code's context off, the model sees only what pi sends: not the account email either.
     if (!launch.claudeCodeContext && this.configDir) hideAccountEmail(this.configDir);
-    this.child = spawn(launch.claudePath, args, { cwd: launch.cwd, env: launch.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    this.platform = launch.platform ?? process.platform;
+    this.starter = launch.spawn ?? spawn;
+    // `windowsHide`: on Windows a console program started from one without a console would open a window of its own.
+    this.child = this.starter(launch.claudePath, args, { cwd: launch.cwd, env: launch.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     let stderr = '';
     this.child.stderr!.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
     this.child.stdin!.on('error', () => { /* reported through the exit */ });
@@ -426,13 +436,18 @@ export class ClaudeProcess {
     }
     void this.request({ subtype: 'interrupt' });
     this.child.stdin!.end();
-    const timer = setTimeout(() => this.child.kill('SIGKILL'), this.graceMs);
+    const timer = setTimeout(() => this.end(), this.graceMs);
     await this.exited;
     clearTimeout(timer);
   }
 
   kill() {
-    if (!this.closed) this.child.kill('SIGKILL');
+    if (!this.closed) this.end();
+  }
+
+  /** Ends the process, and on Windows what it started, which `child.kill()` leaves running. */
+  private end() {
+    killTree(this.child, { platform: this.platform, spawn: this.starter });
   }
 
   get alive() {

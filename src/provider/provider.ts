@@ -47,6 +47,7 @@ import * as piAi from '@earendil-works/pi-ai';
 import type {
   AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions, TextContent, ThinkingContent, ToolCall, TranscriptContext,
 } from '@earendil-works/pi-ai';
+import { isNotLoggedIn, NOT_SIGNED_IN } from '../account.ts';
 import { claudeEnv, PROVIDER_ID, type DataPaths } from '../env.ts';
 import {
   assertNotBlocked, classifiedMessage, declinedMessage, EXTRA_USAGE_REJECTION, guardExtraUsage, limitMessage, billedToExtraUsage, sideTurnMessage,
@@ -227,6 +228,10 @@ type Pooled = ClaudeProcess & {
   born: number;
 };
 /** What a process was started with that cannot change inside it, by name (`configKey` is their digest). */
+/** The latest percent used (to a tenth) of the plan's 5-hour and weekly windows that Claude Code reported; a window it gave no figure for is absent. */
+type PlanPercent = { fiveHourPercent?: number; weekPercent?: number };
+/** What a turn learned that its end records in the trace. */
+type Reported = { cacheMissReason?: string; entry?: string; priced?: boolean; plan?: PlanPercent };
 type Config = { effort: boolean; maxTokens?: number; claudeCodeContext: boolean };
 
 /**
@@ -251,6 +256,8 @@ export const MAX_FOLLOW_UPS = 8;
 type Side = { proc?: Pooled; extraUsage?: boolean };
 /** How many sessions' last turns are kept at once; the oldest is forgotten first. */
 const MAX_RECORDED = 16;
+/** The least time between two parses of a tool call's partial arguments while it streams. */
+const ARGUMENT_PARSE_MS = 50;
 type SystemState = { messages: Message[]; keys: string[] };
 /** The system messages a new process has been told when it starts: their keys, how many its prompt is made of, and the reminder characters it took. */
 type Held = { keys: string[]; spawned: number; reminded: number };
@@ -294,6 +301,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   // The turns of each session whose cache is mostly written (see observe.ts), and the plan usage each session was last told.
   const watch = new CacheWatch();
   const usageSeen = new Map<string, string>();
+  // The latest percent used of the 5-hour and the weekly plan window each session was told, which each turn's end records.
+  const planSeen = new Map<string, PlanPercent>();
   const idOf = (p: Pooled) => p.sessionId.slice(0, 8);
 
   /**
@@ -337,26 +346,40 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     void p.exited.then(() => retiring.delete(p));
   }
 
+  /**
+   * What the first turn cleans up, once the turn's request is written (or the turn failed before it): the scans read folders, and
+   * the first request must not wait for them. They run on the next turn of the event loop, so the request is already on its way.
+   */
+  let swept = false;
+  function sweepOnce() {
+    if (swept) return;
+    swept = true;
+    setImmediate(() => {
+      try {
+        // Session files a dead pi left behind; a live one's are its own.
+        try {
+          for (const name of readdirSync(paths.runDir)) {
+            const pid = /^\d+$/.test(name) ? Number(name) : undefined;
+            if (pid === undefined || (pid !== process.pid && !isAlive(pid))) {
+              // What Claude Code recorded for the processes of a pi that died: their own exit did not remove it.
+              try {
+                for (const mark of readdirSync(join(paths.runDir, name))) if (mark.endsWith(RECORD)) removeRecords(paths.configDir, mark.slice(0, -RECORD.length));
+              } catch { /* not a folder */ }
+              rmSync(join(paths.runDir, name), { recursive: true, force: true });
+            }
+          }
+        } catch { /* no run folder yet */ }
+        pruneContext(paths.contextDir);
+        pruneTranscripts(paths.transcriptDir);
+        removeStaleRecords(paths.configDir);
+      } catch { /* a cleanup that fails is tried again by the next pi: it never fails a turn */ }
+    });
+  }
+
   /** Background work starts with the first turn, never when the extension loads. */
   function start() {
     if (started) return;
     started = true;
-    // Session files a dead pi left behind; a live one's are its own.
-    try {
-      for (const name of readdirSync(paths.runDir)) {
-        const pid = /^\d+$/.test(name) ? Number(name) : undefined;
-        if (pid === undefined || (pid !== process.pid && !isAlive(pid))) {
-          // What Claude Code recorded for the processes of a pi that died: their own exit did not remove it.
-          try {
-            for (const mark of readdirSync(join(paths.runDir, name))) if (mark.endsWith(RECORD)) removeRecords(paths.configDir, mark.slice(0, -RECORD.length));
-          } catch { /* not a folder */ }
-          rmSync(join(paths.runDir, name), { recursive: true, force: true });
-        }
-      }
-    } catch { /* no run folder yet */ }
-    pruneContext(paths.contextDir);
-    pruneTranscripts(paths.transcriptDir);
-    removeStaleRecords(paths.configDir);
     // A process waiting for one of pi's tools is kept as long as the tool may take; an idle one for idleMs, or
     // oneShotIdleMs when it started with no tools.
     const expired = (p: Pooled) => Date.now() - p.lastUsed > (p.awaiting.length ? 24 * 3600_000 : p.oneShot ? oneShotIdleMs : idleMs);
@@ -389,7 +412,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
     const startedAt = Date.now();
     // What the API reported about the response that the trace records (see `cacheMissReason`); `priced`: the turn's cost was asked for
     // (the API-equivalent cost is on) and whether the catalog had a price for the model.
-    const reported: { cacheMissReason?: string; entry?: string; priced?: boolean } = {};
+    const reported: Reported = {};
     // Where the turn is, which names the cause of a failure that nothing more specific does (see `classifyFailure`).
     let stage: Stage = 'setup';
     // What the trace compares this turn with (computed only when it is on): how the last answer's tool calls were answered, how
@@ -409,7 +432,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           tr('tool-use', { process: proc && idOf(proc), ...(accounting ?? {}), byId: matches?.byId ?? 0, byArgs: matches?.byArgs ?? 0, refused: matches?.refused ?? 0 });
         }
         tr('turn-end', {
-          ...usageFields(output, proc, startedAt, reported.cacheMissReason), ...(why ?? {}), ...(toolUses ? { toolUses } : {}),
+          model: model.id, ...(effortOf(model, opts.reasoning) ? { effort: effortOf(model, opts.reasoning) } : {}),
+          ...usageFields(output, proc, startedAt, reported.cacheMissReason), ...(reported.plan ?? {}), ...(why ?? {}), ...(toolUses ? { toolUses } : {}),
           ...(reported.priced !== undefined ? { cost: Math.round((output.usage.cost?.total ?? 0) * 1e6) / 1e6, priced: reported.priced } : {}),
         });
         // A turn that answered: is the session's cache mostly being written, turn after turn?
@@ -638,6 +662,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       stage = 'stream';
       proc.seen = fps;
       if (side) side.proc = proc;
+      // The request is written: the first turn's scans can run now.
+      sweepOnce();
       // The request is set up: Claude Code has the input.
       stream.push({ type: 'start', partial: output });
       await consume(proc, model, output, stream, opts, current, sessionKey, reported, tr, side);
@@ -675,6 +701,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         if (signal?.aborted) void proc.stop(); else proc.kill();
       }
       output.stopReason = signal?.aborted ? 'aborted' : 'error';
+      sweepOnce();
       traceEnd(why ?? { reason: 'unclassified', phase: stage });
       output.errorMessage = signal?.aborted ? 'Request was aborted' : e instanceof Error ? e.message : String(e);
       stream.push({ type: 'error', reason: output.stopReason, error: output });
@@ -825,15 +852,18 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
 
   /** Reads one API response from the process and streams it into `output` as pi-ai's events. */
   async function consume(proc: Pooled, model: Model<string>, output: AssistantMessage, stream: AssistantMessageEventStream,
-    opts: SimpleStreamOptions, current: ClaudeSettings, session: string, reported: { cacheMissReason?: string; entry?: string; priced?: boolean }, tr: TraceFn, side?: Side): Promise<void> {
+    opts: SimpleStreamOptions, current: ClaudeSettings, session: string, reported: Reported, tr: TraceFn, side?: Side): Promise<void> {
     const signal = opts.signal;
     // Anthropic block index → the block in `output.content`; a tool call keeps its arguments' JSON text.
-    const open = new Map<number, { index: number; json?: string }>();
+    const open = new Map<number, { index: number; json?: string; parsedAt?: number; took?: number }>();
     // A rejected rate-limit notice comes just before the error result that ends a turn over the plan limit.
     let limit: RateLimitInfo | undefined;
     // Claude Code's own message (model `<synthetic>`) seen in this turn: it never is, or becomes, a response of the API.
     let synthetic = false;
     const usage = output.usage;
+    // What the session was last told of its plan windows goes into this turn's end, even when no report comes with it.
+    const known = planSeen.get(session);
+    if (known) reported.plan = known;
     // The model as the usage is priced: the subscription's (cost 0) unless the owner turned on the API-equivalent cost and
     // the catalog has this model (see cost.ts); a turn is priced with the setting read when it started.
     let priced = model;
@@ -885,6 +915,17 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       if (tr === noTrace) return;
       try {
         const windows = reportedUsage(info, model.id);
+        // The latest figures of the two windows that cover every model, kept for this and the turns that follow.
+        const plan: PlanPercent = { ...planSeen.get(session) };
+        for (const w of windows.windows) {
+          if (w.percent === undefined) continue;
+          if (w.window === 'five_hour') plan.fiveHourPercent = w.percent;
+          if (w.window === 'seven_day') plan.weekPercent = w.percent;
+        }
+        planSeen.delete(session);
+        planSeen.set(session, plan);
+        for (const old of planSeen.keys()) { if (planSeen.size <= MAX_RECORDED) break; planSeen.delete(old); }
+        reported.plan = plan;
         const key = JSON.stringify(windows);
         if (usageSeen.get(session) === key) return;
         usageSeen.delete(session);
@@ -958,6 +999,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
         if (e.type === 'result' && e.is_error) {
           if (limit) throw failure('limit-reached', limitMessage(limit));
           const text = String(e.result ?? ((e.errors ?? []).join('; ') || e.subtype));
+          if (isNotLoggedIn(text)) throw failure('not-signed-in', NOT_SIGNED_IN);
           if (EXTRA_USAGE_REJECTION.test(text)) throw failure('extra-usage-rejected', classifiedMessage(text));
           const api = apiFailure(e, text);
           throw failure(api.reason, `claude: ${text}`, api.detail);
@@ -1027,7 +1069,15 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           } else if (block.type === 'toolCall' && d.type === 'input_json_delta') {
             const piece = String(d.partial_json ?? '');
             at.json += piece;
-            (block as ToolCall).arguments = piAi.parseStreamingJson(at.json) as ToolCall['arguments'];
+            // pi shows the partial arguments, but parsing the whole text again for every piece of a large write costs the square of its
+            // size: it is parsed at most once per `ARGUMENT_PARSE_MS`, and for longer when a parse itself takes longer (a quarter of
+            // the time at most). The text at the end of the block is parsed in full whatever happened here (`toolArguments`).
+            const now = Date.now();
+            if (at.parsedAt === undefined || now - at.parsedAt >= Math.max(ARGUMENT_PARSE_MS, 4 * (at.took ?? 0))) {
+              (block as ToolCall).arguments = piAi.parseStreamingJson(at.json) as ToolCall['arguments'];
+              at.parsedAt = Date.now();
+              at.took = at.parsedAt - now;
+            }
             stream.push({ type: 'toolcall_delta', contentIndex: at.index, delta: piece, partial: output });
           }
         } else if (ev.type === 'content_block_stop') {
@@ -1145,8 +1195,17 @@ export function usageFields(output: AssistantMessage, proc: Pooled | undefined, 
   return {
     process: proc && String(proc.sessionId).slice(0, 8), input: count(usage.input), output: count(usage.output),
     cacheRead: count(usage.cacheRead), cacheWrite: count(usage.cacheWrite), stopReason: output?.stopReason, ms: Date.now() - startedAt,
+    // The cache written by lifetime, only when Claude Code split it: the 5-minute part is what the 1-hour part leaves.
+    ...(cacheSplit(usage) ?? {}),
     ...(cacheMissReason !== undefined ? { cacheMissReason } : {}),
   };
+}
+
+/** The cache written for 5 minutes and for 1 hour, when Claude Code reported the 1-hour part and it fits in what was written. */
+function cacheSplit(usage: Partial<AssistantMessage['usage']>): { cacheWrite5m: number; cacheWrite1h: number } | undefined {
+  const { cacheWrite: all, cacheWrite1h: hour } = usage;
+  const number = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  return number(all) && number(hour) && hour <= all ? { cacheWrite5m: all - hour, cacheWrite1h: hour } : undefined;
 }
 
 /**

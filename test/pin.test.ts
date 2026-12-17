@@ -7,8 +7,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Mismatch, changelogBetween, checkPackage, FINGERPRINT, newer, renderBody, rewrite, run, verifyManifest, type Pin } from '../scripts/pin-claude-code.ts';
-import { fakeClaudeSource, fakePackage } from './fixtures/tarball.ts';
+import { Mismatch, changelogBetween, checkPackage, FINGERPRINT, newer, PLATFORMS, renderBody, rewrite, run, verifyManifest, type Pin } from '../scripts/pin-claude-code.ts';
+import { fakeClaudeSource, fakePackage, fakeWindowsSource } from './fixtures/tarball.ts';
+import { GPG } from './fixtures/platform.ts';
 import { scratch } from './fixtures/scratch.ts';
 
 const root = join(import.meta.dirname, '..');
@@ -22,7 +23,7 @@ test('newer compares release versions by number, and refuses anything else', () 
   assert.throws(() => newer('2.1.346-beta', '2.1.346'), /not a release version/);
 });
 
-test('the key in the repository is Anthropic\'s Claude Code release key, the fingerprint its docs give', () => {
+test('the key in the repository is Anthropic\'s Claude Code release key, the fingerprint its docs give', { skip: GPG }, () => {
   const home = scratch('ppc-pin-gpg-');
   const out = execFileSync('gpg', ['--batch', '--with-colons', '--show-keys', join(root, 'scripts', 'claude-code-release-key.asc')], { env: { ...process.env, GNUPGHOME: home }, encoding: 'utf8' });
   assert.equal(out.split('\n').find((l) => l.startsWith('fpr:'))?.split(':')[9], FINGERPRINT);
@@ -47,13 +48,13 @@ function signer() {
 
 const manifest = (version: string) => Buffer.from(JSON.stringify({ version, platforms: { 'linux-x64': { checksum: 'a'.repeat(64), size: 1 } } }));
 
-test('verifyManifest accepts a manifest signed by the pinned key and returns it', async () => {
+test('verifyManifest accepts a manifest signed by the pinned key and returns it', { skip: GPG }, async () => {
   const s = signer();
   const data = manifest('9.9.9');
   assert.deepEqual(await verifyManifest(data, s.sign(data), s.keyFile, s.fingerprint), JSON.parse(data.toString()));
 });
 
-test('verifyManifest refuses a changed manifest, another key\'s signature, and a key that is not the pinned one', async () => {
+test('verifyManifest refuses a changed manifest, another key\'s signature, and a key that is not the pinned one', { skip: GPG }, async () => {
   const s = signer();
   const other = signer();
   const data = manifest('9.9.9');
@@ -85,6 +86,20 @@ test('checkPackage refuses a package that is not npm\'s, or whose binary is not 
   assert.throws(() => checkPackage(tgz, { integrity, unpackedSize: 5000 }, { ...signed, size: signed.size + 1 }), Mismatch);
 });
 
+test('checkPackage reads the binary the platform runs: package/claude.exe for Windows, and refuses a package that holds only the other name', () => {
+  const win = fakePackage({ platform: 'win32-x64' });
+  const binary = Buffer.from(fakeWindowsSource());
+  const signed = { checksum: createHash('sha256').update(binary).digest('hex'), size: binary.length };
+  assert.deepEqual(checkPackage(win.tgz, { integrity: win.integrity, unpackedSize: 5000 }, signed, 'package/claude.exe'), { integrity: win.integrity, bytes: win.tgz.length, unpacked: 5000 });
+  assert.throws(() => checkPackage(win.tgz, { integrity: win.integrity, unpackedSize: 5000 }, signed), /no package\/claude\b/);
+  const posix = fakePackage();
+  assert.throws(() => checkPackage(posix.tgz, { integrity: posix.integrity, unpackedSize: 5000 }, signed, 'package/claude.exe'), /no package\/claude\.exe/);
+});
+
+test('the pin covers Linux (stable) and macOS and Windows on x64 and arm64, and nothing else', () => {
+  assert.deepEqual([...PLATFORMS].sort(), ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-arm64', 'win32-x64']);
+});
+
 const PIN: Pin = {
   version: '2.1.400',
   date: '2027-01-02',
@@ -92,6 +107,10 @@ const PIN: Pin = {
   platforms: {
     'linux-x64': { integrity: `sha512-${'A'.repeat(86)}==`, bytes: 160 * 1024 * 1024, unpacked: 300 * 1024 * 1024 },
     'linux-arm64': { integrity: `sha512-${'B'.repeat(86)}==`, bytes: 170 * 1024 * 1024, unpacked: 320 * 1024 * 1024 },
+    'darwin-arm64': { integrity: `sha512-${'C'.repeat(86)}==`, bytes: 150 * 1024 * 1024, unpacked: 310 * 1024 * 1024 },
+    'darwin-x64': { integrity: `sha512-${'D'.repeat(86)}==`, bytes: 140 * 1024 * 1024, unpacked: 290 * 1024 * 1024 },
+    'win32-x64': { integrity: `sha512-${'E'.repeat(86)}==`, bytes: 130 * 1024 * 1024, unpacked: 300 * 1024 * 1024 },
+    'win32-arm64': { integrity: `sha512-${'F'.repeat(86)}==`, bytes: 135 * 1024 * 1024, unpacked: 320 * 1024 * 1024 },
   },
 };
 
@@ -103,19 +122,26 @@ test('rewrite writes the version, the integrities and the sizes into the extensi
   assert.match(out.binary, /`@anthropic-ai\/claude-code-<platform>@2\.1\.400`/);
   assert.match(out.binary, /'linux-x64': \{ integrity: 'sha512-A{86}==', bytes: 167_772_160, unpacked: 314_572_800 \},/);
   assert.match(out.binary, /'linux-arm64': \{ integrity: 'sha512-B{86}==', bytes: 178_257_920, unpacked: 335_544_320 \},/);
+  assert.match(out.binary, /'darwin-arm64': \{ integrity: 'sha512-C{86}==', bytes: 157_286_400, unpacked: 325_058_560 \},/);
+  assert.match(out.binary, /'darwin-x64': \{ integrity: 'sha512-D{86}==', bytes: 146_800_640, unpacked: 304_087_040 \},/);
+  assert.match(out.binary, /'win32-x64': \{ integrity: 'sha512-E{86}==', bytes: 136_314_880, unpacked: 314_572_800 \},/);
+  assert.match(out.binary, /'win32-arm64': \{ integrity: 'sha512-F{86}==', bytes: 141_557_760, unpacked: 335_544_320 \},/);
   assert.match(out.readme, /pinned Claude Code release \(2\.1\.400\)/);
   assert.match(out.readme, /about 160 MB, 300 MB on disk, on x64; 170 MB and 320 MB on arm64/);
   assert.deepEqual(rewrite(out, PIN), out, 'a second rewrite changes nothing');
   // Only the pin changes.
   const changed = (a: string, b: string) => a.split('\n').filter((line, i) => line !== b.split('\n')[i]).length;
   assert.equal(changed(files.env, out.env), 2);
-  assert.equal(changed(files.binary, out.binary), 3);
+  assert.equal(changed(files.binary, out.binary), 7, 'the version in the comment and the six platforms');
   assert.equal(changed(files.readme, out.readme), 2);
 });
 
 test('rewrite refuses files whose pin it cannot find', () => {
   const files = { env: read('src/env.ts'), binary: read('src/binary.ts'), readme: read('README.md') };
   assert.throws(() => rewrite({ ...files, binary: files.binary.replace("'linux-arm64'", "'linux-arm'") }, PIN), /src\/binary\.ts/);
+  assert.throws(() => rewrite({ ...files, binary: files.binary.replace("'win32-arm64'", "'win32-arm'") }, PIN), /src\/binary\.ts/);
+  const { 'darwin-x64': _gone, ...fewer } = PIN.platforms;
+  assert.throws(() => rewrite(files, { ...PIN, platforms: fewer }), /needs darwin-x64/, 'a pin that lacks a platform is never written half');
   assert.throws(() => rewrite({ ...files, readme: '# nothing here\n' }, PIN), /README\.md/);
 });
 
@@ -254,14 +280,15 @@ test('the CLI rejects a --close that is not issue numbers before anything is fet
  * The command end to end: a local server stands for the release host, npm and the changelog host, a throwaway key
  * signs the manifest, and the files the pin rewrites are a scratch copy. gpg and fetch run for real.
  */
-async function pinRun(argv: (dir: string) => string[], options: { changelog?: string; latest?: string } = {}) {
+async function pinRun(argv: (dir: string) => string[], options: { changelog?: string; latest?: string; manifestBinary?: Record<string, string>; edit?: (file: string, text: string) => string } = {}) {
   const version = '99.0.0';
   const s = signer();
-  const binary = Buffer.from(fakeClaudeSource(version));
-  const checksum = createHash('sha256').update(binary).digest('hex');
-  const platforms = ['linux-x64', 'linux-arm64'];
-  const packed = fakePackage({ version });
-  const data = Buffer.from(JSON.stringify({ version, platforms: Object.fromEntries(platforms.map((p) => [p, { checksum, size: binary.length }])) }));
+  const bodyOf = (p: string) => Buffer.from(p.startsWith('win32') ? fakeWindowsSource(version) : fakeClaudeSource(version));
+  const sha = (p: string) => createHash('sha256').update(bodyOf(p)).digest('hex');
+  const platforms = PLATFORMS;
+  const packed = Object.fromEntries(platforms.map((p) => [p, fakePackage({ version, platform: p })]));
+  const named = (p: string) => options.manifestBinary?.[p] ?? (p.startsWith('win32') ? 'claude.exe' : 'claude');
+  const data = Buffer.from(JSON.stringify({ version, platforms: Object.fromEntries(platforms.map((p) => [p, { binary: named(p), checksum: sha(p), size: bodyOf(p).length }])) }));
   const requests: string[] = [];
   let base = '';
   const server = createServer((req, res) => {
@@ -274,8 +301,8 @@ async function pinRun(argv: (dir: string) => string[], options: { changelog?: st
     if (url === '/changelog.md') return options.changelog === undefined ? send(404, 'not found') : send(200, options.changelog);
     for (const platform of platforms) {
       const name = `/registry/@anthropic-ai/claude-code-${platform}`;
-      if (url === `${name}/${version}`) return send(200, JSON.stringify({ dist: { tarball: `${base}${name}/-/claude-code-${platform}-${version}.tgz`, integrity: packed.integrity, unpackedSize: 5000 } }));
-      if (url === `${name}/-/claude-code-${platform}-${version}.tgz`) return send(200, packed.tgz);
+      if (url === `${name}/${version}`) return send(200, JSON.stringify({ dist: { tarball: `${base}${name}/-/claude-code-${platform}-${version}.tgz`, integrity: packed[platform]!.integrity, unpackedSize: 5000 } }));
+      if (url === `${name}/-/claude-code-${platform}-${version}.tgz`) return send(200, packed[platform]!.tgz);
     }
     return send(404, 'not found');
   });
@@ -284,7 +311,7 @@ async function pinRun(argv: (dir: string) => string[], options: { changelog?: st
     base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
     const dir = scratch('ppc-pin-run-');
     mkdirSync(join(dir, 'src'));
-    for (const file of ['src/env.ts', 'src/binary.ts', 'README.md']) writeFileSync(join(dir, file), read(file));
+    for (const file of ['src/env.ts', 'src/binary.ts', 'README.md']) writeFileSync(join(dir, file), options.edit?.(file, read(file)) ?? read(file));
     const sources = { releases: `${base}/releases`, registry: `${base}/registry`, changelog: `${base}/changelog.md`, keyFile: s.keyFile, fingerprint: s.fingerprint, root: dir };
     const result = await run(argv(dir), sources);
     return { result, dir, requests, version };
@@ -293,7 +320,7 @@ async function pinRun(argv: (dir: string) => string[], options: { changelog?: st
   }
 }
 
-test('the command with --body-file and --close writes the pin and a body with the changelog and the Closes lines', async () => {
+test('the command with --body-file and --close writes the pin and a body with the changelog and the Closes lines', { skip: GPG }, async () => {
   const before = read('src/env.ts');
   const changelog = '# Changelog\n\n## 99.0.0\n\n- Fixed it, Closes #77 and NotMxx/pi-provider-claude#78\n\n## 2.0.0\n\n- Old\n';
   const { result, dir, version } = await pinRun((d) => ['latest', '--body-file', join(d, 'body.md'), '--close', '12,13'], { changelog });
@@ -308,7 +335,7 @@ test('the command with --body-file and --close writes the pin and a body with th
   assert.equal(body.match(/^Closes #\d+$/gm)?.length, 2, 'the only closing lines are the two asked for');
 });
 
-test('the command writes the body with the changelog marked unavailable when the changelog cannot be fetched, and the pin still lands', async () => {
+test('the command writes the body with the changelog marked unavailable when the changelog cannot be fetched, and the pin still lands', { skip: GPG }, async () => {
   const { result, dir, requests } = await pinRun((d) => ['99.0.0', '--body-file', join(d, 'body.md'), '--close', '12,13']);
   assert.equal(result.changed, true);
   assert.ok(requests.includes('/changelog.md'), 'the changelog was asked for');
@@ -319,7 +346,7 @@ test('the command writes the body with the changelog marked unavailable when the
   assert.ok(body.trimEnd().endsWith('\n\nCloses #12\nCloses #13'));
 });
 
-test('the command without --body-file writes no body, and a release that is not newer changes nothing', async () => {
+test('the command without --body-file writes no body, and a release that is not newer changes nothing', { skip: GPG }, async () => {
   const none = await pinRun((d) => ['99.0.0', '--close', '12'], { changelog: '## 99.0.0\n\n- x\n' });
   assert.equal(none.result.changed, true);
   assert.equal(existsSync(join(none.dir, 'body.md')), false);
@@ -329,4 +356,34 @@ test('the command without --body-file writes no body, and a release that is not 
   assert.equal(existsSync(join(old.dir, 'body.md')), false);
   assert.equal(readFileSync(join(old.dir, 'src', 'env.ts'), 'utf8'), read('src/env.ts'));
   assert.deepEqual(old.requests, ['/releases/latest']);
+});
+
+test('the command pins every platform: each package is read for the binary it runs (claude.exe on Windows) and checked against the signed manifest', { skip: GPG }, async () => {
+  const { result, dir, requests } = await pinRun(() => ['99.0.0']);
+  assert.equal(result.changed, true);
+  const binary = readFileSync(join(dir, 'src', 'binary.ts'), 'utf8');
+  for (const platform of PLATFORMS) {
+    assert.match(binary, new RegExp(`^  '${platform}': \\{ integrity: 'sha512-[A-Za-z0-9+/]{86}==', bytes: [\\d_]+, unpacked: 5_000 \\},$`, 'm'), platform);
+    assert.ok(requests.includes(`/registry/@anthropic-ai/claude-code-${platform}/-/claude-code-${platform}-99.0.0.tgz`), `${platform} was downloaded`);
+  }
+});
+
+test('the command refuses a signed manifest that names another binary than the one the extension runs, as a mismatch', { skip: GPG }, async () => {
+  await assert.rejects(pinRun(() => ['99.0.0'], { manifestBinary: { 'win32-x64': 'claude' } }), (error: Error) => error instanceof Mismatch && /win32-x64.*claude\.exe/.test(error.message));
+});
+
+// The pin of a release the repository already pins, for a platform it did not cover yet: the way the macOS and Windows pins were added.
+const withoutNewPlatforms = (file: string, text: string) => file === 'src/binary.ts'
+  ? text.split('\n').filter((line) => !/^ {2}'(darwin|win32)-/.test(line)).join('\n')
+  : file === 'src/env.ts' ? text.replace(/CLAUDE_CODE_VERSION = '[^']*'/, "CLAUDE_CODE_VERSION = '99.0.0'") : text;
+
+test('the command adds the platforms a pin lacks to the version it already pins, and a pin that covers every platform stays as it is', { skip: GPG }, async () => {
+  const { result, dir } = await pinRun(() => ['99.0.0'], { edit: withoutNewPlatforms });
+  assert.deepEqual(result, { from: '99.0.0', to: '99.0.0', changed: true });
+  const binary = readFileSync(join(dir, 'src', 'binary.ts'), 'utf8');
+  for (const platform of PLATFORMS) assert.match(binary, new RegExp(`^  '${platform}': \\{ integrity: 'sha512-`, 'm'), platform);
+  assert.equal(readFileSync(join(dir, 'src', 'env.ts'), 'utf8'), withoutNewPlatforms('src/env.ts', read('src/env.ts')), 'the version and its date are not rewritten');
+  const again = await pinRun(() => ['99.0.0'], { edit: (file, text) => (file === 'src/env.ts' ? withoutNewPlatforms(file, text) : text) });
+  assert.deepEqual(again.result, { from: '99.0.0', to: '99.0.0', changed: false });
+  assert.deepEqual(again.requests.filter((url) => url.endsWith('.tgz')), [], 'nothing was downloaded');
 });

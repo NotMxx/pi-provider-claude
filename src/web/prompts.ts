@@ -19,6 +19,19 @@ export const EXTRACT_SYSTEM = [
   'Answer only the question, concisely, from the page. If the page does not answer it, say so.',
 ].join(' ');
 
+/** The most bytes (UTF-8) a page answer gives the model, marker included: it stays in every later request until compaction. */
+export const FETCH_MAX_BYTES = 24 * 1024;
+const FETCH_CUT = '\n\n[Answer cut at 24 KB. Ask a narrower question about this page to get the part that was left out.]';
+
+/** The answer as it is when it fits `FETCH_MAX_BYTES`, else cut on a character boundary (never inside a code point) with a marker. */
+export function capAnswer(text: string): string {
+  const buffer = Buffer.from(text, 'utf8');
+  if (buffer.length <= FETCH_MAX_BYTES) return text;
+  let end = FETCH_MAX_BYTES - Buffer.byteLength(FETCH_CUT, 'utf8');
+  while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end--; // a continuation byte: back off to the start of its character
+  return buffer.subarray(0, end).toString('utf8') + FETCH_CUT;
+}
+
 const clean = (text: string, max: number) => text.replace(/\s+/g, ' ').trim().slice(0, max);
 const isWebUrl = (url: string) => { try { return ['http:', 'https:'].includes(new URL(url).protocol); } catch { return false; } };
 

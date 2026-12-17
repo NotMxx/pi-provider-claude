@@ -6,9 +6,10 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { signedIn, signInExpired } from './account.ts';
-import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary, previousBinary } from './binary.ts';
+import { signedIn, signInExpired, signInState } from './account.ts';
+import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary, experimentalNote, previousBinary } from './binary.ts';
 import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
+import { killTree } from './process-tree.ts';
 import { markLoggedOut } from './provider/context.ts';
 import { formatTraceSummary, summarizeTrace } from './trace-summary.ts';
 import { TRACE_ENV, traceFileName } from './trace.ts';
@@ -47,6 +48,8 @@ export interface CommandDeps {
   usage?: () => Promise<ProviderUsage>;
   /** The environment `/claude-trace` reads `PI_PROVIDER_CLAUDE_TRACE` from (default: the process's). */
   env?: NodeJS.ProcessEnv;
+  /** The Node platform the commands act for (default: this system's); tests run macOS and Windows on Linux with it. */
+  platform?: string;
 }
 
 /** The commands with what they take, as pi lists them. */
@@ -147,10 +150,11 @@ function speaker(owner: Owner) {
 }
 
 /** Runs the binary with piped stdio, forwarding its output line by line; the code prompt calls `onPrompt`. */
-function runClaude(bin: string, args: string[], paths: DataPaths, out: ReturnType<typeof speaker>, spawn: typeof nodeSpawn,
+function runClaude(bin: string, args: string[], paths: DataPaths, out: ReturnType<typeof speaker>, spawn: typeof nodeSpawn, platform: string,
   onPrompt?: (child: ReturnType<typeof nodeSpawn>) => void): Promise<number | null> {
   return new Promise((resolve) => {
-    const child = spawn(bin, args, { env: claudeEnv(paths), stdio: 'pipe', cwd: paths.configDir });
+    // `windowsHide`: on Windows a console program started from one without a console would open a window of its own.
+    const child = spawn(bin, args, { env: claudeEnv(paths, {}, process.env, platform), stdio: 'pipe', cwd: paths.configDir, windowsHide: true });
     child.stdin?.on('error', () => {}); // a child that already left
     const flushers: (() => void)[] = [];
     for (const stream of [child.stdout, child.stderr]) {
@@ -180,6 +184,7 @@ function runClaude(bin: string, args: string[], paths: DataPaths, out: ReturnTyp
 }
 
 async function login(paths: DataPaths, out: ReturnType<typeof speaker>, deps: CommandDeps): Promise<number> {
+  const platform = deps.platform ?? process.platform;
   let bin: string;
   try {
     // The download is large, so the owner says yes to it first.
@@ -189,22 +194,22 @@ async function login(paths: DataPaths, out: ReturnType<typeof speaker>, deps: Co
     return 1;
   }
   // After an update only the binary is new: the sign-in in the extension's folder still holds, unless it ran out. One
-  // Anthropic revoked looks the same here, so the owner may sign in again.
-  if (signedIn(paths) && !signInExpired(paths) && !(await out.confirm(SIGN_IN_AGAIN))) {
+  // Anthropic revoked looks the same here, so the owner may sign in again. (On macOS, with no file, the sign-in may be in the
+  // Keychain, which is not read: that is not known, so it signs in, which is harmless when there already is one.)
+  if (signedIn(paths, { platform }) && !signInExpired(paths) && !(await out.confirm(SIGN_IN_AGAIN))) {
     out.say('You are signed in to your Claude subscription; the sign-in is kept. To sign in with another account, run /claude-logout first.');
     return 0;
   }
   await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
   let cancelled = false;
-  const code = await runClaude(bin, ['auth', 'login'], paths, out, deps.spawn ?? nodeSpawn, (child) => {
+  const start = deps.spawn ?? nodeSpawn;
+  // A cancelled sign-in ends the process and what it started (on Windows `taskkill`, started by the same `spawn`).
+  const cancel = (child: ReturnType<typeof nodeSpawn>) => { cancelled = true; killTree(child, { signal: 'SIGTERM', platform, spawn: start }); };
+  const code = await runClaude(bin, ['auth', 'login'], paths, out, start, platform, (child) => {
     void out.ask('Paste the code from the browser:').then((answer) => {
-      if (answer === null) {
-        cancelled = true;
-        child.kill();
-      } else {
-        child.stdin?.write(`${answer.replace(/[\r\n]+/g, '')}\n`);
-      }
-    }, () => { cancelled = true; child.kill(); });
+      if (answer === null) cancel(child);
+      else child.stdin?.write(`${answer.replace(/[\r\n]+/g, '')}\n`);
+    }, () => cancel(child));
   });
   await out.drained();
   if (cancelled) {
@@ -221,9 +226,17 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   // A Claude Code process of this pi that is still running or exiting would write its transcript again after the folders
   // below are removed: the provider keeps nothing from a process that started before this.
   markLoggedOut(paths.data);
-  const bin = binaryPath(paths);
-  if (existsSync(bin)) await runClaude(bin, ['auth', 'logout'], paths, out, deps.spawn ?? nodeSpawn);
+  const platform = deps.platform ?? process.platform;
+  let bin: string | undefined = binaryPath(paths, undefined, platform);
+  // On macOS the login may be in the Keychain, where only Claude Code's own sign-out clears it (the entry is keyed to the
+  // config folder, which is removed below): a binary an older pin left will do as well as the pinned one.
+  if (!existsSync(bin)) bin = platform === 'darwin' ? await previousBinary(paths, { platform }) : undefined;
+  // Looked at before anything runs or is removed: the sign-out below is Claude Code's, and it runs in this folder.
   const had = existsSync(paths.configDir);
+  // A first sign-out that failed removed the folder, and the next one must still have it to run in (its working folder, and the
+  // key of the Keychain entry): without it Claude Code could not start and the login could never be cleared by trying again.
+  if (bin && platform === 'darwin') await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+  const code = bin ? await runClaude(bin, ['auth', 'logout'], paths, out, deps.spawn ?? nodeSpawn, platform) : undefined;
   await rm(paths.configDir, { recursive: true, force: true });
   // Claude Code's context notes kept per conversation name the account.
   await rm(paths.contextDir, { recursive: true, force: true });
@@ -235,7 +248,19 @@ async function logout(paths: DataPaths, out: ReturnType<typeof speaker>, deps: C
   await rm(join(paths.data, 'claude-stderr.log'), { force: true });
   // And the plan usage shared by the sessions: it is this account's, not the next one's.
   await rm(join(paths.data, USAGE_FILE), { force: true });
-  out.say(had ? 'Signed out; the Claude Code login is removed.' : 'Not signed in; there was no login to remove.');
+  if (platform === 'darwin' && code !== 0) {
+    // The login is claimed removed only when Claude Code's own sign-out finished: until then it may still be in the Keychain.
+    out.say(had ? 'The extension\'s Claude Code folder and the files kept for your account were removed.' : 'There was no Claude Code folder of the extension to remove.');
+    const remains = 'a sign-in kept in the macOS Keychain may remain';
+    if (code === undefined) out.say(`Claude Code is not downloaded here, so its own sign-out could not run: ${remains}. Download Claude Code with /claude-login, then run /claude-logout again.`);
+    else if (code === null) out.say(`Claude Code's own sign-out did not run: ${remains}. Run /claude-logout again.`);
+    else out.say(`Claude Code's own sign-out failed (exit ${code}): ${remains}. Run /claude-logout again.`);
+  } else if (had) {
+    out.say('Signed out; the Claude Code login is removed.');
+  } else {
+    // On macOS a finished sign-out may have cleared a Keychain login even with no folder left (an earlier attempt removed it).
+    out.say(platform === 'darwin' ? 'Signed out; Claude Code\'s own sign-out finished.' : 'Not signed in; there was no login to remove.');
+  }
   return 0;
 }
 
@@ -366,11 +391,16 @@ export async function runCommand(name: CommandName, argText: string, owner: Owne
   if (name === 'claude-login' && args.length === 0) exit = await login(paths, out, deps);
   else if (name === 'claude-logout' && args.length === 0) exit = await logout(paths, out, deps);
   else if (name === 'claude-status' && args.length === 0) {
-    const downloaded = existsSync(binaryPath(paths));
-    const previous = downloaded ? undefined : await previousBinary(paths);
+    const platform = deps.platform ?? process.platform;
+    const downloaded = existsSync(binaryPath(paths, undefined, platform));
+    const previous = downloaded ? undefined : await previousBinary(paths, { platform });
     const state = downloaded ? 'downloaded' : previous ? `not downloaded yet; turns use ${basename(dirname(previous))} until /claude-login downloads it` : 'not downloaded yet';
     const usage = await Promise.resolve().then(() => deps.usage?.()).catch(() => undefined);
-    out.say(`Claude Code ${CLAUDE_CODE_VERSION}: ${state}\nSigned in: ${signedIn(paths) ? 'yes' : 'no'}\n` +
+    const experimental = experimentalNote(platform);
+    // On macOS a missing file does not mean signed out: the Keychain may hold it (src/account.ts).
+    const signIn = signInState(paths, { platform });
+    const signed = signIn === true ? 'yes' : signIn === 'unknown' && platform === 'darwin' ? 'unknown (macOS keeps the sign-in in the Keychain, which is not read here; Claude Code reports it when a turn needs it)' : 'no';
+    out.say(`Claude Code ${CLAUDE_CODE_VERSION}: ${state}\n${experimental ? `${experimental}\n` : ''}Signed in: ${signed}\n` +
       `${usage ? `${usageText(usage)}\n` : ''}${settingsText(readClaudeSettings(paths.data))}\nData: ${paths.data}`);
     exit = 0;
   } else if (name === 'claude-settings' && args.length === 0) {

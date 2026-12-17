@@ -3,9 +3,13 @@
 //   1. the release's manifest must carry Anthropic's signature, made with the release key kept in this repository
 //      (claude-code-release-key.asc, fingerprint below, as code.claude.com/docs/en/setup gives it);
 //   2. each platform package must match the integrity npm publishes for it;
-//   3. the binary inside each package must be the one the signed manifest names (sha256 and size).
+//   3. the binary inside each package (`package/claude`, `package/claude.exe` on Windows) must be the one the signed
+//      manifest names (its file name, sha256 and size).
+// Every platform of `PLATFORMS` is checked this way: Linux (stable) and macOS and Windows (experimental), x64 and arm64.
 // Then the version, the integrities and the sizes are written into src/env.ts, src/binary.ts and README.md. A version
-// that is not newer than the pin is left alone. It prints one JSON line: { from, to, changed }.
+// that is not newer than the pin is left alone, except that the version already pinned is pinned again for a platform
+// src/binary.ts has no pin for yet (how a platform is added: add it to `PLATFORMS`, run this script for the pinned
+// version, and every value comes from the signed manifest). It prints one JSON line: { from, to, changed }.
 // `--body-file <path>` also writes the text of the pull request that lands the pin when it changed: what was verified,
 // then the release's CHANGELOG.md entries (unsigned text from anthropics/claude-code, in a code fence, bounded, and
 // never a reason for the pin to fail) and a `Closes #n` line for each number of `--close 1,2`.
@@ -23,12 +27,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
-import { extract } from '../src/binary.ts';
+import { binaryName, extract, tarEntry } from '../src/binary.ts';
 
 /** The primary key fingerprint of Anthropic's Claude Code release signing key. */
 export const FINGERPRINT = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE';
 
-const PLATFORMS = ['linux-x64', 'linux-arm64'] as const;
+/** The platforms the extension downloads Claude Code for: the suffixes of `@anthropic-ai/claude-code-<platform>`. */
+export const PLATFORMS = ['linux-x64', 'linux-arm64', 'darwin-arm64', 'darwin-x64', 'win32-x64', 'win32-arm64'] as const;
 const ROOT = join(import.meta.dirname, '..');
 const MAX_TGZ = 400 * 1024 * 1024;
 
@@ -118,13 +123,13 @@ export async function verifyManifest(manifest: Buffer, signature: Buffer, keyFil
 }
 
 /**
- * The pin of one platform package: its bytes must match npm's integrity, and its `package/claude` must be the binary
- * the signed manifest names.
+ * The pin of one platform package: its bytes must match npm's integrity, and its binary (`entry`, `package/claude` unless
+ * given) must be the one the signed manifest names.
  */
-export function checkPackage(tgz: Buffer, dist: { integrity: string; unpackedSize: number }, signed: { checksum: string; size: number }) {
+export function checkPackage(tgz: Buffer, dist: { integrity: string; unpackedSize: number }, signed: { checksum: string; size: number }, entry = 'package/claude') {
   const integrity = `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
   if (integrity !== dist.integrity) throw new Mismatch(`The package does not match npm's integrity: npm has ${dist.integrity}, the download is ${integrity}`);
-  const binary = extract(gunzipSync(tgz, { maxOutputLength: 1024 * 1024 * 1024 }), 'package/claude');
+  const binary = extract(gunzipSync(tgz, { maxOutputLength: 1024 * 1024 * 1024 }), entry);
   const checksum = createHash('sha256').update(binary).digest('hex');
   if (checksum !== signed.checksum || binary.length !== signed.size) {
     throw new Mismatch(`The package's binary is not the binary Anthropic signed: sha256 ${checksum} (${binary.length} bytes), the manifest says ${signed.checksum} (${signed.size} bytes)`);
@@ -142,19 +147,33 @@ function once(name: string, text: string, pattern: RegExp, replacement: string):
   return text.replace(pattern, replacement);
 }
 
+/** The platforms of `PLATFORMS` that `binary` (the text of src/binary.ts) has no pin line for. */
+export function unpinned(binary: string): string[] {
+  return PLATFORMS.filter((platform) => !new RegExp(`^ {2}'${platform}': \\{ integrity: `, 'm').test(binary));
+}
+
+/** `binary` with an empty line for each platform it lacks, after the last pin line, for `rewrite` to fill in. Nothing else changes. */
+function withLines(binary: string, platforms: string[]): string {
+  const last = [...binary.matchAll(/^ {2}'[a-z0-9-]+': \{ integrity: .*$/gm)].at(-1);
+  if (!last) throw new Error('src/binary.ts: found no pinned platform to add the others after');
+  const at = last.index + last[0].length;
+  return `${binary.slice(0, at)}${platforms.map((platform) => `\n  '${platform}': { integrity: '' },`).join('')}${binary.slice(at)}`;
+}
+
 /** The files with `pin` written into them; only the pin's lines change. */
 export function rewrite(files: { env: string; binary: string; readme: string }, pin: Pin) {
-  const x64 = pin.platforms['linux-x64'];
-  const arm = pin.platforms['linux-arm64'];
-  if (!x64 || !arm) throw new Error('The pin needs linux-x64 and linux-arm64');
+  const missing = PLATFORMS.filter((platform) => !pin.platforms[platform]);
+  if (missing.length) throw new Error(`The pin needs ${missing.join(', ')}`);
+  // The README gives the sizes of the Linux packages.
+  const x64 = pin.platforms['linux-x64']!;
+  const arm = pin.platforms['linux-arm64']!;
   const line = (platform: string, p: { integrity: string; bytes: number; unpacked: number }) =>
     `  '${platform}': { integrity: '${p.integrity}', bytes: ${grouped(p.bytes)}, unpacked: ${grouped(p.unpacked)} },`;
   let env = once('src/env.ts', files.env, /export const CLAUDE_CODE_VERSION = '[^']*';/, `export const CLAUDE_CODE_VERSION = '${pin.version}';`);
   env = once('src/env.ts', env, /\/\*\* The Claude Code release this extension is built and tested against \([^)]*\)\. \*\//,
     `/** The Claude Code release this extension is built and tested against (${pin.source} on ${pin.date}). */`);
   let binary = once('src/binary.ts', files.binary, /`@anthropic-ai\/claude-code-<platform>@[^`]*`/, `\`@anthropic-ai/claude-code-<platform>@${pin.version}\``);
-  binary = once('src/binary.ts', binary, /^ {2}'linux-x64': \{ integrity: .*$/m, line('linux-x64', x64));
-  binary = once('src/binary.ts', binary, /^ {2}'linux-arm64': \{ integrity: .*$/m, line('linux-arm64', arm));
+  for (const platform of PLATFORMS) binary = once('src/binary.ts', binary, new RegExp(`^ {2}'${platform}': \\{ integrity: .*$`, 'm'), line(platform, pin.platforms[platform]!));
   let readme = once('README.md', files.readme, /pinned Claude Code release \([^)]*\)/, `pinned Claude Code release (${pin.version})`);
   readme = once('README.md', readme, /about \d+ MB, \d+ MB on disk, on x64; \d+ MB and \d+ MB on arm64/,
     `about ${mb(x64.bytes)} MB, ${mb(x64.unpacked)} MB on disk, on x64; ${mb(arm.bytes)} MB and ${mb(arm.unpacked)} MB on arm64`);
@@ -186,7 +205,9 @@ export async function pinOf(version: string, date: string, source: string, sourc
     if (meta.dist.tarball !== tarball) throw new Mismatch(`npm names ${meta.dist.tarball} for ${name}@${version}, not ${tarball}`);
     const signed = manifest.platforms?.[platform];
     if (!signed?.checksum || !signed?.size) throw new Error(`The signed manifest has no ${platform} yet`);
-    platforms[platform] = { ...checkPackage(await get(tarball, MAX_TGZ), meta.dist, signed), sha256: signed.checksum };
+    // The extension runs and extracts this file name (src/binary.ts); the signed manifest must name the same one.
+    if (signed.binary !== binaryName(platform)) throw new Mismatch(`The signed manifest names ${signed.binary} for ${platform}, not ${binaryName(platform)}`);
+    platforms[platform] = { ...checkPackage(await get(tarball, MAX_TGZ), meta.dist, signed, tarEntry(platform)), sha256: signed.checksum };
   }
   return { version, date, source, platforms };
 }
@@ -354,7 +375,7 @@ export function renderBody(args: { from: string; to: string; pin: Pin; changelog
     `Pins Claude Code ${from} → ${to}, written by the claude-code-update workflow after these checks:`,
     '',
     `- The release manifest is signed by Anthropic's release key \`${FINGERPRINT}\` (the key kept in \`scripts/claude-code-release-key.asc\`).`,
-    '- Each npm package matches the integrity npm publishes, and its `package/claude` is the binary the signed manifest names.',
+    '- Each npm package matches the integrity npm publishes, and its binary (`package/claude`, `package/claude.exe` on Windows) is the one the signed manifest names.',
     '',
     '| Platform | npm integrity | Binary sha256 (signed manifest) |',
     '| --- | --- | --- |',
@@ -412,13 +433,18 @@ export async function run(argv: string[], sources: Sources = SOURCES): Promise<{
   const files = { env: join(root, 'src', 'env.ts'), binary: join(root, 'src', 'binary.ts'), readme: join(root, 'README.md') };
   const current = /export const CLAUDE_CODE_VERSION = '([^']*)';/.exec(readFileSync(files.env, 'utf8'))?.[1];
   if (!current) throw new Error('src/env.ts has no CLAUDE_CODE_VERSION');
-  if (!newer(version, current)) {
+  const missing = unpinned(readFileSync(files.binary, 'utf8'));
+  // The release already pinned is pinned again only to add a platform it has no pin for; any other version must be newer.
+  const adds = version === current && missing.length > 0;
+  if (!newer(version, current) && !adds) {
     return { from: current, to: version, changed: false };
   }
   const source = VERSION.test(wanted) ? 'asked for by version' : `the \`${wanted}\` channel`;
   const pin = await pinOf(version, new Date().toISOString().slice(0, 10), source, sources);
-  const out = rewrite({ env: readFileSync(files.env, 'utf8'), binary: readFileSync(files.binary, 'utf8'), readme: readFileSync(files.readme, 'utf8') }, pin);
-  writeFileSync(files.env, out.env);
+  const before = { env: readFileSync(files.env, 'utf8'), binary: readFileSync(files.binary, 'utf8'), readme: readFileSync(files.readme, 'utf8') };
+  const out = rewrite({ ...before, binary: withLines(before.binary, missing) }, pin);
+  // Adding a platform to the pinned release leaves the version, and the day it was pinned, as they are.
+  if (!adds) writeFileSync(files.env, out.env);
   writeFileSync(files.binary, out.binary);
   writeFileSync(files.readme, out.readme);
   if (values['body-file']) {

@@ -1,11 +1,16 @@
 // The one-shot Claude Code runner behind the web tools, on a stand-in binary (test/fixtures/fake-claude-run.mjs).
 // Ported from sottile-plugin-claude, plus the usage-credit guard this extension owes every request.
 import assert from 'node:assert/strict';
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { after, test } from 'node:test';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { spawn as realSpawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { join, sep, win32 } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { after, test as nodeTest } from 'node:test';
+import { scriptTest as test } from '../fixtures/platform.ts';
 import { dataPaths, SWITCHES } from '../../src/env.ts';
 import { claudeRunner, ClaudeRunError } from '../../src/web/run.ts';
+import { forModel } from '../../src/web/errors.ts';
 import { scratch } from '../fixtures/scratch.ts';
 
 const FIXTURE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude-run.mjs');
@@ -53,7 +58,8 @@ test('Claude Code runs with only the tools named, the plugin\'s config folder, n
   for (const [key, value] of Object.entries(SWITCHES)) assert.equal(seen.env[key], value, key);
   assert.equal(seen.env.ANTHROPIC_API_KEY, undefined);
   assert.equal(seen.env.SPC_TEST_MARKER, undefined, 'only an allow-list of the environment is passed');
-  assert.ok(seen.cwd.startsWith(`${fake.paths.tmpDir}/`), `ran in ${seen.cwd}`);
+  // The process reports its folder by its real path (the system's temp folder may be a link, as on macOS).
+  assert.ok(seen.cwd.startsWith(`${await realpath(fake.paths.tmpDir)}${sep}`), `ran in ${seen.cwd}`);
   assert.deepEqual(await leftIn(fake.paths.tmpDir), [], 'the working folder is removed');
 });
 
@@ -190,4 +196,100 @@ test('S2: the listener of a run\'s rate-limit reports is told the model the run 
   const run = claudeRunner(dataPaths(join(dir, 'data')), async () => binary, () => false, (info, model) => seen.push([info.usageScopes, model]));
   assert.equal(await run({ prompt: 'p', system: 's', model: 'claude-haiku-5-5', tools: 'WebFetch' }), 'the answer');
   assert.deepEqual(seen, [[{ others: { '264d05e766ec': { utilization: 0.6, resets_at: 1797494400, at_limit: false } } }, 'claude-haiku-5-5']]);
+});
+
+// ---- Windows: no console window, no process group to signal ----
+
+/** A `spawn` that records each start and hands out a controllable child: what `claudeRunner` takes as `system.spawn`. */
+function recordingSpawn() {
+  const calls: { file: string; args: string[]; options: any }[] = [];
+  const children: any[] = [];
+  const spawn = ((file: string, args: string[], options: any) => {
+    calls.push({ file, args, options });
+    const child = Object.assign(new EventEmitter(), { pid: 4321, exitCode: null, signalCode: null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() { return true; } });
+    children.push(child);
+    return child;
+  }) as any;
+  const started = async () => { for (let i = 0; i < 100 && !calls.length; i++) await new Promise((r) => setTimeout(r, 10)); };
+  return { calls, children, spawn, started };
+}
+const RESULT = `${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'the answer' })}\n`;
+
+// The two Windows tests below use a fake `spawn`, so they need no script and run on every system.
+nodeTest('on Windows a web run is hidden and not detached (a detached console program gets a window)', async () => {
+  const dir = scratch('ppc-run-');
+  const fake = recordingSpawn();
+  const run = claudeRunner(dataPaths(join(dir, 'data')), async () => 'C:\\claude.exe', () => false, undefined, { platform: 'win32', spawn: fake.spawn });
+  const answer = run({ prompt: 'p', system: 's', model: 'claude-haiku-5-5' });
+  await fake.started();
+  fake.children[0].stdout.write(RESULT);
+  Object.assign(fake.children[0], { exitCode: 0 });
+  fake.children[0].emit('close', 0);
+  assert.equal(await answer, 'the answer');
+  assert.deepEqual([fake.calls[0]!.file, fake.calls[0]!.options.windowsHide, fake.calls[0]!.options.detached], ['C:\\claude.exe', true, undefined]);
+});
+
+nodeTest('S6: on Windows a run that finished does not taskkill its pid (it may be another process\'s by now), and one that is stopped while it runs ends its tree with taskkill, by its full path', async () => {
+  const dir = scratch('ppc-run-');
+  const finished = recordingSpawn();
+  const run = claudeRunner(dataPaths(join(dir, 'data')), async () => 'C:\\claude.exe', () => false, undefined, { platform: 'win32', spawn: finished.spawn });
+  const answer = run({ prompt: 'p', system: 's', model: 'claude-haiku-5-5' });
+  await finished.started();
+  finished.children[0].stdout.write(RESULT);
+  Object.assign(finished.children[0], { exitCode: 0 });
+  finished.children[0].emit('close', 0);
+  assert.equal(await answer, 'the answer');
+  assert.equal(finished.calls.length, 1, 'no taskkill after the process ended');
+  const stopped = recordingSpawn();
+  const controller = new AbortController();
+  const cancelled = claudeRunner(dataPaths(join(dir, 'data')), async () => 'C:\\claude.exe', () => false, undefined, { platform: 'win32', spawn: stopped.spawn })({ prompt: 'p', system: 's', model: 'claude-haiku-5-5', signal: controller.signal });
+  await stopped.started();
+  controller.abort();
+  await assert.rejects(cancelled, kind('failed', /cancelled/));
+  assert.deepEqual(stopped.calls.slice(1).map((c) => [c.file, c.args]), [[win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', '4321', '/T', '/F']]]);
+});
+
+test('S7: a working folder that cannot be removed never replaces the run\'s own answer or error, and the removal is asked with its retries (Windows keeps the folder busy for a moment)', async () => {
+  const removed: [string, object | undefined][] = [];
+  const busy = (async (path: string, options?: object) => { removed.push([path, options]); throw Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' }); }) as any;
+  for (const [mode, check] of [['ok', undefined], ['error', kind('failed', /error_during_execution/)], ['limit', kind('limit')]] as const) {
+    const fake = await fakeClaude(mode);
+    const run = claudeRunner(fake.paths, async () => join(fake.dir, 'claude.mjs'), () => false, undefined, { remove: busy });
+    if (check) await assert.rejects(run({ prompt: 'p', system: 's', model: 'm' }), check, mode);
+    else assert.equal(await run({ prompt: 'p', system: 's', model: 'm' }), 'the answer');
+  }
+  assert.equal(removed.length, 3);
+  for (const [path, options] of removed) {
+    assert.match(path, /[\\/]web-[^\\/]+$/, 'the run\'s own working folder');
+    assert.deepEqual(options, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('S1/S2: Claude Code\'s "not logged in" answer is a missing sign-in the owner is told to fix with /claude-login (not pi\'s /login), permanent for the session; any other failure keeps its message', async () => {
+  const fake = await fakeClaude('not-logged-in');
+  await assert.rejects(fake.run({ prompt: 'p', system: 's', model: 'm' }), (e: unknown) => {
+    assert.ok(e instanceof ClaudeRunError);
+    assert.equal(e.kind, 'unavailable');
+    assert.equal(e.message, 'Not signed in to Claude for pi-provider-claude. Run /claude-login to sign in with your Claude subscription.');
+    const told = (forModel(e) as Error).message;
+    assert.doesNotMatch(told, /Temporary|retried|Claude Code failed/);
+    assert.match(told, /Run \/claude-login to sign in with your Claude subscription\. Permanent for this session\. Do not retry this tool; /);
+    return true;
+  });
+  assert.deepEqual(await leftIn(fake.paths.tmpDir), [], 'the working folder goes');
+  await assert.rejects((await fakeClaude('other-failure')).run({ prompt: 'p', system: 's', model: 'm' }), kind('failed', /^Claude Code failed \(success\)$/));
+});
+
+test('L29: fast mode is switched off in the environment of a web run, as of a turn', async () => {
+  const fake = await fakeClaude('ok');
+  await fake.run({ prompt: 'p', system: 's', model: 'm' });
+  assert.equal((await fake.read()).env.CLAUDE_CODE_DISABLE_FAST_MODE, '1');
+});
+
+test('elsewhere a web run leads its own process group, so its end also ends what Claude Code started', async () => {
+  const fake = await fakeClaude('ok');
+  const seen: any[] = [];
+  const run = claudeRunner(fake.paths, async () => join(fake.dir, 'claude.mjs'), () => false, undefined, { platform: 'linux', spawn: ((file: string, args: string[], options: any) => { seen.push(options); return realSpawn(file, args, options); }) as any });
+  assert.equal(await run({ prompt: 'p', system: 's', model: 'm' }), 'the answer');
+  assert.deepEqual([seen[0].detached, seen[0].windowsHide], [true, true]);
 });
