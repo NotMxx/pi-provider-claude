@@ -1,7 +1,7 @@
 // The sandbox command line (bench/sandbox.ts): the folder of the running node is mounted read-only, so that a node under a
 // home folder (nvm, fnm), which the empty /home would hide, still starts.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -38,16 +38,20 @@ test('the rest of the command line is as before: system read-only, no network, l
   assert.deepEqual(args.slice(args.indexOf('--setenv'), args.indexOf('--setenv') + 3), ['--setenv', 'PATH', '/usr/bin:/usr/bin:/bin']);
 });
 
-test('a node whose folder is hidden by the empty /tmp starts in the sandbox only with the mount', { skip: !sandboxAvailable() && 'bubblewrap is not available here' }, () => {
+test('a node whose folder is hidden by the empty /tmp starts in the sandbox only with the mount', { skip: !sandboxAvailable() && 'bubblewrap is not available here' }, (t) => {
+  if (process.execPath.startsWith(tmpdir())) return t.skip('this node already lives under the temp folder');
   const dir = mkdtempSync(join(tmpdir(), 'ppc-bench-node-'));
   try {
-    if (process.execPath.startsWith(tmpdir())) return;
+    // A copy, not a link: a link's target could itself be under a folder the sandbox hides (a node of nvm under /home).
     const bin = join(dir, 'bin');
     mkdirSync(bin);
-    symlinkSync(process.execPath, join(bin, 'node'));
+    copyFileSync(process.execPath, join(bin, 'node'));
+    chmodSync(join(bin, 'node'), 0o755);
     const probe = ['-e', 'console.log("alive")'];
     const without = sandboxed([join(bin, 'node'), ...probe], [], [], '/usr/bin/node');
-    assert.notEqual(spawnSync(without.command, without.args, { encoding: 'utf8' }).stdout.trim(), 'alive');
+    const hidden = spawnSync(without.command, without.args, { encoding: 'utf8' });
+    assert.notEqual(hidden.status, 0, 'without the mount the node is not there');
+    assert.match(hidden.stderr, /No such file or directory/, hidden.stderr);
     const withMount = sandboxed([join(bin, 'node'), ...probe], [], [], join(bin, 'node'));
     const result = spawnSync(withMount.command, withMount.args, { encoding: 'utf8' });
     assert.equal(result.stdout.trim(), 'alive', result.stderr);
