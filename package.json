@@ -1,6 +1,6 @@
 {
   "name": "pi-provider-claude",
-  "version": "0.1.0",
+  "version": "1.0.0-rc.1",
   "description": "Use your own Claude subscription as a model provider in pi and Gentle Shell, through the unmodified Claude Code binary.",
   "keywords": [
     "pi-package",
