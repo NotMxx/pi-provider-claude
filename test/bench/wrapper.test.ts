@@ -1,11 +1,11 @@
 // The `claude` wrapper (bench/wrapper.ts): one log line per start, flag names only, written with a single printf so that
-// concurrent starts cannot interleave.
+// concurrent starts cannot interleave. The wrapper is a POSIX shell script and the benchmark runs on Linux only, so these skip on Windows.
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { scriptTest as test } from '../fixtures/platform.ts';
 import { promisify } from 'node:util';
 import { countProcesses } from '../../bench/metrics.ts';
 import { wrapperScript } from '../../bench/wrapper.ts';
