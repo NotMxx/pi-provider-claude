@@ -2,7 +2,6 @@
 // the provider depends on, is labelled for review by the claude-code-update workflow and not merged by itself. The decision
 // is made here, in the script; the workflow only acts on it. (The rest of the script is tested in pin.test.ts.)
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -12,6 +11,7 @@ import { changelogBetween, PLATFORMS, renderBody, reviewOf, run, SENSITIVE_TERMS
 import { fakeClaudeSource, fakePackage, fakeWindowsSource } from './fixtures/tarball.ts';
 import { GPG } from './fixtures/platform.ts';
 import { scratch } from './fixtures/scratch.ts';
+import { signer } from './fixtures/gpg.ts';
 
 const root = join(import.meta.dirname, '..');
 const read = (path: string) => readFileSync(join(root, path), 'utf8');
@@ -227,22 +227,6 @@ test('renderBody says a review is needed and why, and that auto-merge is off; wi
   const both = renderBody({ from: '2.1.346', to: '2.1.348', pin: PIN, changelog: { status: 'none' }, review: { reason: 'missing', terms: ['--tools'] } });
   assert.match(both, /has no entry for 2\.1\.348 yet\. Entries before it mention: `--tools`\./);
 });
-
-/** A throwaway signing key and a detached signature maker (gpg runs for real, as in pin.test.ts). */
-function signer() {
-  const home = scratch('ppc-pinr-sign-');
-  const env = { ...process.env, GNUPGHOME: home };
-  execFileSync('gpg', ['--batch', '--passphrase', '', '--quick-gen-key', 'Pin Test <pin@example.invalid>', 'ed25519', 'sign', 'never'], { env, stdio: 'ignore' });
-  const fingerprint = execFileSync('gpg', ['--batch', '--with-colons', '--list-keys'], { env, encoding: 'utf8' }).split('\n').find((l) => l.startsWith('fpr:'))!.split(':')[9]!;
-  const keyFile = join(home, 'key.asc');
-  writeFileSync(keyFile, execFileSync('gpg', ['--batch', '--armor', '--export', fingerprint], { env }));
-  const sign = (data: Buffer) => {
-    writeFileSync(join(home, 'data'), data);
-    execFileSync('gpg', ['--batch', '--yes', '--detach-sign', '--output', join(home, 'data.sig'), join(home, 'data')], { env, stdio: 'ignore' });
-    return readFileSync(join(home, 'data.sig'));
-  };
-  return { fingerprint, keyFile, sign };
-}
 
 /** The command with a body file, end to end against a local server for the release host, npm and the changelog (`undefined`: 404). */
 async function pinRun(changelogText: string | undefined, args: (dir: string) => string[] = (d) => ['99.0.0', '--body-file', join(d, 'body.md')]) {

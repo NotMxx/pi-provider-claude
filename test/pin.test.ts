@@ -11,6 +11,7 @@ import { Mismatch, changelogBetween, checkPackage, FINGERPRINT, newer, PLATFORMS
 import { fakeClaudeSource, fakePackage, fakeWindowsSource } from './fixtures/tarball.ts';
 import { GPG } from './fixtures/platform.ts';
 import { scratch } from './fixtures/scratch.ts';
+import { signer } from './fixtures/gpg.ts';
 
 const root = join(import.meta.dirname, '..');
 const read = (path: string) => readFileSync(join(root, path), 'utf8');
@@ -29,22 +30,6 @@ test('the key in the repository is Anthropic\'s Claude Code release key, the fin
   assert.equal(out.split('\n').find((l) => l.startsWith('fpr:'))?.split(':')[9], FINGERPRINT);
   assert.equal(FINGERPRINT, '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE');
 });
-
-/** A throwaway signing key, its public key file, and a detached signature maker. */
-function signer() {
-  const home = scratch('ppc-pin-sign-');
-  const env = { ...process.env, GNUPGHOME: home };
-  execFileSync('gpg', ['--batch', '--passphrase', '', '--quick-gen-key', 'Pin Test <pin@example.invalid>', 'ed25519', 'sign', 'never'], { env, stdio: 'ignore' });
-  const fingerprint = execFileSync('gpg', ['--batch', '--with-colons', '--list-keys'], { env, encoding: 'utf8' }).split('\n').find((l) => l.startsWith('fpr:'))!.split(':')[9]!;
-  const keyFile = join(home, 'key.asc');
-  writeFileSync(keyFile, execFileSync('gpg', ['--batch', '--armor', '--export', fingerprint], { env }));
-  const sign = (data: Buffer) => {
-    writeFileSync(join(home, 'data'), data);
-    execFileSync('gpg', ['--batch', '--yes', '--detach-sign', '--output', join(home, 'data.sig'), join(home, 'data')], { env, stdio: 'ignore' });
-    return readFileSync(join(home, 'data.sig'));
-  };
-  return { fingerprint, keyFile, sign };
-}
 
 const manifest = (version: string) => Buffer.from(JSON.stringify({ version, platforms: { 'linux-x64': { checksum: 'a'.repeat(64), size: 1 } } }));
 
