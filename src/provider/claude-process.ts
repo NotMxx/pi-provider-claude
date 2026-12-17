@@ -384,7 +384,6 @@ export class ClaudeProcess {
     return taken;
   }
 
-  /** The next stream-json event, or undefined once the process is gone. */
   /** Events read from Claude Code that `next` has not returned yet. */
   queued(): readonly any[] {
     return this.events;
@@ -395,6 +394,7 @@ export class ClaudeProcess {
     this.events.unshift(event);
   }
 
+  /** The next stream-json event, or undefined once the process is gone. */
   async next(signal?: AbortSignal): Promise<any> {
     for (;;) {
       if (this.events.length) return this.events.shift();

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A stand-in `claude` for the web tools' one-shot runner (src/web/run.ts), from sottile-plugin-claude. It records its arguments, environment, folder and stdin into
+// A stand-in `claude` for the web tools' one-shot runner (src/web/run.ts). It records its arguments, environment, folder and stdin into
 // `record.json` next to itself, then behaves as the `mode` file next to itself says. Tests copy it into a scratch
 // folder, so each copy has its own record and mode.
 import { spawn } from 'node:child_process';

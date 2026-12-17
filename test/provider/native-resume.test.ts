@@ -16,6 +16,8 @@ import { dataPaths } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { openClaudeService } from '../../src/provider/provider.ts';
+import { until } from '../fixtures/until.ts';
+import { isAlive } from '../../src/process-tree.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -60,11 +62,6 @@ async function restart(env: Env) {
   await env.service.close();
   env.service = env.open();
 }
-async function until(what: string, check: () => boolean) {
-  const end = Date.now() + 8_000;
-  while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(check(), `${what} did not happen`);
-}
 
 const spawns = (env: Env) => env.log().filter((l) => l.kind === 'spawn');
 const requests = (env: Env) => env.log().filter((l) => l.kind === 'request').map((l) => l.messages);
@@ -75,7 +72,6 @@ const kept = (env: Env) => existsSync(env.paths.transcriptDir) ? readdirSync(env
 const transcript = (env: Env): any[] => readFileSync(join(env.paths.transcriptDir, kept(env).find((n) => n.endsWith('.jsonl'))!), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 const answers = (env: Env) => transcript(env).filter((e) => e.type === 'assistant');
 const decisions = (env: Env) => env.trace().filter((e) => e.event === 'decision' && e.decision === 'new-process');
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 const A_TURNS = [{ text: 'one' }, { text: 'two' }, { text: 'three' }, { text: 'four' }];
 
@@ -86,7 +82,7 @@ test('(1) a process restart (idle close, then a new turn) resumes natively at th
     messages.push(await step(env, messages), user('second'));
     messages.push(await step(env, messages), user('third'));
     const [first] = spawns(env);
-    await until('the idle close', () => !alive(first.pid) && kept(env).length === 2);
+    await until(() => !isAlive(first.pid) && kept(env).length === 2, 'the idle close');
     assert.deepEqual(readdirSync(join(env.paths.configDir, 'projects', '-fake')), [], 'the record Claude Code made is moved out of its folder');
     assert.equal(statSync(env.paths.transcriptDir).mode & 0o777, 0o700);
     for (const name of kept(env)) assert.equal(statSync(join(env.paths.transcriptDir, name)).mode & 0o777, 0o600, name);
@@ -267,7 +263,7 @@ test('(7) saved transcripts are removed an hour after their last use, and a tran
 });
 
 
-// ---- Fixes after review (odd/tasks/cache-junction.md T5b) ----
+// ---- Transcripts that cannot be put back, odd folder names, and the sweep of expired ones ----
 
 const indexPath = (env: Env) => join(env.paths.transcriptDir, kept(env).find((n) => n.endsWith('.json'))!);
 const index = (env: Env) => JSON.parse(readFileSync(indexPath(env), 'utf8'));
@@ -322,7 +318,7 @@ test('(blocker) an index that is not JSON, or is JSON null, is none-saved too', 
   await afterDamage((env) => writeFileSync(indexPath(env), '{not json'), (env, reply) => rebuiltBecause(env, reply, 'none-saved'));
 });
 
-test('(R1-003) a folder name made only of dots is none-saved, and nothing is written outside Claude Code\'s projects folder', async () => {
+test('a folder name made only of dots is none-saved, and nothing is written outside Claude Code\'s projects folder', async () => {
   for (const folder of ['.', '..', '...']) {
     await afterDamage((env) => rewriteIndex(env, (saved) => { saved.folder = folder; }), (env, reply) => {
       rebuiltBecause(env, reply, 'none-saved');
@@ -331,7 +327,7 @@ test('(R1-003) a folder name made only of dots is none-saved, and nothing is wri
   }
 });
 
-test('(R3-001) a transcript that cannot be put back falls back to the rebuilt session in the same turn, nativeMiss refused', async () => {
+test('a transcript that cannot be put back falls back to the rebuilt session in the same turn, nativeMiss refused', async () => {
   await afterDamage((env) => {
     // Where the transcript goes back is taken (by a folder): writing it fails with an I/O error.
     const { session, folder } = index(env);
@@ -357,7 +353,7 @@ test('(W1) a new process waits only for the retiring processes of its own conver
     const b = { sessionId: 's2', system: 'SLOW You are pi.' };
     assert.equal((await step(env, [user('b one')], b)).stopReason, 'stop');
     assert.equal((await step(env, [user('b other')], b)).stopReason, 'stop');
-    await until('the first process of s2 is told to stop', () => stops() > stopped);
+    await until(() => stops() > stopped, 'the first process of s2 is told to stop');
     const started = Date.now();
     const reply = await step(env, a);
     const elapsed = Date.now() - started;
@@ -435,14 +431,14 @@ test('(W4) a transcript saved with Claude Code context on is not resumed with it
   } finally { await env.service.close(); }
 });
 
-test('(R1-001) /claude-logout during a turn leaves no transcript behind when the process ends afterwards', async () => {
+test('/claude-logout during a turn leaves no transcript behind when the process ends afterwards', async () => {
   const script = [{ steps: [{ text: 'one' }, { text: 'A slow answer that goes on for a while, piece by piece.', slowMs: 150 }, { text: 'three' }] }];
   const env = setup(script);
   try {
     const messages: Message[] = [user('hi')];
     messages.push(await step(env, messages), user('second'));
     const turn = step(env, messages);
-    await until('the second request', () => requests(env).length === 2);
+    await until(() => requests(env).length === 2, 'the second request');
     assert.equal(await runCommand('claude-logout', '', owner(), env.paths, {}), 0);
     const reply = await turn;
     assert.equal(reply.stopReason, 'stop', reply.errorMessage);
@@ -461,7 +457,7 @@ test('(R1-001) /claude-logout during a turn leaves no transcript behind when the
   } finally { await env.service.close(); }
 });
 
-test('(R1-002) expired transcripts are also swept on the periodic timer, not only when the service starts', async () => {
+test('expired transcripts are also swept on the periodic timer, not only when the service starts', async () => {
   const env = setup([{ steps: A_TURNS }], { idleMs: 100 });
   try {
     const messages: Message[] = [user('hi')];
@@ -473,7 +469,7 @@ test('(R1-002) expired transcripts are also swept on the periodic timer, not onl
     assert.equal(kept(env).length, 2);
     const old = (Date.now() - 2 * 3600_000) / 1000;
     for (const name of kept(env)) utimesSync(join(env.paths.transcriptDir, name), old, old);
-    await until('the timer sweeps the expired transcript', () => kept(env).length === 0);
+    await until(() => kept(env).length === 0, 'the timer sweeps the expired transcript');
   } finally { await env.service.close(); }
 });
 
@@ -504,7 +500,7 @@ test('files are written as new files with mode 0600: an older one with wider rig
   } finally { await env.service.close(); }
 });
 
-test('(R3-003) a second generation resumes natively too: native, restart, native again, each request extends the one before', async () => {
+test('a second generation resumes natively too: native, restart, native again, each request extends the one before', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages: Message[] = [user('hi')];
@@ -526,7 +522,7 @@ test('(R3-003) a second generation resumes natively too: native, restart, native
   } finally { await env.service.close(); }
 });
 
-test('(S8) a model switch and back resumes natively each time, with the model of the turn, and the return reads the first model\'s prefix', async () => {
+test('a model switch and back resumes natively each time, with the model of the turn, and the return reads the first model\'s prefix', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const A = 'claude-haiku-5-5', B = 'claude-sonnet-5-5';
@@ -583,8 +579,8 @@ test('(side turn) the turn after a warm side turn pi did not keep resumes native
     const [, previous, , next] = requests(env);
     assert.deepEqual(next.slice(0, previous.length), previous, 'the new request starts with the one before the side turn');
     assert.ok(!JSON.stringify(next).includes('SUMMARIZE-THIS') && !JSON.stringify(next).includes('summary'), 'the side turn is not resumed');
-    await until('the old process end', () => env.trace().some((e) => e.event === 'process-end' && e.process === first.args[first.args.indexOf('--session-id') + 1].slice(0, 8)));
-    assert.equal(alive(first.pid), false);
+    await until(() => env.trace().some((e) => e.event === 'process-end' && e.process === first.args[first.args.indexOf('--session-id') + 1].slice(0, 8)), 'the old process end');
+    assert.equal(isAlive(first.pid), false);
   } finally { await env.service.close(); }
 });
 
@@ -599,7 +595,7 @@ test('(side turn) another session\'s warm process is never retired by a turn tha
     const reply = await step(env, [user('elsewhere')], { sessionId: 's2' });
     assert.deepEqual(reply.content, [{ type: 'text', text: 'other' }]);
     assert.equal(spawns(env).length, 2);
-    assert.equal(alive(first.pid), true, 'the other session\'s process keeps running');
+    assert.equal(isAlive(first.pid), true, 'the other session\'s process keeps running');
     const own = env.trace().filter((e) => e.event === 'process-end');
     assert.deepEqual(own, [], 'no process of session s1 ended');
     const other = readFileSync(join(env.paths.data, 'trace', 's2.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -621,7 +617,7 @@ test('(side turn) Claude Code\'s own idle compaction is turned off on its comman
   } finally { await env.service.close(); }
 });
 
-// The system prompt of a native resume (odd/tasks/system-prompt-reuse.md, S2-S5): the process a resume starts has the prompt
+// The system prompt of a native resume: the process a resume starts has the prompt
 // the process before it started with, and the system messages pi added since reach the model as the warm path's reminder, so
 // the prompt cache is read instead of written again.
 const sys = (content: string, sections?: Record<string, string | null>): Message =>
@@ -639,7 +635,7 @@ async function resumeAfterReminder(env: Env, ...later: Message[]) {
   return messages;
 }
 
-test('(S2) the saved index keeps, per answer, how many system messages the process started with and has been told, with a digest and no text', async () => {
+test('the saved index keeps, per answer, how many system messages the process started with and has been told, with a digest and no text', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages: Message[] = [user('one')];
@@ -655,7 +651,7 @@ test('(S2) the saved index keeps, per answer, how many system messages the proce
   } finally { await env.service.close(); }
 });
 
-test('(S3) a native resume starts with the prompt the previous process had and sends the later system messages as the reminder, so the cache is read', async () => {
+test('a native resume starts with the prompt the previous process had and sends the later system messages as the reminder, so the cache is read', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages = await resumeAfterReminder(env, sys('Use metric units.'));
@@ -684,7 +680,7 @@ test('(S3) a native resume starts with the prompt the previous process had and s
   } finally { await env.service.close(); }
 });
 
-test('(S3) the reminder of a resume that has nothing later to say is empty, and the prompt is the same either way', async () => {
+test('the reminder of a resume that has nothing later to say is empty, and the prompt is the same either way', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages = await resumeAfterReminder(env);
@@ -695,7 +691,7 @@ test('(S3) the reminder of a resume that has nothing later to say is empty, and 
   } finally { await env.service.close(); }
 });
 
-test('(S3) system messages that are not the first ones the process was told (one edited) start the process with the current prompt, and say why', async () => {
+test('system messages that are not the first ones the process was told (one edited) start the process with the current prompt, and say why', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages = await resumeAfterReminder(env, sys('Use metric units.'));
@@ -712,7 +708,7 @@ test('(S3) system messages that are not the first ones the process was told (one
   } finally { await env.service.close(); }
 });
 
-test('(S3) a changed leading prompt is not the one the process had: current prompt', async () => {
+test('a changed leading prompt is not the one the process had: current prompt', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages = await resumeAfterReminder(env);
@@ -722,7 +718,7 @@ test('(S3) a changed leading prompt is not the one the process had: current prom
   } finally { await env.service.close(); }
 });
 
-test('(S3) a reminder past the cap (the larger of maxReminderChars and the conversation) starts the process with the current prompt', async () => {
+test('a reminder past the cap (the larger of maxReminderChars and the conversation) starts the process with the current prompt', async () => {
   const env = setup([{ steps: A_TURNS }], { maxReminderChars: 60 });
   try {
     const long = 'Use metric units. '.repeat(100);
@@ -735,7 +731,7 @@ test('(S3) a reminder past the cap (the larger of maxReminderChars and the conve
   } finally { await env.service.close(); }
 });
 
-test('(S3) the cap counts the reminders the process before it was told too: the first process\'s reminders and a new one together past it start a new baseline', async () => {
+test('the cap counts the reminders the process before it was told too: the first process\'s reminders and a new one together past it start a new baseline', async () => {
   const [spanish, brief, metric] = ['Answer in Spanish. ', 'Be brief. ', 'Use metric units. '].map((t) => t.repeat(Math.ceil(500 / t.length)).slice(0, 500));
   const env = setup([{ steps: A_TURNS }], { maxReminderChars: 60 });
   try {
@@ -750,7 +746,7 @@ test('(S3) the cap counts the reminders the process before it was told too: the 
   } finally { await env.service.close(); }
 });
 
-test('(S3) a record saved before the system counts existed resumes natively with the current prompt', async () => {
+test('a record saved before the system counts existed resumes natively with the current prompt', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages = await resumeAfterReminder(env, sys('Use metric units.'));
@@ -764,7 +760,7 @@ test('(S3) a record saved before the system counts existed resumes natively with
   } finally { await env.service.close(); }
 });
 
-test('(S3) a malformed system record is read as none', async () => {
+test('a malformed system record is read as none', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages = await resumeAfterReminder(env, sys('Use metric units.'));
@@ -775,7 +771,7 @@ test('(S3) a malformed system record is read as none', async () => {
   } finally { await env.service.close(); }
 });
 
-test('(S3) a reminder with only tool results to go with waits for the next user input of the resumed process', async () => {
+test('a reminder with only tool results to go with waits for the next user input of the resumed process', async () => {
   const call = { name: 'read_note', args: { name: 'a' } };
   const env = setup([{ steps: [{ toolCalls: [call] }, { text: 'Mango.' }, { text: 'Bye.' }] }]);
   try {
@@ -794,7 +790,7 @@ test('(S3) a reminder with only tool results to go with waits for the next user 
   } finally { await env.service.close(); }
 });
 
-test('(S3) with tool results and a user message, the reminder goes after the results and before the message', async () => {
+test('with tool results and a user message, the reminder goes after the results and before the message', async () => {
   const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Brief.' }] }]);
   try {
     const messages: Message[] = [user('Go')];
@@ -808,7 +804,7 @@ test('(S3) with tool results and a user message, the reminder goes after the res
   } finally { await env.service.close(); }
 });
 
-test('(S4) a rebuilt process is unchanged: the current prompt, no reminder, and the trace says current without a reason', async () => {
+test('a rebuilt process is unchanged: the current prompt, no reminder, and the trace says current without a reason', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
     const messages = await resumeAfterReminder(env, sys('Use metric units.'));

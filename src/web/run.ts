@@ -1,10 +1,10 @@
-// One Claude Code run for the web tools, from sottile-plugin-claude's `src/web/run.ts`: the pinned binary, signed in with
+// One Claude Code run for the web tools: the pinned binary, signed in with
 // the owner's subscription in the extension's own config folder, answers one prompt with only the tools named
 // (`WebSearch`, `WebFetch`, or none), in a private throwaway folder under `tmpDir`, and is stopped at the time cap.
 // Nothing else of Claude Code is on: no settings, MCP servers, memory, skills or session file, and with the Claude Code
 // context setting off, no account email.
 //
-// Unlike Sottile's, it reads Claude Code's events as they come, so a request billed to Extra Usage reaches the same
+// It reads Claude Code's events as they come, so a request billed to Extra Usage reaches the same
 // usage-credit guard as a conversation turn (see billing.ts) while it runs, and a refusal stops it at once.
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';

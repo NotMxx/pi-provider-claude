@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { test } from 'node:test';
-import { killTree } from '../src/process-tree.ts';
+import { isAlive, killTree } from '../src/process-tree.ts';
+import { until } from './fixtures/until.ts';
 
 /** A child process that records how it was killed, and a `spawn` that records the commands and hands out controllable ones. */
 function fakes(pid: number | null = 4242) {
@@ -101,8 +102,7 @@ test('a process started in its own group is ended with everything in the group',
   const exited = once(child, 'exit');
   killTree(child, { group: true });
   await exited;
-  const gone = async () => { for (let i = 0; i < 100; i++) { try { process.kill(inner, 0); } catch { return true; } await new Promise((r) => setTimeout(r, 20)); } return false; };
-  assert.equal(await gone(), true, 'what it started is gone too');
+  await until(() => !isAlive(inner), 'what it started to be gone too');
 });
 
 test('a process that is already gone is not an error', { skip: process.platform === 'win32' && 'process groups are POSIX' }, async () => {

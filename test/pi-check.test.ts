@@ -1,4 +1,4 @@
-// S2 (odd/tasks/pi-compat.md): the load-time check of the pi APIs the extension uses. A pi that lacks one gets one clear
+// The load-time check of the pi APIs the extension uses. A pi that lacks one gets one clear
 // message (the minimum pi, its own version when known, the missing names, how to update) and nothing registered; a
 // supported pi loads exactly as before.
 import assert from 'node:assert/strict';

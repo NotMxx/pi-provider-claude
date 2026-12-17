@@ -1,4 +1,4 @@
-// review-hardening T3 (S4): the warm process is kept when the next input is tool results with user text in any order, and a
+// The warm process is kept when the next input is tool results with user text in any order, and a
 // process whose conversation pi compacted is retired at once, also when the compaction collapsed pi's system messages.
 // Against the fake `claude` (test/fixtures/fake-claude.mjs); the trace says what the provider decided.
 import assert from 'node:assert/strict';
@@ -12,6 +12,8 @@ import { dataPaths } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { openClaudeService } from '../../src/provider/provider.ts';
+import { until } from '../fixtures/until.ts';
+import { isAlive } from '../../src/process-tree.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -59,11 +61,6 @@ async function step(env: Env, messages: Message[], extra: { systemPrompt?: strin
 
 const named = (events: any[], event: string) => events.filter((e) => e.event === event);
 const spawns = (env: Env) => env.log().filter((l) => l.kind === 'spawn');
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-async function until(check: () => boolean, ms = 5_000) {
-  const end = Date.now() + ms;
-  while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-}
 /** What the warm process is sent, in the order the fake received it: user input, and the host's answers to Claude's calls. */
 const wireOrder = (env: Env) => env.log().filter((l) => l.kind === 'tool-answer' || (l.kind === 'stdin' && l.msg.type === 'user'))
   .map((l) => l.kind === 'tool-answer' ? `answer ${l.name}: ${JSON.stringify(l.result.content[0].text)}` : `user ${JSON.stringify(l.msg.message.content)}`);
@@ -72,7 +69,7 @@ const two = { toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'g
 const A = 'toolu_fake_1_0', B = 'toolu_fake_1_1';
 const block = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGk=' } };
 
-// ---------------------------------------------------------------- S4: user text with the tool results, in any order
+// ---------------------------------------------------------------- user text with the tool results, in any order
 
 type Shape = { name: string; after: (first: Message) => Message[]; users: unknown[]; answers: string[]; userMessages: number };
 const shapes: Shape[] = [
@@ -91,7 +88,7 @@ const shapes: Shape[] = [
 ];
 
 for (const shape of shapes) {
-  test(`S4: ${shape.name} continue the warm process: the user text goes in first, the results answer the awaited calls`, async () => {
+  test(`${shape.name} continue the warm process: the user text goes in first, the results answer the awaited calls`, async () => {
     const env = setup([{ steps: [two, { text: 'Steered.' }, { text: 'And on.' }] }]);
     try {
       const messages: Message[] = [user('Go')];
@@ -112,7 +109,7 @@ for (const shape of shapes) {
       assert.deepEqual(named(env.trace(), 'skip'), [], 'nothing was skipped');
       const decision = named(env.trace(), 'decision')[1];
       assert.deepEqual([decision.decision, decision.results, decision.userMessages], ['continued-tool-results', 2, shape.userMessages]);
-      assert.equal(alive(pid), true, 'the process is still the conversation\'s');
+      assert.equal(isAlive(pid), true, 'the process is still the conversation\'s');
       // And the conversation goes on in that process.
       messages.push(r.msg, user('Thanks'));
       assert.deepEqual((await step(env, messages)).msg.content, [text('And on.')]);
@@ -121,7 +118,7 @@ for (const shape of shapes) {
   });
 }
 
-test('S4: a system change among the tool results and user messages goes in as one reminder, and the process stays', async () => {
+test('a system change among the tool results and user messages goes in as one reminder, and the process stays', async () => {
   const env = setup([{ steps: [two, { text: 'Steered.' }] }]);
   try {
     const messages: Message[] = [user('Go')];
@@ -157,9 +154,9 @@ test('PRESERVE: a result missing among the awaited ones, or an answer this proce
   } finally { await foreign.service.close(); }
 });
 
-// ---------------------------------------------------------------- S4: the process of a compacted conversation is retired at once
+// ---------------------------------------------------------------- the process of a compacted conversation is retired at once
 
-test('S4: a compaction that collapsed pi\'s system messages into one retires the old process on the first compacted turn', async () => {
+test('a compaction that collapsed pi\'s system messages into one retires the old process on the first compacted turn', async () => {
   // pi writes the replayed system message into the compaction entry (session-manager appendCompaction, buildSessionContext):
   // the base prompt and every later system message are one leading message, so its key is not the base prompt's.
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }] }]);
@@ -171,10 +168,10 @@ test('S4: a compaction that collapsed pi\'s system messages into one retires the
     const compacted = await step(env, [user('Summary of the conversation so far.'), user('three')], { systemPrompt: 'You are pi.\n\nBe brief.' });
     assert.deepEqual(compacted.msg.content, [text('c')]);
     const [, fresh] = spawns(env).map((l) => l.pid);
-    await until(() => !alive(old));
-    assert.equal(alive(old), false, 'the process of the longer history was closed, not left until the idle timeout');
-    assert.equal(alive(fresh), true, 'the new one stays warm');
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => !isAlive(old), 'the old process to be gone');
+    assert.equal(isAlive(old), false, 'the process of the longer history was closed, not left until the idle timeout');
+    assert.equal(isAlive(fresh), true, 'the new one stays warm');
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'session-sibling');
     // It was the conversation's only other process; the next turn continues the new one.
     await step(env, [user('Summary of the conversation so far.'), user('three'), compacted.msg as Message, user('four')], { systemPrompt: 'You are pi.\n\nBe brief.' });
@@ -190,8 +187,8 @@ test('PRESERVE: a compaction that keeps the base prompt still retires the old pr
     messages.push((await step(env, messages)).msg);
     const [old] = spawns(env).map((l) => l.pid);
     await step(env, [user('Summary of the conversation so far.'), user('three')]);
-    await until(() => !alive(old));
-    assert.equal(alive(old), false);
+    await until(() => !isAlive(old), 'the old process to be gone');
+    assert.equal(isAlive(old), false);
     assert.equal(named(env.trace(), 'process-end').find((e) => e.cause === 'session-sibling') !== undefined, true);
   } finally { await env.service.close(); }
 });
@@ -206,7 +203,7 @@ test('PRESERVE: another session\'s process and a process waiting for tool result
     // The same session now sends a different, shorter history, but the process still waits for its tool results.
     await step(env, [user('Summary.'), user('three')], { systemPrompt: 'You are pi.\n\nExtra.' });
     await new Promise((r) => setTimeout(r, 300));
-    assert.equal(alive(other), true, 'another session\'s process is never closed from here');
-    assert.equal(alive(waiting), true, 'a process with calls pending is not closed');
+    assert.equal(isAlive(other), true, 'another session\'s process is never closed from here');
+    assert.equal(isAlive(waiting), true, 'a process with calls pending is not closed');
   } finally { await env.service.close(); }
 });

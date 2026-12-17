@@ -28,6 +28,8 @@ import { claudeRunner, type RunClaude } from '../../src/web/run.ts';
 import { webRequests } from '../../src/web/web.ts';
 import { pinnedBinary, sealNetwork } from '../conformance/claude.ts';
 import { startMockApi, type Captured, type MockApi, type Reply } from '../conformance/mock-api.ts';
+import { until } from '../fixtures/until.ts';
+import { isAlive } from '../../src/process-tree.ts';
 
 const MODEL = 'claude-sonnet-5-5';
 const TOKEN = 'sk-ant-oat01-smoke-not-real';
@@ -69,17 +71,6 @@ after(async () => {
 /** What points Claude Code at the mock and signs it in with a made-up token (not a sign-in: no file, no Keychain). */
 const apiEnv = (): Record<string, string> => ({ ANTHROPIC_BASE_URL: api.url, CLAUDE_CODE_OAUTH_TOKEN: TOKEN });
 
-const isAlive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; } };
-
-async function until<T>(what: string, check: () => T | undefined | false, ms = 30_000): Promise<T> {
-  const end = Date.now() + ms;
-  for (;;) {
-    const value = check();
-    if (value) return value;
-    if (Date.now() > end) throw new Error(`timed out after ${ms} ms waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 50));
-  }
-}
 
 const lastUser = (body: any): string => JSON.stringify(body.messages.findLast((m: any) => m.role === 'user')?.content ?? '');
 const systemText = (body: any): string => (typeof body.system === 'string' ? body.system : (body.system ?? []).map((b: any) => b.text).join('\n'));
@@ -142,7 +133,7 @@ test('a turn, a tool call answered by pi, a follow-up in the same process and a 
   assert.equal(call.end, 'tool');
   proc.awaiting = [{ id: toolId('toolu_smoke_1'), name: 'read_note', args: TOOL_ARGS }];
   // What pi's tool is called with: the arguments of the MCP call, as Claude Code sent them.
-  const held = await until('the MCP tool call', () => (proc as any).calls[0]);
+  const held = await until(() => (proc as any).calls[0], 'the MCP tool call');
   assert.equal(held.name, 'read_note');
   assert.deepEqual(held.args, TOOL_ARGS, 'the arguments reached pi\'s tool changed');
   proc.deliver(new Map([[toolId('toolu_smoke_1'), { content: TOOL_RESULT }]]));
@@ -199,7 +190,7 @@ test('aborting a turn that waits for pi\'s tool ends the process', async () => {
   proc.kill();
   await Promise.race([proc.exited, new Promise((_, reject) => setTimeout(() => reject(new Error('the process did not end after kill')), 20_000))]);
   assert.equal(proc.alive, false);
-  await until('the process to be gone', () => !isAlive(pid));
+  await until(() => !isAlive(pid), 'the process to be gone');
 });
 
 /** A runner on the pinned binary, pointed at the mock: `spawn` adds the variables the web runner's environment does not carry. */
@@ -258,15 +249,15 @@ test('aborting a running web run ends Claude Code and everything it started', as
       prompt: 'Wait.', system: 'You answer.', model: MODEL, tools: '', timeoutMs: 120_000, signal: abort.signal,
     });
     const failure = run.then(() => undefined, (error: Error) => error);
-    await until('Claude Code to ask the API', () => asked > 0, 60_000);
+    await until(() => asked > 0, 'Claude Code to ask the API', 60_000);
     assert.ok(claude !== undefined && isAlive(claude), 'Claude Code runs before the abort');
     const tree = descendants(claude!);
     t.diagnostic(`Claude Code (pid ${claude}) has ${tree.length} process(es) under it while the run waits`);
     abort.abort();
     const error = await failure;
     assert.match(String(error?.message), /cancelled/);
-    await until('Claude Code to be gone', () => !isAlive(claude!), 20_000);
-    for (const pid of tree) await until(`process ${pid} under Claude Code to be gone`, () => !isAlive(pid), 20_000);
+    await until(() => !isAlive(claude!), 'Claude Code to be gone', 20_000);
+    for (const pid of tree) await until(() => !isAlive(pid), `process ${pid} under Claude Code to be gone`, 20_000);
   } finally {
     stuck.closeAllConnections();
     await new Promise((r) => stuck.close(r));
@@ -282,11 +273,11 @@ test('killTree ends a process and the process it started, on this system', async
   const pidFile = join(dir, 'grandchild.txt');
   const code = `const { spawn } = require('node:child_process'); const g = spawn(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)', ${JSON.stringify(pidFile)}], { stdio: 'ignore' }); setInterval(() => {}, 1000);`;
   const child = spawn(process.execPath, ['-e', code], { stdio: 'ignore', windowsHide: true, ...(windows ? {} : { detached: true }) });
-  const grandchild = Number(await until('the grandchild to start', () => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim(), 30_000));
+  const grandchild = Number(await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim(), 'the grandchild to start', 30_000));
   assert.ok(isAlive(child.pid!) && isAlive(grandchild));
   killTree(child, { group: !windows });
-  await until('the process to be gone', () => !isAlive(child.pid!), 20_000);
-  await until('the process it started to be gone', () => !isAlive(grandchild), 20_000);
+  await until(() => !isAlive(child.pid!), 'the process to be gone', 20_000);
+  await until(() => !isAlive(grandchild), 'the process it started to be gone', 20_000);
 });
 
 /** The processes under `pid` (children, their children...), by their parent links. */

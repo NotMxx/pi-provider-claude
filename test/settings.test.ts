@@ -49,7 +49,7 @@ test('idle compaction is saved and read back, and saving the others without it r
   assert.equal(readClaudeSettings(dir).idleCompaction, '200k');
 });
 
-test('API-equivalent cost: only true turns it on; an older file without the key, or an odd value, reads as off, and the other settings read as before (S2)', () => {
+test('API-equivalent cost: only true turns it on; an older file without the key, or an odd value, reads as off, and the other settings read as before', () => {
   const dir = scratch('ppc-settings-');
   assert.equal(readClaudeSettings(dir).apiCost, false, 'no file');
   writeFileSync(join(dir, 'settings.json'), JSON.stringify({ claudeCodeContext: true, extraUsage: 'allow', webTools: false, contextWindow: '1m', trace: true, idleCompaction: '100k' }));

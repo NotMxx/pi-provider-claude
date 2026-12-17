@@ -117,9 +117,10 @@ export function limitMessage(info: RateLimitInfo): string {
 export const resetTime = (resetsAt: unknown): number | undefined =>
   typeof resetsAt === 'number' && Number.isFinite(resetsAt) ? (resetsAt < 1e12 ? resetsAt * 1000 : resetsAt) : undefined;
 
-const localTime = (ms: number) => {
+const pad = (n: number) => String(n).padStart(2, '0');
+/** A time as the owner's local clock reads it: `2026-12-16 14:31`. */
+export const localTime = (ms: number) => {
   const at = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, '0');
   return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
 };
 

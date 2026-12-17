@@ -180,7 +180,7 @@ test('login asks before downloading Claude Code with its size, and a no cancels 
   assert.equal(fake.spawned.length, 0);
 });
 
-test('S5: login in a session whose pin another session replaced downloads nothing, asks nothing and says to restart', async () => {
+test('login in a session whose pin another session replaced downloads nothing, asks nothing and says to restart', async () => {
   const paths = scratch();
   signIn(paths);
   mkdirSync(join(paths.binDir, '99.0.0'), { recursive: true });
@@ -256,7 +256,7 @@ test('logout without the binary removes the config folder without running anythi
   assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
 });
 
-test('S5: logout also removes the trace folder, and the printed text is the same as before', async () => {
+test('logout also removes the trace folder, and the printed text is the same as before', async () => {
   const paths = scratch();
   signIn(paths);
   mkdirSync(paths.traceDir, { recursive: true });
@@ -283,7 +283,7 @@ test('(7) logout also removes the transcripts kept per conversation, which hold 
   assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
 });
 
-test('(R1-001) logout records when it ran, for processes started before it (they keep nothing afterwards), and makes no folder for it', async () => {
+test('logout records when it ran, for processes started before it (they keep nothing afterwards), and makes no folder for it', async () => {
   const paths = scratch();
   signIn(paths);
   const before = Date.now();
@@ -306,7 +306,7 @@ test('logout also removes usage.json, the plan usage of the account that signs o
   assert.deepEqual(owner.printed, ['Signed out; the Claude Code login is removed.']);
 });
 
-test('S2: logout also removes claude-stderr.log, the error output of a process that exited mid-turn, and the printed text is the same', async () => {
+test('logout also removes claude-stderr.log, the error output of a process that exited mid-turn, and the printed text is the same', async () => {
   const paths = scratch();
   signIn(paths);
   writeFileSync(join(paths.data, 'claude-stderr.log'), 'something broke\n', { mode: 0o600 });
@@ -507,7 +507,7 @@ test('settings: Idle compaction is off, 100K, 200K (the default) or 300K, saved 
   assert.equal(statSync(join(paths.data, 'settings.json')).mode & 0o777, 0o600);
 });
 
-test('settings: API-equivalent cost is off by default, switched on and off and saved without touching the other settings, and it applies from the next turn (S2)', async () => {
+test('settings: API-equivalent cost is off by default, switched on and off and saved without touching the other settings, and it applies from the next turn', async () => {
   const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
   // web → off, cost → on, cost → off, cost → on, Done.
   const owner = fakeOwner([], [], [2, 1, 6, 0, 6, 1, 6, 0, 7]);
@@ -552,7 +552,7 @@ test('printable strips escapes and control characters and splits long text', () 
   assert.deepEqual(parts.map((p) => p.length), [8000, 8000, 4000]);
 });
 
-// ---- T2: /claude-trace and the Trace setting surviving other saves.
+// ---- /claude-trace and the Trace setting surviving other saves.
 
 const NO_TRACE_ON = 'The trace is off, so nothing was recorded for this session. Turn on Trace in /claude-settings, or set PI_PROVIDER_CLAUDE_TRACE=1, and run a turn; then run /claude-trace again.';
 
@@ -568,7 +568,7 @@ function recordTurns(paths: DataPaths, session: string | undefined) {
   at('process-end', { process: 'aaaaaaaa', cause: 'idle-timeout', code: null, signal: null });
 }
 
-test('S4: /claude-trace summarizes the current session\'s trace file, with a UI, and shows the file path', async () => {
+test('/claude-trace summarizes the current session\'s trace file, with a UI, and shows the file path', async () => {
   const paths = scratch();
   recordTurns(paths, 'sess-1');
   recordTurns(paths, 'other-session'); // another session's file is not read
@@ -585,7 +585,7 @@ test('S4: /claude-trace summarizes the current session\'s trace file, with a UI,
   assert.deepEqual(owner.menus, [], 'nothing is asked');
 });
 
-test('S4: without a UI /claude-trace prints the same text; with no session it reads no-session.jsonl', async () => {
+test('without a UI /claude-trace prints the same text; with no session it reads no-session.jsonl', async () => {
   const paths = scratch();
   recordTurns(paths, undefined);
   const withUi = fakeOwner();
@@ -596,7 +596,7 @@ test('S4: without a UI /claude-trace prints the same text; with no session it re
   assert.match(noUi.printed[0]!, /no-session\.jsonl\nTurns: 2\n/);
 });
 
-test('S4: with no trace file /claude-trace says how to turn the trace on when it is off, and that there are no turns yet when it is on', async () => {
+test('with no trace file /claude-trace says how to turn the trace on when it is off, and that there are no turns yet when it is on', async () => {
   const paths = scratch();
   const off = fakeOwner();
   assert.equal(await runCommand('claude-trace', '', off, paths, { env: {} }, 's'), 0);
@@ -614,7 +614,7 @@ test('S4: with no trace file /claude-trace says how to turn the trace on when it
   assert.deepEqual(byEnv.printed, [`The trace is on, but this session has no turns yet (${join(other.traceDir, 's.jsonl')}). Run a turn, then /claude-trace again.`]);
 });
 
-test('S4/S5: a truncated trace is reported, and unreadable lines are counted', async () => {
+test('a truncated trace is reported, and unreadable lines are counted', async () => {
   const paths = scratch();
   mkdirSync(paths.traceDir, { recursive: true });
   writeFileSync(join(paths.traceDir, 's.jsonl'), '{"t":"2026-12-14T06:00:00.000Z","event":"turn"}\nnot json\n{"t":"2026-12-14T06:00:01.000Z","event":"truncated","maxBytes":5242880}\n');
@@ -624,7 +624,7 @@ test('S4/S5: a truncated trace is reported, and unreadable lines are counted', a
   assert.match(owner.printed[0]!, /\n1 line could not be read and was ignored\.$/);
 });
 
-test('R3-003: Trace stays on in settings.json when another setting is changed in /claude-settings', async () => {
+test('Trace stays on in settings.json when another setting is changed in /claude-settings', async () => {
   const paths = dataPaths(join(tempDir('ppc-command-'), 'data'));
   // Trace → on, Done; then, in a later menu, Web tools → off, Context window → 1M, Extra usage → strict, Context → on, Done.
   assert.equal(await runCommand('claude-settings', '', fakeOwner([], [], [4, 0, 7]), paths, fakeDeps().deps), 0);
@@ -634,7 +634,7 @@ test('R3-003: Trace stays on in settings.json when another setting is changed in
   assert.equal(JSON.parse(readFileSync(join(paths.data, 'settings.json'), 'utf8')).trace, true, 'as saved on disk');
 });
 
-// ---- portability-status S1: /claude-status shows the plan usage the extension knows (the usage source's snapshot).
+// ---- /claude-status shows the plan usage the extension knows (the usage source's snapshot).
 const localTime = (ms: number) => {
   const at = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -644,7 +644,7 @@ const RESET_A = Date.UTC(2030, 0, 2, 3, 4);
 const RESET_B = Date.UTC(2030, 0, 6, 7, 8);
 const usageOf = (limits: object[], plan?: string) => async () => ({ provider: 'claude-subscription', ...(plan ? { plan } : {}), fetchedAt: 1, limits }) as any;
 
-test('S1: status shows each limit with its windows\' percent and reset, the model limits and whether a limit is reached', async () => {
+test('status shows each limit with its windows\' percent and reset, the model limits and whether a limit is reached', async () => {
   const paths = scratch();
   const owner = fakeOwner();
   const usage = usageOf([
@@ -658,21 +658,21 @@ test('S1: status shows each limit with its windows\' percent and reset, the mode
     `  claude-fable-5-2: week 100%, limit reached\nClaude Code context: `));
 });
 
-test('S1: status says usage arrives with the first response while nothing is known', async () => {
+test('status says usage arrives with the first response while nothing is known', async () => {
   const owner = fakeOwner();
   const usage = usageOf([], 'usage arrives with the first response');
   assert.equal(await runCommand('claude-status', '', owner, scratch(), { usage, platform: NOT_MAC }), 0);
   assert.match(owner.printed[0]!, /Signed in: no\nPlan usage: usage arrives with the first response\nClaude Code context: /);
 });
 
-test('S1: status says which window a limit with no figures reached', async () => {
+test('status says which window a limit with no figures reached', async () => {
   const owner = fakeOwner();
   const usage = usageOf([{ name: 'claude', limitReached: true, windows: [] }], '5h limit reached');
   assert.equal(await runCommand('claude-status', '', owner, scratch(), { usage, platform: NOT_MAC }), 0);
   assert.match(owner.printed[0]!, /Signed in: no\nPlan usage \(as of the last response\):\n  claude: 5h limit reached\nClaude Code context: /);
 });
 
-test('S1: a usage reading that fails leaves the rest of the status as it was', async () => {
+test('a usage reading that fails leaves the rest of the status as it was', async () => {
   const paths = scratch();
   const plain = fakeOwner();
   await runCommand('claude-status', '', plain, paths, { platform: NOT_MAC });
@@ -681,7 +681,7 @@ test('S1: a usage reading that fails leaves the rest of the status as it was', a
   assert.deepEqual(owner.printed, plain.printed);
 });
 
-test('S4: the /claude-status help names the plan usage', () => {
+test('the /claude-status help names the plan usage', () => {
   assert.equal(COMMANDS['claude-status'].text, 'Show Claude Code\'s version, whether you are signed in, the plan usage and the settings');
 });
 
@@ -797,7 +797,7 @@ test('logout on macOS says so when Claude Code\'s own sign-out fails or cannot s
   assert.deepEqual(await run(exiting(3), 'linux'), ['Signed out; the Claude Code login is removed.']);
 });
 
-test('B2: a macOS logout whose Claude Code sign-out failed can be run again: the config folder it runs in is made again, and only a sign-out that finished says the login is removed', async () => {
+test('a macOS logout whose Claude Code sign-out failed can be run again: the config folder it runs in is made again, and only a sign-out that finished says the login is removed', async () => {
   const paths = scratch();
   placeBinary(paths);
   signIn(paths);
@@ -819,7 +819,7 @@ test('B2: a macOS logout whose Claude Code sign-out failed can be run again: the
   assert.ok(!existsSync(paths.configDir), 'and the folder is removed again');
 });
 
-nodeTest('B2: the folder that held a login says it was removed, and a macOS logout that finished says the login is', async () => {
+nodeTest('the folder that held a login says it was removed, and a macOS logout that finished says the login is', async () => {
   const done = (code: number) => ((_c: string, _a: string[], options: any) => spawn(process.execPath, ['-e', `process.exit(${code})`], options)) as any;
   const run = async (deps: object, withLogin: boolean) => {
     const paths = scratch();
@@ -860,7 +860,7 @@ function hangingLogin() {
   return { killed, started, spawn: fakeSpawn };
 }
 
-nodeTest('S8: cancelling the sign-in on Windows ends the process and what it started with taskkill, by its full path, started the same way as Claude Code', async () => {
+nodeTest('cancelling the sign-in on Windows ends the process and what it started with taskkill, by its full path, started the same way as Claude Code', async () => {
   const paths = scratch();
   const login = hangingLogin();
   const owner = fakeOwner([null], [true]);
@@ -872,7 +872,7 @@ nodeTest('S8: cancelling the sign-in on Windows ends the process and what it sta
   assert.deepEqual(login.killed, [], 'taskkill did it, and the process itself was not killed on its own');
 });
 
-nodeTest('S8: elsewhere cancelling the sign-in signals the process (SIGTERM) and starts no program', async () => {
+nodeTest('elsewhere cancelling the sign-in signals the process (SIGTERM) and starts no program', async () => {
   const paths = scratch();
   const login = hangingLogin();
   const owner = fakeOwner([null], [true]);

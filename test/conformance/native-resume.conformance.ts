@@ -1,7 +1,7 @@
 // Claude Code's native resume at a message, checked on the real pinned binary against the scripted API (mock-api.ts), no
 // account: a process A talks, its transcript is kept, A stops, and a process B starts with
 // `--resume <A's session> --fork-session --resume-session-at <entry id>` and takes new live input. The question
-// (odd/tasks/cache-junction.md, T4/S5) is whether B's first request starts with A's last request, so that the API reads the
+// is whether B's first request starts with A's last request, so that the API reads the
 // prompt cache A wrote instead of writing it again.
 //
 // The extension's own ClaudeProcess drives the binary (native.ts), with the resume flags added by a wrapper script;
@@ -290,7 +290,7 @@ test('an answer of several blocks is several entries: cut at the last one it is 
   assert.ok(!JSON.stringify(cut.body.messages).includes('tool_use'), 'the tool call survived a cut before it');
 });
 
-// (c) A's history has tool results followed by a user message (the T2 path): Claude Code wraps the message into the request
+// (c) A's history has tool results followed by a user message (a user message after tool results): Claude Code wraps the message into the request
 // that carries the results, and a process that resumes the transcript keeps that request as it was sent.
 test('(c) a resume cut at the answer after tool results and a user message keeps that request, wrapper included', async (t) => {
   const { made, cwd } = setup();

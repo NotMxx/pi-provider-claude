@@ -1,5 +1,4 @@
-// What the web tools tell Claude, and how a search answer becomes results. From sottile-plugin-claude's
-// `src/web/prompts.ts`, so both extensions ask Claude Code the same way.
+// What the web tools tell Claude, and how a search answer becomes results.
 
 export interface SearchResult {
   title: string;

@@ -1,4 +1,4 @@
-// S2 of review-hardening: what the trace says about why a turn failed or a process ended, how the tool calls of a turn were
+// What the trace says about why a turn failed or a process ended, how the tool calls of a turn were
 // answered, the plan usage and cost of a turn, and a cache that keeps being written. Through the service against the fake
 // `claude`; everything is read from the trace file, which holds metadata only.
 import assert from 'node:assert/strict';
@@ -13,6 +13,7 @@ import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { openClaudeService, type ServiceOptions } from '../../src/provider/provider.ts';
 import { reasoned } from '../../src/provider/observe.ts';
+import { until } from '../fixtures/until.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -53,11 +54,6 @@ async function step(env: Env, messages: Message[], extra: { model?: string; syst
 }
 
 const named = (events: any[], event: string) => events.filter((e) => e.event === event);
-async function until(check: () => boolean, what = 'the expected trace event did not appear') {
-  const end = Date.now() + 8_000;
-  while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(check(), what);
-}
 const lastEnd = (env: Env) => named(env.trace(), 'turn-end').at(-1);
 
 // ---------------------------------------------------------------- 1. cause of errors and exits
@@ -101,7 +97,7 @@ test('1: a process that exits by itself mid-turn: process-exited with its code, 
     assert.equal(r.msg.stopReason, 'error');
     const end = lastEnd(env);
     assert.deepEqual([end.reason, end.phase, end.code], ['process-exited', 'stream', 3]);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     const ended = named(env.trace(), 'process-end')[0];
     assert.deepEqual([ended.cause, ended.code, ended.signal, ended.by], ['exit', 3, null, 'self']);
     assert.ok(!env.raw().includes('LEAKED'), 'stderr content is not recorded');
@@ -113,7 +109,7 @@ test('1: exit 129 (SIGHUP) and a process killed by SIGHUP are external ends, wit
   try {
     await step(code, [user('Hi')]);
     assert.deepEqual([lastEnd(code).reason, lastEnd(code).code], ['process-exited', 129]);
-    await until(() => named(code.trace(), 'process-end').length === 1);
+    await until(() => named(code.trace(), 'process-end').length === 1, 'the process end in the trace');
     const ended = named(code.trace(), 'process-end')[0];
     assert.deepEqual([ended.code, ended.by, ended.impliedSignal], [129, 'external', 'SIGHUP']);
   } finally { await code.service.close(); }
@@ -121,7 +117,7 @@ test('1: exit 129 (SIGHUP) and a process killed by SIGHUP are external ends, wit
   try {
     await step(killed, [user('Hi')]);
     assert.deepEqual([lastEnd(killed).reason, lastEnd(killed).signal], ['process-exited', 'SIGHUP']);
-    await until(() => named(killed.trace(), 'process-end').length === 1);
+    await until(() => named(killed.trace(), 'process-end').length === 1, 'the process end in the trace');
     const ended = named(killed.trace(), 'process-end')[0];
     assert.deepEqual([ended.signal, ended.by], ['SIGHUP', 'external']);
   } finally { await killed.service.close(); }
@@ -135,7 +131,7 @@ test('1: an abort is aborted, and the process the extension stops ends by the ex
     for await (const e of stream) if (e.type === 'text_delta') controller.abort();
     assert.equal((await stream.result()).stopReason, 'aborted');
     assert.equal(lastEnd(env).reason, 'aborted');
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.deepEqual([named(env.trace(), 'process-end')[0].cause, named(env.trace(), 'process-end')[0].by], ['abort', 'extension']);
   } finally { await env.service.close(); }
 });
@@ -169,7 +165,7 @@ test('1: a process ended by the pool or the idle timeout is ended by the extensi
   const env = setup([{ steps: [{ text: 'Hi.' }] }], { idleMs: 60 });
   try {
     await step(env, [user('Hi')]);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     const ended = named(env.trace(), 'process-end')[0];
     assert.deepEqual([ended.cause, ended.by], ['idle-timeout', 'extension']);
   } finally { await env.service.close(); }

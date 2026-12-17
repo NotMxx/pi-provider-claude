@@ -1,7 +1,6 @@
 // Idle compaction on the real pinned binary, against the scripted API (mock-api.ts), no account: the summary is asked through
 // the service's own `continueConversation` (src/provider/provider.ts) with the extension's own request text
-// (src/idle-compaction.ts), and what the API receives is checked. Odd/tasks/idle-compaction.md, L2 (the spike these cases were
-// made from): (a) the warm process continues the conversation, so the summary request extends the last request of the
+// (src/idle-compaction.ts), and what the API receives is checked: (a) the warm process continues the conversation, so the summary request extends the last request of the
 // conversation whole (same system prompt, tools, model, thinking and every message), which the prompt cache reads;
 // (c) when the warm process is gone, a new one resumes Claude Code's own transcript natively and the request extends it too;
 // a summary turn that calls a tool is discarded and the conversation goes on from where it was, natively.
@@ -16,6 +15,7 @@ import { ContinuationError, openClaudeService, type ClaudeService } from '../../
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { fakeInstall, pinnedBinary, sealNetwork } from './claude.ts';
 import { sharedPrefix, startMockApi, uncached, type Captured, type MockApi } from './mock-api.ts';
+import { until } from '../fixtures/until.ts';
 
 const SETTINGS: ClaudeSettings = { claudeCodeContext: false, extraUsage: 'allow', webTools: true, contextWindow: '400k', trace: true };
 const MODEL = claudeModel('claude-sonnet-5-5')!;
@@ -147,9 +147,7 @@ test('(c) gone: after the warm process idles out, the summary resumes Claude Cod
   const made = install();
   const s = service(made, { idleMs: 400 });
   const { last } = await converse(s);
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && !events(made).some((e) => e.event === 'process-end' && e.cause === 'idle-timeout')) await new Promise((r) => setTimeout(r, 100));
-  assert.ok(events(made).some((e) => e.event === 'process-end' && e.cause === 'idle-timeout'), 'the warm process never idled out');
+  await until(() => events(made).some((e) => e.event === 'process-end' && e.cause === 'idle-timeout'), 'the warm process to idle out', 10_000);
   await new Promise((r) => setTimeout(r, 1500)); // its transcript is kept when it exits
   const mark = events(made).length;
   const from = api.requests.length;
@@ -170,9 +168,7 @@ test('a summary turn that calls a tool is refused, its process is closed, and th
   const mark = events(made).length;
   await assert.rejects(s.continueConversation(SESSION, SUMMARY_REQUEST), (e: unknown) => e instanceof ContinuationError && e.reason === 'tool-call');
   summaryReply = 'text';
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && !events(made).slice(mark).some((e) => e.event === 'process-end' && e.cause === 'side-turn-tool-call')) await new Promise((r) => setTimeout(r, 100));
-  assert.ok(events(made).slice(mark).some((e) => e.event === 'process-end' && e.cause === 'side-turn-tool-call'), 'the process waiting for a tool result was closed');
+  await until(() => events(made).slice(mark).some((e) => e.event === 'process-end' && e.cause === 'side-turn-tool-call'), 'the process waiting for a tool result to be closed', 10_000);
   await new Promise((r) => setTimeout(r, 1500));
   const mark2 = events(made).length;
   const from = api.requests.length;

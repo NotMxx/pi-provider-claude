@@ -1,4 +1,4 @@
-// What the web tools ask Claude Code, from sottile-plugin-claude's `src/web/web.ts`: Claude Code's own `WebSearch` for a
+// What the web tools ask Claude Code: Claude Code's own `WebSearch` for a
 // search and its `WebFetch` to read a page, each one run on Haiku with only that tool, which it must use. Each call is a
 // turn on the owner's Claude plan.
 import { capAnswer, EXTRACT_SYSTEM, parseModelResults, RESULTS_FORMAT, type SearchResult } from './prompts.ts';

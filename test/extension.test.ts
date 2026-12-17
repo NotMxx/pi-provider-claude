@@ -13,6 +13,8 @@ import { writeClaudeSettings } from '../src/settings.ts';
 import { createLimiter, WEB_CONCURRENCY, type Limiter } from '../src/web/limit.ts';
 import { EXTRA_USAGE_WARNING } from '../src/provider/provider.ts';
 import { scratch } from './fixtures/scratch.ts';
+import { until } from './fixtures/until.ts';
+import { isAlive } from '../src/process-tree.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 15_000 }, fn);
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-claude.mjs');
@@ -153,11 +155,6 @@ function installPrevious(paths: DataPaths, version: string, script: unknown[]) {
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 100));
-/** Waits until `done` holds: the offer runs unawaited, and checks the binary's version first (slow on a busy runner). */
-async function until(done: () => boolean, ms = 5000) {
-  const end = Date.now() + ms;
-  while (!done() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-}
 
 test('after a new pin, turns keep using the previous Claude Code until the owner downloads the new one', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
@@ -168,7 +165,7 @@ test('after a new pin, turns keep using the previous Claude Code until the owner
   await pi.emit('session_shutdown');
 });
 
-test('S4: when another session replaced the pin, a turn says to restart this session instead of to download, and runs nothing newer', async () => {
+test('when another session replaced the pin, a turn says to restart this session instead of to download, and runs nothing newer', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   installPrevious(paths, '99.0.0', [{ steps: [{ text: 'must not run' }] }]);
   const pi = load(paths);
@@ -184,13 +181,13 @@ test('S4: when another session replaced the pin, a turn says to restart this ses
   await pi.emit('session_shutdown');
 });
 
-test('S4: a session start does not offer a download of a pin another session replaced, and says to restart', async () => {
+test('a session start does not offer a download of a pin another session replaced, and says to restart', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   installPrevious(paths, '2.1.300', []);
   installPrevious(paths, '99.0.0', []);
   const pi = load(paths, { confirm: [true] });
   await pi.emit('session_start');
-  await until(() => pi.shown.notify.length > 0);
+  await until(() => pi.shown.notify.length > 0, 'the notice');
   assert.deepEqual(pi.shown.confirm, []);
   assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} was replaced by an update from another pi session (99.0.0 is installed). Restart this session to use it.`, 'warning']);
   assert.equal(existsSync(binaryPath(paths)), false, 'nothing downloaded');
@@ -207,7 +204,7 @@ test('a session start offers the new Claude Code to a signed-in owner once; a ye
     return binaryPath(paths);
   });
   await pi.emit('session_start');
-  await until(() => pi.shown.notify.length > 0);
+  await until(() => pi.shown.notify.length > 0, 'the notice');
   assert.deepEqual(pi.shown.confirm, [['Claude Code update', `Claude Code ${CLAUDE_CODE_VERSION} needs a one-time download of about 148 MB (291 MB on disk). Download it now? Until then pi keeps using Claude Code 2.1.300; your sign-in is kept.`]]);
   assert.equal(downloads.length, 1);
   assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} is ready.`, 'info']);
@@ -224,7 +221,7 @@ test('a no at session start downloads nothing and is not asked again in this pi;
     throw new Error('no download expected');
   });
   await pi.emit('session_start');
-  await until(() => pi.shown.notify.length > 0);
+  await until(() => pi.shown.notify.length > 0, 'the notice');
   assert.equal(pi.shown.confirm.length, 1);
   assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} was not downloaded; pi keeps using 2.1.300. /claude-login downloads it.`, 'info']);
   await pi.emit('session_start');
@@ -261,8 +258,7 @@ test('a signed-in turn streams through the provider pi registered, and session_s
   const pid = log.find((l) => l.kind === 'spawn').pid;
   assert.doesNotThrow(() => process.kill(pid, 0), 'warm after the turn');
   await pi.emit('session_shutdown');
-  await new Promise((r) => setTimeout(r, 200));
-  assert.throws(() => process.kill(pid, 0), 'stopped with the session');
+  await until(() => !isAlive(pid), 'the process to stop with the session');
 });
 
 test('extra usage, ask (default): pi\'s UI asks; a yes holds for this session, with a warning each billed turn; another session is asked again', async () => {
@@ -663,7 +659,7 @@ test('extra usage, strict: the block ends at the plan window reset Claude Code r
   assert.equal(fake.ran(), true, 'past the reset, Claude Code starts again');
 });
 
-// What the model reads when a web call fails (S2): whether it is permanent, waits for a time or may pass, and what to do.
+// What the model reads when a web call fails (a failed call): whether it is permanent, waits for a time or may pass, and what to do.
 const NO_RETRY = 'Do not retry this tool; continue without web results or tell the user.';
 const PERMANENT = `Permanent for this session. ${NO_RETRY}`;
 const STRICT_CALL = 'Claude Code billing: this request was billed to Extra Usage (usage credits), not your Claude plan. The call was stopped so no ' +
@@ -975,7 +971,7 @@ test('gentle shell: with a config home the web tools are still hidden and shown 
   assert.deepEqual(pi.active, ['read', 'web_search', 'claude_web_search', 'claude_web_fetch']);
 });
 
-test('S4: /claude-trace is registered and summarizes the trace the provider wrote for the current session, and no other', async () => {
+test('/claude-trace is registered and summarizes the trace the provider wrote for the current session, and no other', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   mkdirSync(paths.data, { recursive: true });
@@ -993,7 +989,7 @@ test('S4: /claude-trace is registered and summarizes the trace the provider wrot
   assert.match(pi.shown.notify[1]![0], /^The trace is on, but this session has no turns yet \(.*session-2\.jsonl\)/);
 });
 
-// S1: the usage source for Gentle Shell's alt+u panel.
+// The usage source for Gentle Shell's alt+u panel.
 const USAGE_EVENT = 'gentle-pi:usage-source/v1';
 const RESET_5H = 1797392400; // seconds, as Claude Code reports them
 const RESET_7D = 1797494400;
@@ -1018,7 +1014,7 @@ const windowsOf = (usage: any) => usage.limits[0].windows;
 /** What the source answers with while it knows nothing: not `undefined`, which Gentle Shell shows as "fetch failed". */
 const PENDING_USAGE = (now: number) => ({ provider: PROVIDER_ID, plan: 'usage arrives with the first response', fetchedAt: now, limits: [] });
 
-test('S1: loading registers the claude-subscription usage source on pi.events, and a session start registers it again', async () => {
+test('loading registers the claude-subscription usage source on pi.events, and a session start registers it again', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const pi = load(paths);
   assert.equal(sources(pi).length, 1, 'registered when the extension loads');
@@ -1037,13 +1033,13 @@ test('S1: loading registers the claude-subscription usage source on pi.events, a
   assert.equal(existsSync(paths.data), false, 'registering writes nothing');
 });
 
-test('S1: a pi without an event bus still loads', () => {
+test('a pi without an event bus still loads', () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const pi: any = { registerProvider() {}, registerCommand() {}, registerTool() {}, getActiveTools: () => [], setActiveTools() {}, on() {} };
   assert.doesNotThrow(() => createExtension({ paths, gentleConfigHome: null })(pi));
 });
 
-test('S1: a turn\'s plan windows (5-hour and weekly, from Claude Code\'s report) become the source\'s usage, as percentages with their resets', async () => {
+test('a turn\'s plan windows (5-hour and weekly, from Claude Code\'s report) become the source\'s usage, as percentages with their resets', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: RESET_5H, unifiedWindows: {
     five_hour: { utilization: 0.31, resetsAt: RESET_5H, status: 'allowed' }, seven_day: { utilization: 0.43, resetsAt: RESET_7D, status: 'allowed' } } } }] }]);
@@ -1060,7 +1056,7 @@ test('S1: a turn\'s plan windows (5-hour and weekly, from Claude Code\'s report)
   await pi.emit('session_shutdown');
 });
 
-test('S1: the source is announced again when a turn ends with new usage, so Gentle Shell refreshes at once, and not when nothing changed', async () => {
+test('the source is announced again when a turn ends with new usage, so Gentle Shell refreshes at once, and not when nothing changed', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: { five_hour: { utilization: 0.1, resetsAt: RESET_5H } } } }] }]);
   const pi = load(paths);
@@ -1074,7 +1070,7 @@ test('S1: the source is announced again when a turn ends with new usage, so Gent
   await pi.emit('session_shutdown');
 });
 
-test('S1: a web tool call updates the same snapshot; the newest report of each window wins and the others stay', async () => {
+test('a web tool call updates the same snapshot; the newest report of each window wins and the others stay', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: {
     five_hour: { utilization: 0.31, resetsAt: RESET_5H }, seven_day: { utilization: 0.43, resetsAt: RESET_7D } } } }] }]);
@@ -1089,7 +1085,7 @@ test('S1: a web tool call updates the same snapshot; the newest report of each w
   await pi.emit('session_shutdown');
 });
 
-test('S1: a web call alone gives usage before any conversation turn', async () => {
+test('a web call alone gives usage before any conversation turn', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   installWeb(paths, 'usage');
   const pi = load(paths);
@@ -1098,7 +1094,7 @@ test('S1: a web call alone gives usage before any conversation turn', async () =
   assert.deepEqual(windowsOf(await sources(pi)[0].fetch(undefined, fetch, BEFORE_RESET)).map((w: any) => w.usedPercent), [50]);
 });
 
-test('S1: a reached plan limit with no percent reported but with its reset is 100% until that reset, as the panel and the fallback cooldown read it', async () => {
+test('a reached plan limit with no percent reported but with its reset is 100% until that reset, as the panel and the fallback cooldown read it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ limit: { rateLimitType: 'five_hour', resetsAt: RESET_5H } }] }]);
   const pi = load(paths);
@@ -1111,7 +1107,7 @@ test('S1: a reached plan limit with no percent reported but with its reset is 10
   await pi.emit('session_shutdown');
 });
 
-test('S1: a reached plan limit with no percent and no reset is the limit reached with no window and no figure, and the plan says which', async () => {
+test('a reached plan limit with no percent and no reset is the limit reached with no window and no figure, and the plan says which', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ limit: { rateLimitType: 'five_hour' } }] }]);
   const pi = load(paths);
@@ -1125,7 +1121,7 @@ test('S1: a reached plan limit with no percent and no reset is the limit reached
   await pi.emit('session_shutdown');
 });
 
-test('S1: a report with no utilization for a window that is not rejected gives no percent: the source reports no limits rather than 0', async () => {
+test('a report with no utilization for a window that is not rejected gives no percent: the source reports no limits rather than 0', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: RESET_5H } }] }]);
   const pi = load(paths);
@@ -1134,7 +1130,7 @@ test('S1: a report with no utilization for a window that is not rejected gives n
   await pi.emit('session_shutdown');
 });
 
-test('S1: a window whose reset has passed is dropped (its reading is of a window that no longer exists)', async () => {
+test('a window whose reset has passed is dropped (its reading is of a window that no longer exists)', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: {
     five_hour: { utilization: 0.31, resetsAt: RESET_5H }, seven_day: { utilization: 0.43, resetsAt: RESET_7D } } } }] }]);
@@ -1149,7 +1145,7 @@ test('S1: a window whose reset has passed is dropped (its reading is of a window
 
 const SCOPE_ID = '264d05e766ec';
 const claimedScope = (utilization: number, atLimit = false) => ({ usageScopes: { claimed: { usage_scope: SCOPE_ID, utilization, resets_at: RESET_7D, at_limit: atLimit }, others: {} } });
-test('S2: a Fable turn that claims a usage scope shows it as that model\'s limit next to the claude limit, and a web call on Haiku updates it', async () => {
+test('a Fable turn that claims a usage scope shows it as that model\'s limit next to the claude limit, and a web call on Haiku updates it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: RESET_5H, unifiedWindows: { five_hour: { utilization: 0.31, resetsAt: RESET_5H, status: 'allowed' } }, ...claimedScope(0.2) } }] }]);
   const pi = load(paths);
@@ -1168,7 +1164,7 @@ test('S2: a Fable turn that claims a usage scope shows it as that model\'s limit
   await pi.emit('session_shutdown');
 });
 
-test('S2: a spent Fable scope marks only the Fable limit reached, and a new session of the folder knows which model owns the scope', async () => {
+test('a spent Fable scope marks only the Fable limit reached, and a new session of the folder knows which model owns the scope', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { rateLimitType: 'five_hour', resetsAt: 4102444800, unifiedWindows: { five_hour: { utilization: 0.31, resetsAt: 4102444800, status: 'allowed' } },
     usageScopes: { claimed: { usage_scope: SCOPE_ID, utilization: 1, resets_at: 4102531200, at_limit: true }, others: {} } } }] }]);
@@ -1186,7 +1182,7 @@ test('S2: a spent Fable scope marks only the Fable limit reached, and a new sess
 // Resets far in the future (2100): a session adopts the shared windows by the real clock, which must not outlive them.
 const FAR_5H = 4102444800;
 const FAR_7D = 4102531200;
-test('S3: the plan usage is shared through usage.json: a second session of the same data folder shows the windows before its first turn, and a session start announces it', async () => {
+test('the plan usage is shared through usage.json: a second session of the same data folder shows the windows before its first turn, and a session start announces it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: {
     five_hour: { utilization: 0.31, resetsAt: FAR_5H }, seven_day: { utilization: 0.43, resetsAt: FAR_7D } } } }] }]);
@@ -1207,7 +1203,7 @@ test('S3: the plan usage is shared through usage.json: a second session of the s
   assert.deepEqual(await sources(load(paths))[0].fetch(undefined, fetch, BEFORE_RESET), PENDING_USAGE(BEFORE_RESET));
 });
 
-test('S3: a session sees what another session of the data folder reported since it loaded, when Gentle Shell fetches', async () => {
+test('a session sees what another session of the data folder reported since it loaded, when Gentle Shell fetches', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.', rateLimit: { unifiedWindows: { five_hour: { utilization: 0.31, resetsAt: FAR_5H } } } }] }]);
   const reader = load(paths);
@@ -1231,7 +1227,7 @@ test('PRESERVE: a turn\'s answer and the billing guard are unchanged by the usag
   await pi.emit('session_shutdown');
 });
 
-// S2 for the web tools: a call is a Claude Haiku turn on the plan, so with the API-equivalent cost on it is priced as one.
+// The web tools: a call is a Claude Haiku turn on the plan, so with the API-equivalent cost on it is priced as one.
 const haiku = () => getBuiltinModels('anthropic').find((m) => m.id === 'claude-haiku-5-5')!.cost;
 const haikuCost = () => {
   const r = haiku();
@@ -1264,7 +1260,7 @@ test('API-equivalent cost on: a web call\'s usage, answered or failed after its 
   }
 });
 
-// S2 (R4-002): a price catalog that cannot be read leaves the cost at 0 for that turn, says so once, and is tried again.
+// A price catalog that cannot be read leaves the cost at 0 for that turn, says so once, and is tried again.
 const NOT_PRICED = /^pi-provider-claude: API-equivalent cost is on, but the model price catalog could not be read \(cannot find module\); turns and web calls show cost 0 until it can, and it is tried again on every turn\.$/;
 const flaky = () => {
   const state = { available: false, asked: 0 };
@@ -1327,10 +1323,10 @@ test('API-equivalent cost off: an unreadable catalog is never asked about, and n
   await pi.emit('session_shutdown');
 });
 
-// S2 (trace): why a turn that never reached a process failed, and the binary's events, from the extension's own wiring.
+// The trace: why a turn that never reached a process failed, and the binary's events, from the extension's own wiring.
 const traceOf = (paths: DataPaths, session = 'session-1'): any[] => readFileSync(join(paths.traceDir, `${session}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 
-test('S2 trace: a turn with no binary records binary-missing, and one with the binary but no sign-in records not-signed-in', async () => {
+test('trace: a turn with no binary records binary-missing, and one with the binary but no sign-in records not-signed-in', async () => {
   const none = dataPaths(join(scratch('ppc-ext-'), 'data'));
   mkdirSync(none.data, { recursive: true });
   writeFileSync(join(none.data, 'settings.json'), JSON.stringify({ trace: true }));
@@ -1347,7 +1343,7 @@ test('S2 trace: a turn with no binary records binary-missing, and one with the b
   assert.equal(traceOf(signedOut).filter((e) => e.event === 'turn-end').at(-1).reason, 'not-signed-in');
 });
 
-test('S2 trace: a pin another session replaced records pin-replaced', async () => {
+test('trace: a pin another session replaced records pin-replaced', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   mkdirSync(join(paths.binDir, '99.0.0'), { recursive: true });
   writeFileSync(join(paths.binDir, '99.0.0', 'claude'), `#!/bin/sh\nif [ "$1" = --version ]; then echo "99.0.0 (Claude Code)"; exit 0; fi\n`, { mode: 0o700 });
@@ -1357,7 +1353,7 @@ test('S2 trace: a pin another session replaced records pin-replaced', async () =
   assert.equal(traceOf(paths).filter((e) => e.event === 'turn-end').at(-1).reason, 'pin-replaced');
 });
 
-test('S2 trace: the binary\'s use record reaches the turn\'s trace through the extension, and nothing of it is written with the trace off', async () => {
+test('trace: the binary\'s use record reaches the turn\'s trace through the extension, and nothing of it is written with the trace off', async () => {
   const on = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(on, [{ steps: [{ text: 'Hello.' }] }]);
   writeFileSync(join(on.data, 'settings.json'), JSON.stringify({ trace: true }));
@@ -1373,7 +1369,7 @@ test('S2 trace: the binary\'s use record reaches the turn\'s trace through the e
   assert.equal(existsSync(off.traceDir), false);
 });
 
-// ---- portability-status S1: /claude-status shows the plan usage the usage source holds, in the UI and in text mode.
+// ---- /claude-status shows the plan usage the usage source holds, in the UI and in text mode.
 const localTime = (ms: number) => {
   const at = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -1404,7 +1400,7 @@ async function stdoutOf(run: () => Promise<void>): Promise<string> {
   return kept.join('');
 }
 
-test('S1 status: /claude-status in the UI shows the plan usage the source holds (each window\'s percent and reset), between the sign-in and the settings', async () => {
+test('status: /claude-status in the UI shows the plan usage the source holds (each window\'s percent and reset), between the sign-in and the settings', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const { five, week } = seedUsage(paths);
   const pi = load(paths);
@@ -1416,7 +1412,7 @@ test('S1 status: /claude-status in the UI shows the plan usage the source holds 
   assert.deepEqual(windowsOf(usage).map((w: any) => [w.label, w.usedPercent]), [['5h', 42], ['week', 18]]);
 });
 
-test('S1 status: /claude-status in text mode (no UI) prints the same plan usage to stdout', async () => {
+test('status: /claude-status in text mode (no UI) prints the same plan usage to stdout', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const { five, week } = seedUsage(paths);
   const pi = load(paths);
@@ -1426,7 +1422,7 @@ test('S1 status: /claude-status in text mode (no UI) prints the same plan usage 
   assert.deepEqual(pi.shown.notify, [], 'nothing goes to the UI');
 });
 
-test('S1 status: before any usage is known /claude-status says it arrives with the first response, in the UI and in text mode', async () => {
+test('status: before any usage is known /claude-status says it arrives with the first response, in the UI and in text mode', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   const pi = load(paths);
   await pi.commands.get('claude-status').handler('', pi.ctx);
@@ -1436,7 +1432,7 @@ test('S1 status: before any usage is known /claude-status says it arrives with t
   assert.match(out, /\nPlan usage: usage arrives with the first response\n/);
 });
 
-// ---- portability-status S2: a persistent footer status for what the owner must act on, cleared when it ends.
+// ---- a persistent footer status for what the owner must act on, cleared when it ends.
 const KEY = 'pi-provider-claude';
 const PLAIN_PI = { env: {} as NodeJS.ProcessEnv };
 const IN_GENTLE_SHELL = { env: { PI_PROGRAM_STATUS_APP: 'gentle-shell' } as NodeJS.ProcessEnv };
@@ -1445,7 +1441,7 @@ const NO_BINARY = 'Claude Code unavailable: run /claude-login';
 const BLOCKED_CHIP = 'Claude: Extra Usage blocked (strict)';
 const lastStatus = (pi: ReturnType<typeof load>) => pi.shown.status.at(-1);
 
-test('S2 footer: not signed in sets the status at session start, and signing in clears it', async () => {
+test('footer: not signed in sets the status at session start, and signing in clears it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   rmSync(join(paths.configDir, '.credentials.json'));
@@ -1458,13 +1454,13 @@ test('S2 footer: not signed in sets the status at session start, and signing in 
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: a missing Claude Code binary sets the status, and a turn that finds it usable clears it', async () => {
+test('footer: a missing Claude Code binary sets the status, and a turn that finds it usable clears it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   mkdirSync(paths.configDir, { recursive: true });
   writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
   const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
   await pi.emit('session_start');
-  await until(() => lastStatus(pi)?.[1] === NO_BINARY);
+  await until(() => lastStatus(pi)?.[1] === NO_BINARY, 'the status says there is no binary');
   assert.deepEqual(lastStatus(pi), [KEY, NO_BINARY]);
   const r = await turn(pi.providers[0]!, [user('Hi')]);
   assert.match(r.msg.errorMessage!, /is not installed for pi-provider-claude/);
@@ -1475,7 +1471,7 @@ test('S2 footer: a missing Claude Code binary sets the status, and a turn that f
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: a binary that is there but does not run is unusable, like a missing one', async () => {
+test('footer: a binary that is there but does not run is unusable, like a missing one', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   mkdirSync(join(paths.binDir, CLAUDE_CODE_VERSION), { recursive: true });
   writeFileSync(binaryPath(paths), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
@@ -1483,12 +1479,12 @@ test('S2 footer: a binary that is there but does not run is unusable, like a mis
   writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
   const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
   await pi.emit('session_start');
-  await until(() => lastStatus(pi)?.[1] === NO_BINARY);
+  await until(() => lastStatus(pi)?.[1] === NO_BINARY, 'the status says there is no binary');
   assert.deepEqual(lastStatus(pi), [KEY, NO_BINARY]);
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: Extra Usage blocked (strict) sets the status when a turn is stopped by it, and changing the mode clears it', async () => {
+test('footer: Extra Usage blocked (strict) sets the status when a turn is stopped by it, and changing the mode clears it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ overageInUse: true, text: 'billed' }] }]);
   strictSettings(paths);
@@ -1503,7 +1499,7 @@ test('S2 footer: Extra Usage blocked (strict) sets the status when a turn is sto
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: a block that ends at the plan window reset clears the status when the next turn lifts it', async () => {
+test('footer: a block that ends at the plan window reset clears the status when the next turn lifts it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   installWeb(paths, 'billed-resets'); // resets 2100-01-01T00:00:00Z
   strictSettings(paths);
@@ -1518,7 +1514,7 @@ test('S2 footer: a block that ends at the plan window reset clears the status wh
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: the status is cleared on session_shutdown, and nothing is cleared when nothing was set', async () => {
+test('footer: the status is cleared on session_shutdown, and nothing is cleared when nothing was set', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   rmSync(join(paths.configDir, '.credentials.json'));
@@ -1536,7 +1532,7 @@ test('S2 footer: the status is cleared on session_shutdown, and nothing is clear
   assert.deepEqual(quiet.shown.status, [], 'signed in, binary there, no usage: nothing at all');
 });
 
-test('S2 footer: with no UI (print mode) nothing is set, whatever the state', async () => {
+test('footer: with no UI (print mode) nothing is set, whatever the state', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   seedUsage(paths);
   const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
@@ -1549,7 +1545,7 @@ test('S2 footer: with no UI (print mode) nothing is set, whatever the state', as
   assert.deepEqual(pi.shown.status, []);
 });
 
-test('S2 footer: in plain pi (no Gentle Shell) the status carries the plan usage figure, and there is nothing to show when no usage is known', async () => {
+test('footer: in plain pi (no Gentle Shell) the status carries the plan usage figure, and there is nothing to show when no usage is known', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   seedUsage(paths);
@@ -1563,7 +1559,7 @@ test('S2 footer: in plain pi (no Gentle Shell) the status carries the plan usage
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: inside Gentle Shell (its environment marker) the status never carries the usage figure, but still shows a state to act on', async () => {
+test('footer: inside Gentle Shell (its environment marker) the status never carries the usage figure, but still shows a state to act on', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   seedUsage(paths);
@@ -1578,7 +1574,7 @@ test('S2 footer: inside Gentle Shell (its environment marker) the status never c
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: a harness that fetches the usage source (a usage-source consumer, as Gentle Shell\'s listener) takes the figure off the status', async () => {
+test('footer: a harness that fetches the usage source (a usage-source consumer, as Gentle Shell\'s listener) takes the figure off the status', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   seedUsage(paths);
@@ -1593,7 +1589,7 @@ test('S2 footer: a harness that fetches the usage source (a usage-source consume
 });
 
 // ---- the footer status is ours to show only while the active model is ours.
-test('S2 footer: with another provider\'s model active, no state of ours is shown', async () => {
+test('footer: with another provider\'s model active, no state of ours is shown', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   rmSync(join(paths.configDir, '.credentials.json'));
@@ -1608,11 +1604,11 @@ test('S2 footer: with another provider\'s model active, no state of ours is show
   const bare = load(dataPaths(join(scratch('ppc-ext-'), 'data')), {}, [], undefined, null, undefined, undefined, PLAIN_PI);
   bare.setProvider('openai');
   await bare.emit('session_start');
-  await until(() => false, 300);
+  await new Promise((resolve) => setTimeout(resolve, 300)); // nothing is shown: there is nothing to wait for
   assert.deepEqual(bare.shown.status, [], 'nor is a missing Claude Code');
 });
 
-test('S2 footer: switching to our model shows the status at the next run start, and switching away clears it', async () => {
+test('footer: switching to our model shows the status at the next run start, and switching away clears it', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   rmSync(join(paths.configDir, '.credentials.json'));
@@ -1632,7 +1628,7 @@ test('S2 footer: switching to our model shows the status at the next run start, 
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: a strict block is shown only while our model is active', async () => {
+test('footer: a strict block is shown only while our model is active', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ overageInUse: true, text: 'billed' }] }]);
   strictSettings(paths);
@@ -1646,7 +1642,7 @@ test('S2 footer: a strict block is shown only while our model is active', async 
   await pi.emit('session_shutdown');
 });
 
-test('S2 footer: in plain pi the usage figure is shown only while our model is active', async () => {
+test('footer: in plain pi the usage figure is shown only while our model is active', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   seedUsage(paths);
@@ -1713,7 +1709,7 @@ test('the /claude-status the extension runs says what platform is experimental (
   assert.doesNotMatch(await out('linux'), /experimental/);
 });
 
-test('S1: on macOS a turn Claude Code answers with "Not logged in" ends with the not-signed-in reason, and any other error of Claude Code keeps its message', async () => {
+test('on macOS a turn Claude Code answers with "Not logged in" ends with the not-signed-in reason, and any other error of Claude Code keeps its message', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ error: CLAUDE_SAYS }] }]);
   writeFileSync(join(paths.data, 'settings.json'), JSON.stringify({ trace: true }));
@@ -1729,7 +1725,7 @@ test('S1: on macOS a turn Claude Code answers with "Not logged in" ends with the
   assert.equal(failed.msg.errorMessage, 'claude: Something else went wrong');
 });
 
-test('S3: on macOS a session start offers the new Claude Code although there is no sign-in file (the Keychain may hold the sign-in); on Linux, with no sign-in, it does not', async () => {
+test('on macOS a session start offers the new Claude Code although there is no sign-in file (the Keychain may hold the sign-in); on Linux, with no sign-in, it does not', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   installPrevious(paths, '2.1.300', []);
   rmSync(join(paths.configDir, '.credentials.json'));
@@ -1746,12 +1742,12 @@ test('S3: on macOS a session start offers the new Claude Code although there is 
     return binaryPath(paths);
   }, null, undefined, undefined, { platform: 'darwin' });
   await mac.emit('session_start');
-  await until(() => macCalls.length > 0);
+  await until(() => macCalls.length > 0, 'the macOS check');
   assert.equal(mac.shown.confirm.length, 1, 'offered');
   assert.equal(mac.shown.confirm[0]![0], 'Claude Code update');
 });
 
-test('L29: a pi start asks the binary for its version once, however many places ask at the same time (the footer check, the update offer and the first turn were three), and again only when the file changes', async () => {
+test('a pi start asks the binary for its version once, however many places ask at the same time (the footer check, the update offer and the first turn were three), and again only when the file changes', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
   install(paths, [{ steps: [{ text: 'Hello.' }] }]);
   const log = join(paths.data, 'versions.log');

@@ -197,7 +197,7 @@ test('idle compactions are listed with their outcome, size, cache usage and dura
   assert.deepEqual(summarizeTrace(`${turn('2026-12-14T06:00:00.000Z')}\n`).idleCompactions, []);
 });
 
-// ---- S2: reasons, tool uses, plateaus, the binary's events and cost ----
+// ---- reasons, tool uses, plateaus, the binary's events and cost ----
 
 const OBSERVED = [
   turn('2026-12-16T02:08:23.614Z'),
@@ -224,7 +224,7 @@ const OBSERVED = [
   line('2026-12-16T02:20:00.000Z', 'turn-end', { stopReason: 'stop', cacheRead: 100, cacheWrite: 10, cost: 0, priced: false }),
 ].join('\n') + '\n';
 
-test('S2 summary: failed turns are counted by reason with their detail, and a reason that is not enumerated is not shown', () => {
+test('summary: failed turns are counted by reason with their detail, and a reason that is not enumerated is not shown', () => {
   const s = summarizeTrace(OBSERVED);
   assert.deepEqual(s.errors, { 'binary-missing': 1, 'process-exited': 1, 'api-error': 1, '?': 1 });
   assert.deepEqual(s.errorTurns.map((e) => [e.t, e.reason, e.detail]), [
@@ -241,13 +241,13 @@ test('S2 summary: failed turns are counted by reason with their detail, and a re
   assert.ok(!text.includes('free text') && !text.includes('Secret'));
 });
 
-test('S2 summary: tool uses are totalled across turns, with the unmatched ones, orphans and refused calls', () => {
+test('summary: tool uses are totalled across turns, with the unmatched ones, orphans and refused calls', () => {
   const s = summarizeTrace(OBSERVED);
   assert.deepEqual(s.toolUse, { turns: 2, emitted: 4, answered: 3, unmatched: 1, orphans: 2, byId: 2, byArgs: 1, refused: 1 });
   assert.match(formatTraceSummary(s, 'f'), /^Tool uses: 4 emitted, 3 answered \(3 matched: 2 by id, 1 by name and arguments\), 1 unmatched, 2 orphan results, 1 refused$/m);
 });
 
-test('S2 summary: cache plateaus are counted and listed with the first differing message and what changed', () => {
+test('summary: cache plateaus are counted and listed with the first differing message and what changed', () => {
   const s = summarizeTrace(OBSERVED);
   assert.deepEqual(s.plateaus.map((p) => [p.t, p.streak, p.read, p.write, p.diffIndex, p.newProcess, p.systemChanged, p.toolsChanged]), [
     ['2026-12-16T02:14:00.000Z', 2, 1_000, 30_000, 4, false, false, false],
@@ -259,7 +259,7 @@ test('S2 summary: cache plateaus are counted and listed with the first differing
   assert.match(text, /^ {2}2026-12-16T02:15:00\.000Z {2}turn 3 {2}2,000 read, 40,000 written {2}new process; system prompt changed; tools changed$/m);
 });
 
-test('S2 summary: process ends say who ended them, the binary\'s events are totalled and the cost is summed', () => {
+test('summary: process ends say who ended them, the binary\'s events are totalled and the cost is summed', () => {
   const s = summarizeTrace(OBSERVED);
   assert.deepEqual(s.endedBy, { extension: 1, external: 1, self: 1 });
   assert.deepEqual(s.binary, { lockWaits: 2, tookOver: 1, timedOut: 1, longestWaitMs: 30_000, usesRegistered: 1, recordsSwept: 5, foldersRemoved: 1 });
@@ -273,7 +273,7 @@ test('S2 summary: process ends say who ended them, the binary\'s events are tota
   assert.match(text, /^API-equivalent cost: \$0\.75 over 2 turns \(1 not priced\)$/m);
 });
 
-test('S2 summary: a trace with none of the new events shows none of the new lines, and the old events read as before', () => {
+test('summary: a trace with none of the new events shows none of the new lines, and the old events read as before', () => {
   const text = formatTraceSummary(summarizeTrace(TRACE), 'f');
   for (const heading of ['Failed turns', 'Tool uses', 'Cache plateaus', 'Ended by', 'Binary:', 'Reminders', 'Process start']) assert.ok(!text.includes(heading), heading);
   assert.match(text, /^API-equivalent cost: not priced on any of the 5 turns/m, 'turns with no priced field are said to be unpriced');
@@ -281,7 +281,7 @@ test('S2 summary: a trace with none of the new events shows none of the new line
 
 // ---- trace-summary-gaps: reminders, unpriced turns, why a skip could not continue, how long a process takes to start ----
 
-test('S1 summary: the reminders sent are counted with their total size and the largest with its time; decisions without one add nothing', () => {
+test('summary: the reminders sent are counted with their total size and the largest with its time; decisions without one add nothing', () => {
   const text = [
     turn('2026-12-16T03:24:00.000Z'),
     line('2026-12-16T03:24:47.000Z', 'decision', { decision: 'continued-user-input', process: 'aaaaaaaa', messages: 1, reminderChars: 48_213 }),
@@ -306,7 +306,7 @@ test('S1 summary: the reminders sent are counted with their total size and the l
   assert.ok(!formatTraceSummary(none, 'f').includes('Reminders'));
 });
 
-test('S2 summary: turns that ended with no priced field are counted as not priced, and the cost line says so; failed turns are not counted', () => {
+test('summary: turns that ended with no priced field are counted as not priced, and the cost line says so; failed turns are not counted', () => {
   const unpriced = Array.from({ length: 3 }, (_, i) => [turn(`2026-12-16T06:0${i}:00.000Z`), end(`2026-12-16T06:0${i}:05.000Z`, 10, 10)]).flat();
   const failed = [turn('2026-12-16T06:09:00.000Z'), line('2026-12-16T06:09:01.000Z', 'turn-end', { stopReason: 'error', cacheRead: 0, cacheWrite: 0, reason: 'binary-missing' })];
   const none = summarizeTrace([...unpriced, ...failed].join('\n') + '\n');
@@ -320,7 +320,7 @@ test('S2 summary: turns that ended with no priced field are counted as not price
   assert.match(formatTraceSummary(one, 'f'), /^API-equivalent cost: not priced on any of the 1 turn \(/m);
 });
 
-test('S3 summary: a new-input-not-continuable skip shows the tool results awaited and how many of the new ones matched; counts that are not numbers are left out', () => {
+test('summary: a new-input-not-continuable skip shows the tool results awaited and how many of the new ones matched; counts that are not numbers are left out', () => {
   const skip = (fields: Record<string, unknown>) => line('2026-12-16T07:00:00.020Z', 'skip', { process: 'aaaaaaaa', reason: 'new-input-not-continuable', ...fields });
   const text = [
     turn('2026-12-16T07:00:00.000Z'), skip({ roles: ['toolResult', 'user'], awaiting: 2, matched: 1, unmatched: 0 }),
@@ -343,7 +343,7 @@ test('S3 summary: a new-input-not-continuable skip shows the tool results awaite
   assert.ok(!formatTraceSummary(s, 'f').includes('Secret'));
 });
 
-test('S4 summary: the median and the slowest process start are shown, from the new processes that were timed; a trace without them says nothing', () => {
+test('summary: the median and the slowest process start are shown, from the new processes that were timed; a trace without them says nothing', () => {
   const start = (n: number, readyMs: unknown) => [turn(`2026-12-16T08:0${n}:00.000Z`),
     line(`2026-12-16T08:0${n}:01.000Z`, 'decision', { decision: 'new-process', process: `process${n}`, resume: 'rebuilt', ...(readyMs === undefined ? {} : { readyMs }) })];
   const s = summarizeTrace([...start(0, 1200), ...start(1, 4500), ...start(2, 800), ...start(3, undefined), ...start(4, 'Secret Text!')].join('\n') + '\n');
@@ -356,7 +356,7 @@ test('S4 summary: the median and the slowest process start are shown, from the n
   assert.ok(!formatTraceSummary(none, 'f').includes('Process start'));
 });
 
-test('T16 summary: the plan used is the last figures a turn carried, per window, and the line is absent when no turn has any', () => {
+test('summary: the plan used is the last figures a turn carried, per window, and the line is absent when no turn has any', () => {
   const ended = (i: number, fields: Record<string, unknown>) => [turn(`2026-12-16T08:0${i}:00.000Z`),
     line(`2026-12-16T08:0${i}:05.000Z`, 'turn-end', { stopReason: 'stop', cacheRead: 1, cacheWrite: 1, ...fields })];
   const s = summarizeTrace([...ended(1, { fiveHourPercent: 42, weekPercent: 10 }), ...ended(2, { fiveHourPercent: 50 }), ...ended(3, {})].join('\n') + '\n');

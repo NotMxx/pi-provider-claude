@@ -45,7 +45,7 @@ test('an environment with PI_PROVIDER_CLAUDE_TRACE=1 turns it on whatever the se
   assert.equal(existsSync(join(paths.traceDir, 's.jsonl')), true);
 });
 
-test('R3-005: ids that sanitize to the same name, or are too long, get different files; safe ids keep their plain name', () => {
+test('ids that sanitize to the same name, or are too long, get different files; safe ids keep their plain name', () => {
   const paths = dataPaths(join(scratch('ppc-trace-'), 'data'));
   const trace = openTrace(paths, () => ({ claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: true }));
   const long = 'x'.repeat(130);
@@ -63,7 +63,7 @@ test('R3-005: ids that sanitize to the same name, or are too long, get different
   assert.equal(JSON.parse(readFileSync(join(paths.traceDir, 'no-session.jsonl'), 'utf8')).id, 'none', 'only no session goes to no-session.jsonl');
 });
 
-// ---- T2: retention and size.
+// ---- retention and size.
 
 const ON = () => ({ claudeCodeContext: false, extraUsage: 'ask' as const, webTools: true, contextWindow: '400k' as const, trace: true });
 const DAY = 24 * 3600_000;
@@ -78,7 +78,7 @@ function oldFile(paths: ReturnType<typeof dataPaths>, name: string, ageMs: numbe
   return file;
 }
 
-test('S5: opening the trace deletes files not written for more than 7 days, by mtime, and keeps the others', () => {
+test('opening the trace deletes files not written for more than 7 days, by mtime, and keeps the others', () => {
   const paths = dataPaths(join(scratch('ppc-trace-'), 'data'));
   const old = oldFile(paths, 'old.jsonl', 7 * DAY + 60_000);
   const edge = oldFile(paths, 'recent.jsonl', 7 * DAY - 3600_000);
@@ -88,7 +88,7 @@ test('S5: opening the trace deletes files not written for more than 7 days, by m
   assert.deepEqual(readdirSync(paths.traceDir).sort(), ['fresh.jsonl', 'recent.jsonl']);
 });
 
-test('S5: a write sweeps again once an hour has passed, not before', () => {
+test('a write sweeps again once an hour has passed, not before', () => {
   const paths = dataPaths(join(scratch('ppc-trace-'), 'data'));
   let now = Date.now();
   const trace = openTrace(paths, ON, {}, { now: () => now });
@@ -102,7 +102,7 @@ test('S5: a write sweeps again once an hour has passed, not before', () => {
   assert.equal(events(join(paths.traceDir, 's.jsonl')).length, 2, 'the writes themselves were kept');
 });
 
-test('S5: the age limit is an option, and a file the sweep cannot delete does not stop a write', () => {
+test('the age limit is an option, and a file the sweep cannot delete does not stop a write', () => {
   const paths = dataPaths(join(scratch('ppc-trace-'), 'data'));
   const old = oldFile(paths, 'old.jsonl', 2000);
   mkdirSync(join(paths.traceDir, 'dir.jsonl'));
@@ -112,7 +112,7 @@ test('S5: the age limit is an option, and a file the sweep cannot delete does no
   assert.equal(events(join(paths.traceDir, 's.jsonl')).length, 1);
 });
 
-test('S5: a file stops growing past its size limit with one final truncated event, and later events are dropped, also after a restart', () => {
+test('a file stops growing past its size limit with one final truncated event, and later events are dropped, also after a restart', () => {
   const paths = dataPaths(join(scratch('ppc-trace-'), 'data'));
   const file = join(paths.traceDir, 's.jsonl');
   const trace = openTrace(paths, ON, {}, { maxBytes: 400 });
@@ -132,7 +132,7 @@ test('S5: a file stops growing past its size limit with one final truncated even
   assert.equal(events(join(paths.traceDir, 'other.jsonl')).length, 1, 'other sessions keep their own files');
 });
 
-test('S5: the default limits are 7 days and 5 MB', () => {
+test('the default limits are 7 days and 5 MB', () => {
   const paths = dataPaths(join(scratch('ppc-trace-'), 'data'));
   const kept = oldFile(paths, 'kept.jsonl', 7 * DAY - 3600_000);
   const dropped = oldFile(paths, 'dropped.jsonl', 7 * DAY + 3600_000);
