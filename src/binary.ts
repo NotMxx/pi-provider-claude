@@ -26,6 +26,7 @@ import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
 import { CLAUDE_CODE_VERSION, claudeEnv, windowsProgram, type DataPaths } from './env.ts';
+import { isAlive } from './process-tree.ts';
 
 const run = promisify(execFile);
 const unzip = promisify(gunzip);
@@ -542,9 +543,9 @@ async function hasLiveUser(folder: string, ctx: Context, swept?: { sweptRecords:
   let live = false;
   for (const name of await readdir(dir).catch(() => [] as string[])) {
     const [pid, start] = (await readFile(join(dir, name), 'utf8').catch(() => '')).trim().split(/\s+/);
-    if (pid === name && isAlive(Number(pid), ctx, start)) live = true;
+    if (pid === name && isSameProcess(Number(pid), ctx, start)) live = true;
     // An empty record of a live process is being written by it right now: kept, and that process counts as a user.
-    else if (!pid && /^\d+$/.test(name) && isAlive(Number(name), ctx)) live = true;
+    else if (!pid && /^\d+$/.test(name) && isSameProcess(Number(name), ctx)) live = true;
     else { await rm(join(dir, name), { force: true }); if (swept) swept.sweptRecords++; }
   }
   return live;
@@ -573,13 +574,8 @@ function processInfo(pid: number, ctx: Context, ask = true): { state: string; st
  * for a start time (`ctx.processStart`: a program on macOS and Windows) only when there is one to compare and `ask` allows it;
  * /proc, where there is one, is always read.
  */
-function isAlive(pid: number, ctx: Context, start?: string, ask = true): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
-  }
+function isSameProcess(pid: number, ctx: Context, start?: string, ask = true): boolean {
+  if (!isAlive(pid)) return false;
   // Where the start time is not known (no /proc, and no answer from the system) a pid that answers is taken as the user: a version is kept rather than lost.
   const info = processInfo(pid, ctx, ask && start !== undefined);
   if (!info) return true;
@@ -879,7 +875,7 @@ async function staleLock(lock: string, ctx: Context, confirmed?: Set<string>): P
     // once per lock; afterwards only whether the pid still answers, and a holder that ended is found as before. A pid reused
     // after that leaves a lock nobody touches, which goes stale within 30 s by its heartbeat, as any lock of a holder that hangs.
     const known = confirmed?.has(content) === true;
-    if (!isAlive(holder.pid, ctx, holder.start, !known)) return { content, mtimeMs, reason: 'holder-gone' };
+    if (!isSameProcess(holder.pid, ctx, holder.start, !known)) return { content, mtimeMs, reason: 'holder-gone' };
     confirmed?.add(content);
     return age > (holder.legacy ? LEGACY_STALE_MS : ctx.lockStaleMs) ? { content, mtimeMs, reason: 'untouched' } : undefined;
   } catch {
