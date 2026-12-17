@@ -1,4 +1,4 @@
-// S1: the plan usage the source reports, from Claude Code's rate-limit reports, through the tracker's public interface
+// The plan usage the source reports, from Claude Code's rate-limit reports, through the tracker's public interface
 // (`record` and `snapshot`; the source's `fetch` is the snapshot, see extension.test.ts for the registration).
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -51,7 +51,7 @@ test('a rejected provider-wide window marks the limit reached, from the top-leve
   const top = new UsageTracker();
   top.record(report('rejected', 'five_hour', { five_hour: { resetsAt: sec(FIVE_HOUR_RESET), status: 'rejected' } }, FIVE_HOUR_RESET), T0);
   assert.deepEqual(top.snapshot(T0), { provider: 'claude-subscription', fetchedAt: T0, limits: [{ name: 'claude', limitReached: false, windows: [{ label: '5h', usedPercent: 100, windowSeconds: 18_000, resetAt: FIVE_HOUR_RESET }] }] },
-    'S1: rejected with no utilization but with its reset: 100% until that reset (Gentle Shell cools down until then)');
+    'rejected with no utilization but with its reset: 100% until that reset (Gentle Shell cools down until then)');
   const full = new UsageTracker();
   full.record(report('rejected', 'five_hour', { five_hour: win(1, FIVE_HOUR_RESET, 'rejected') }, FIVE_HOUR_RESET), T0);
   assert.deepEqual(limits(full), [{ name: 'claude', limitReached: false, windows: [{ label: '5h', usedPercent: 100, windowSeconds: 18_000, resetAt: FIVE_HOUR_RESET }] }], 'a reported 100% is shown');
@@ -114,14 +114,14 @@ test('a rejection with no reset time and no percent reports the limit reached wi
   assert.deepEqual(t.snapshot(T0 + 5 * H), PENDING(T0 + 5 * H));
 });
 
-test('S3: a rejection with a utilization but no reset time keeps its percent, and ends one window length after it was read', () => {
+test('a rejection with a utilization but no reset time keeps its percent, and ends one window length after it was read', () => {
   const t = new UsageTracker();
   t.record({ status: 'rejected', rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: 1, status: 'rejected' } } }, T0);
   assert.deepEqual(limits(t, T0 + H)!.map((l) => [l.limitReached, l.windows.map((w) => [w.label, w.usedPercent, w.resetAt])]), [[true, [['5h', 100, null]]]]);
   assert.deepEqual(t.snapshot(T0 + 5 * H), PENDING(T0 + 5 * H));
 });
 
-test('S3: a window that is allowed and has no reset time expires one window length after it was read, and drops out', () => {
+test('a window that is allowed and has no reset time expires one window length after it was read, and drops out', () => {
   const t = new UsageTracker();
   t.record({ status: 'allowed', rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: 0.4, status: 'allowed' }, seven_day: { utilization: 0.2, status: 'allowed' } } }, T0);
   assert.deepEqual(limits(t, T0 + 5 * H - 1)![0]!.windows.map((w) => [w.label, w.usedPercent, w.resetAt]), [['5h', 40, null], ['week', 20, null]]);
@@ -129,7 +129,7 @@ test('S3: a window that is allowed and has no reset time expires one window leng
   assert.deepEqual(t.snapshot(T0 + 168 * H), PENDING(T0 + 168 * H), 'and the week after its own');
 });
 
-test('S1: a rejected window with no utilization and no reset reports no percent: the limit is reached, the plan says which window, and the windows that end after it are held back', () => {
+test('a rejected window with no utilization and no reset reports no percent: the limit is reached, the plan says which window, and the windows that end after it are held back', () => {
   const t = new UsageTracker();
   t.record(report('rejected', 'five_hour', { five_hour: { status: 'rejected' }, seven_day: win(0.4, WEEK_RESET) }), T0);
   const snap = t.snapshot(T0 + H);
@@ -144,7 +144,7 @@ test('S1: a rejected window with no utilization and no reset reports no percent:
   assert.equal(t.snapshot(T0 + H).plan, '5h + week limit reached');
 });
 
-test('S1: a rejected window with no utilization but with a reset is 100% until that reset, the window that is fine stays, and nothing is left to say in the plan', () => {
+test('a rejected window with no utilization but with a reset is 100% until that reset, the window that is fine stays, and nothing is left to say in the plan', () => {
   const t = new UsageTracker();
   t.record(report('rejected', 'five_hour', { five_hour: { resetsAt: sec(FIVE_HOUR_RESET), status: 'rejected' }, seven_day: win(0.4, WEEK_RESET) }, FIVE_HOUR_RESET), T0);
   const snap = t.snapshot(T0 + H);
@@ -163,7 +163,7 @@ test('S1: a rejected window with no utilization but with a reset is 100% until t
   assert.equal(w.snapshot(T0).plan, undefined);
 });
 
-test('S1: a rejected week with its reset next to a 5-hour window that is fine cools down until the week resets, not the 5 hours', () => {
+test('a rejected week with its reset next to a 5-hour window that is fine cools down until the week resets, not the 5 hours', () => {
   const t = new UsageTracker();
   t.record(report('rejected', 'seven_day', { five_hour: win(0.1, FIVE_HOUR_RESET), seven_day: { resetsAt: sec(WEEK_RESET), status: 'rejected' } }, WEEK_RESET), T0);
   const [claude] = limits(t)!;
@@ -175,7 +175,7 @@ test('S1: a rejected week with its reset next to a 5-hour window that is fine co
   assert.deepEqual(claude!.windows.map((w) => [w.label, w.usedPercent]), [['5h', 10], ['week', 100]]);
 });
 
-test('S1: a rejected window that reports a figure under 100 with its reset is still shown spent, at 100%', () => {
+test('a rejected window that reports a figure under 100 with its reset is still shown spent, at 100%', () => {
   const t = new UsageTracker();
   t.record(report('rejected', 'five_hour', { five_hour: { utilization: 0.97, resetsAt: sec(FIVE_HOUR_RESET), status: 'rejected' } }, FIVE_HOUR_RESET), T0);
   assert.deepEqual(limits(t)!.map((l) => [l.limitReached, l.windows.map((w) => w.usedPercent)]), [[false, [100]]]);
@@ -197,13 +197,13 @@ test('version counts the reports that changed the snapshot, not the ones that re
   assert.equal(t.version, 2);
 });
 
-// S3: the sessions of one data folder share the last plan usage they were told, in `usage.json`.
+// The sessions of one data folder share the last plan usage they were told, in `usage.json`.
 const shared = () => join(scratch('ppc-usage-'), 'data', USAGE_FILE);
 const five = (pct: number) => report('allowed', 'five_hour', { five_hour: win(pct, FIVE_HOUR_RESET) });
 const week = (pct: number) => report('allowed', 'seven_day', { seven_day: win(pct, WEEK_RESET) });
 const shown = (t: UsageTracker, now = T0) => limits(t, now)![0]!.windows.map((w) => [w.label, w.usedPercent]);
 
-test('S3: a report that changes the usage is written to the shared file as one atomic replacement, readable by the owner only, and the folder is created', () => {
+test('a report that changes the usage is written to the shared file as one atomic replacement, readable by the owner only, and the folder is created', () => {
   const file = shared();
   const t = new UsageTracker(file, T0);
   assert.equal(existsSync(file), false, 'nothing is written before a report');
@@ -214,7 +214,7 @@ test('S3: a report that changes the usage is written to the shared file as one a
   assertMode(file, 0o600);
 });
 
-test('S3: a fresh tracker is seeded from the shared file with the windows that have not ended, before any report', () => {
+test('a fresh tracker is seeded from the shared file with the windows that have not ended, before any report', () => {
   const file = shared();
   const first = new UsageTracker(file, T0);
   first.record(report('allowed', 'five_hour', { five_hour: win(0.31, FIVE_HOUR_RESET), seven_day: win(0.43, WEEK_RESET) }), T0);
@@ -227,7 +227,7 @@ test('S3: a fresh tracker is seeded from the shared file with the windows that h
   assert.deepEqual(new UsageTracker(file, WEEK_RESET + 1).snapshot(WEEK_RESET + 1), PENDING(WEEK_RESET + 1));
 });
 
-test('S3: a rejection is shared too, and an allowed report with no figure that ends it is shared as well', () => {
+test('a rejection is shared too, and an allowed report with no figure that ends it is shared as well', () => {
   const file = shared();
   const a = new UsageTracker(file, T0);
   a.record(report('rejected', 'five_hour', { five_hour: { status: 'rejected' } }), T0);
@@ -238,7 +238,7 @@ test('S3: a rejection is shared too, and an allowed report with no figure that e
   assert.deepEqual(new UsageTracker(file, T0 + 3).snapshot(T0 + 3), PENDING(T0 + 3), 'the rejection that ended is not brought back by the file');
 });
 
-test('S3: an absent, malformed or foreign file is ignored without a word, and the next report replaces it', () => {
+test('an absent, malformed or foreign file is ignored without a word, and the next report replaces it', () => {
   for (const content of [undefined, '', '{', 'null', '[]', '{"windows":null}', '{"windows":{"five_hour":{"rejected":"yes","at":1}}}',
     '{"windows":{"five_hour":{"percent":"20","rejected":false,"resetAt":null,"at":1797000000000}}}', '{"windows":{"nope":{"percent":1,"rejected":false,"resetAt":null,"at":1797000000000}}}']) {
     const file = shared();
@@ -250,7 +250,7 @@ test('S3: an absent, malformed or foreign file is ignored without a word, and th
   }
 });
 
-test('S3: a report that repeats the usage does not write the file again, and one that changes it does', () => {
+test('a report that repeats the usage does not write the file again, and one that changes it does', () => {
   const file = shared();
   const t = new UsageTracker(file, T0);
   t.record(five(0.2), T0);
@@ -261,7 +261,7 @@ test('S3: a report that repeats the usage does not write the file again, and one
   assert.notEqual(readFileSync(file, 'utf8'), '{"windows":{}}\n');
 });
 
-test('S3: two sessions keep each other\'s windows, the newest report of a window wins, and sync reads what the other wrote', () => {
+test('two sessions keep each other\'s windows, the newest report of a window wins, and sync reads what the other wrote', () => {
   const file = shared();
   const a = new UsageTracker(file, T0);
   const b = new UsageTracker(file, T0);
@@ -280,7 +280,7 @@ test('S3: two sessions keep each other\'s windows, the newest report of a window
   assert.deepEqual(shown(b, T0 + 60), [['5h', 60], ['week', 50]]);
 });
 
-test('S3: a shared file that cannot be written is not an error, and the session keeps its own usage', () => {
+test('a shared file that cannot be written is not an error, and the session keeps its own usage', () => {
   const blocker = join(scratch('ppc-usage-'), 'file');
   writeFileSync(blocker, 'not a folder');
   const t = new UsageTracker(join(blocker, USAGE_FILE), T0);
@@ -296,9 +296,9 @@ test('PRESERVE: a tracker with no shared file behaves as before: it reads and wr
   assert.equal(t.version, 1);
 });
 
-// ---- S2: what a report says, for the trace ----
+// ---- what a report says, for the trace ----
 
-test('S2 reportedUsage: every window a report names with its percent, status and reset, and whether the limit is reached', () => {
+test('reportedUsage: every window a report names with its percent, status and reset, and whether the limit is reached', () => {
   assert.deepEqual(reportedUsage({
     status: 'allowed_warning', rateLimitType: 'five_hour', utilization: 0.1, resetsAt: 5,
     unifiedWindows: { five_hour: { utilization: 0.423, resetsAt: 1797392400, status: 'allowed_warning' }, seven_day: { utilization: 0.1, resetsAt: 1797900000, status: 'allowed' } },
@@ -311,7 +311,7 @@ test('S2 reportedUsage: every window a report names with its percent, status and
   assert.deepEqual(reportedUsage({}), { limitReached: false, windows: [] });
 });
 
-test('S2 reportedUsage: only words and numbers are kept, and at most eight windows', () => {
+test('reportedUsage: only words and numbers are kept, and at most eight windows', () => {
   const windows = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`w_${String.fromCharCode(97 + i)}`, { utilization: 0.5 }]));
   const r = reportedUsage({ status: 'Free text!', rateLimitType: 'five_hour', unifiedWindows: { ...windows, 'Bad Key': { utilization: 0.5 }, seven_day: { utilization: Infinity, status: 'a b', resetsAt: NaN } as never } });
   assert.equal(r.status, undefined);
@@ -320,7 +320,7 @@ test('S2 reportedUsage: only words and numbers are kept, and at most eight windo
   assert.deepEqual(reportedUsage({ rateLimitType: 'seven_day', unifiedWindows: { seven_day: { utilization: Infinity, status: 'a b', resetsAt: NaN } as never } }).windows, [{ window: 'seven_day' }]);
 });
 
-test('S1: the 100% of a rejected window with a reset is shared through usage.json, and ends at the reset', () => {
+test('the 100% of a rejected window with a reset is shared through usage.json, and ends at the reset', () => {
   const file = shared();
   const a = new UsageTracker(file, T0);
   a.record(report('rejected', 'five_hour', {}, FIVE_HOUR_RESET), T0);
@@ -329,7 +329,7 @@ test('S1: the 100% of a rejected window with a reset is shared through usage.jso
   assert.deepEqual(new UsageTracker(file, FIVE_HOUR_RESET).snapshot(FIVE_HOUR_RESET), PENDING(FIVE_HOUR_RESET));
 });
 
-// ---------------------------------------------------------------- S2: usage scopes (Claude Code 2.1.348 `usageScopes`)
+// ---------------------------------------------------------------- usage scopes (Claude Code 2.1.348 `usageScopes`)
 // A scope is an opaque id; the turn on model M that claims it says it is M's limit, turns on other models report it under `others`.
 const SCOPE = '264d05e766ec';
 const SCOPE_RESET = T0 + 72 * H;
@@ -343,7 +343,7 @@ const others = (utilization: number, atLimit = false, id = SCOPE, resetAt = SCOP
 const weekOf = (percent: number, resetAt = SCOPE_RESET) => ({ label: 'week', usedPercent: percent, windowSeconds: 604_800, resetAt });
 const summary = (t: UsageTracker, now = T0) => limits(t, now)!.map((l) => [l.name, l.limitReached, l.windows.map((w) => [w.label, w.usedPercent])]);
 
-test('S2 scopeReports: the claimed scope and the others as Claude Code sends them, resets in milliseconds, nothing else', () => {
+test('scopeReports: the claimed scope and the others as Claude Code sends them, resets in milliseconds, nothing else', () => {
   assert.deepEqual(scopeReports(claimed(0.25, false, SCOPE_RESET)), [{ scope: SCOPE, claimed: true, utilization: 0.25, resetAt: SCOPE_RESET, atLimit: false }]);
   assert.deepEqual(scopeReports(others(0.1, true)), [{ scope: SCOPE, claimed: false, utilization: 0.1, resetAt: SCOPE_RESET, atLimit: true }]);
   assert.deepEqual(scopeReports({ usageScopes: { claimed: { usage_scope: 'a1', utilization: 0.5, resets_at: sec(SCOPE_RESET), at_limit: false }, others: { b2: { utilization: 0.2, resets_at: sec(SCOPE_RESET), at_limit: false } } } }).map((r) => [r.scope, r.claimed]), [['a1', true], ['b2', false]]);
@@ -351,7 +351,7 @@ test('S2 scopeReports: the claimed scope and the others as Claude Code sends the
   assert.deepEqual(scopeReports(claimed(undefined, true, null)), [{ scope: SCOPE, claimed: true, atLimit: true }], 'only what was given');
 });
 
-test('S2 scopeReports: malformed or hostile payloads are ignored without throwing', () => {
+test('scopeReports: malformed or hostile payloads are ignored without throwing', () => {
   const bad = (usageScopes: unknown) => scopeReports({ usageScopes } as never);
   assert.deepEqual(bad('x'), []);
   assert.deepEqual(bad(null), []);
@@ -365,7 +365,7 @@ test('S2 scopeReports: malformed or hostile payloads are ignored without throwin
   assert.equal(bad({ others: many }).length, 8, 'at most eight');
 });
 
-test('S2: a scope claimed by a turn on model M is M\'s limit, a weekly window named with the model id, next to the provider-wide claude limit', () => {
+test('a scope claimed by a turn on model M is M\'s limit, a weekly window named with the model id, next to the provider-wide claude limit', () => {
   const t = new UsageTracker();
   t.record(claimed(0.45, false, SCOPE_RESET, SCOPE, { rateLimitType: 'five_hour', unifiedWindows: { five_hour: win(0.2, FIVE_HOUR_RESET), seven_day: win(0.3, WEEK_RESET) } }), T0, FABLE);
   assert.deepEqual(limits(t), [
@@ -375,13 +375,13 @@ test('S2: a scope claimed by a turn on model M is M\'s limit, a weekly window na
   assert.equal(t.snapshot(T0).plan, undefined);
 });
 
-test('S2: with only the scope known, the claude limit is still present (empty and not reached), first, so the provider is never cooled by the model\'s scope', () => {
+test('with only the scope known, the claude limit is still present (empty and not reached), first, so the provider is never cooled by the model\'s scope', () => {
   const t = new UsageTracker();
   t.record(claimed(0, false), T0, FABLE);
   assert.deepEqual(t.snapshot(T0), { provider: 'claude-subscription', fetchedAt: T0, limits: [{ name: 'claude', limitReached: false, windows: [] }, { name: FABLE, limitReached: false, windows: [weekOf(0)] }] });
 });
 
-test('S2: a spent scope (at_limit) makes only that model\'s limit reached; the claude limit is reached only by its own windows', () => {
+test('a spent scope (at_limit) makes only that model\'s limit reached; the claude limit is reached only by its own windows', () => {
   const t = new UsageTracker();
   t.record(claimed(1, true, SCOPE_RESET, SCOPE, { unifiedWindows: { five_hour: win(0.2, FIVE_HOUR_RESET) } }), T0, FABLE);
   assert.deepEqual(summary(t), [['claude', false, [['5h', 20]]], [FABLE, true, [['week', 100]]]]);
@@ -393,13 +393,13 @@ test('S2: a spent scope (at_limit) makes only that model\'s limit reached; the c
   assert.deepEqual(limits(u)![1], { name: FABLE, limitReached: true, windows: [weekOf(100)] });
 });
 
-test('S2: a scope at 100% that is not at_limit is not marked reached by us (limitReached is at_limit)', () => {
+test('a scope at 100% that is not at_limit is not marked reached by us (limitReached is at_limit)', () => {
   const t = new UsageTracker();
   t.record(claimed(1, false), T0, FABLE);
   assert.deepEqual(limits(t)![1], { name: FABLE, limitReached: false, windows: [weekOf(100)] });
 });
 
-test('S2: a scope reported under others is not known until a model claims it, and then turns on other models update it', () => {
+test('a scope reported under others is not known until a model claims it, and then turns on other models update it', () => {
   const t = new UsageTracker();
   t.record(others(0.3), T0, HAIKU);
   assert.deepEqual(t.snapshot(T0), PENDING(T0), 'never claimed: unreported');
@@ -413,7 +413,7 @@ test('S2: a scope reported under others is not known until a model claims it, an
   assert.equal(t.version, 3, 'the claim and the two reports that moved the figure; the one before the claim counted none');
 });
 
-test('S2: every model that claimed the scope has its own limit, and an unrelated scope stays unreported', () => {
+test('every model that claimed the scope has its own limit, and an unrelated scope stays unreported', () => {
   const t = new UsageTracker();
   t.record(claimed(0.4), T0, FABLE);
   t.record(claimed(0.41), T0 + 1, FABLE_1);
@@ -423,7 +423,7 @@ test('S2: every model that claimed the scope has its own limit, and an unrelated
   assert.deepEqual(summary(t, T0 + 3).slice(1), [[FABLE_1, false, [['week', 60]]], [FABLE, false, [['week', 60]]]]);
 });
 
-test('S2: a claim with no model (a report that does not say which) makes nothing known', () => {
+test('a claim with no model (a report that does not say which) makes nothing known', () => {
   const t = new UsageTracker();
   t.record(claimed(0.4), T0);
   assert.deepEqual(t.snapshot(T0), PENDING(T0));
@@ -431,7 +431,7 @@ test('S2: a claim with no model (a report that does not say which) makes nothing
   assert.deepEqual(t.snapshot(T0), PENDING(T0), 'a name Gentle Shell would not take as a model is not kept');
 });
 
-test('S2: the scope\'s figure expires at its reset (and one week after it was read when it has none), and the models stay known', () => {
+test('the scope\'s figure expires at its reset (and one week after it was read when it has none), and the models stay known', () => {
   const t = new UsageTracker();
   t.record(claimed(0.4), T0, FABLE);
   assert.deepEqual(limits(t, SCOPE_RESET - 1)!.map((l) => l.name), ['claude', FABLE]);
@@ -445,7 +445,7 @@ test('S2: the scope\'s figure expires at its reset (and one week after it was re
   assert.deepEqual(open.snapshot(T0 + 168 * H), PENDING(T0 + 168 * H));
 });
 
-test('S2: a scope report counts as a new snapshot only when what it shows changes', () => {
+test('a scope report counts as a new snapshot only when what it shows changes', () => {
   const t = new UsageTracker();
   t.record(claimed(0.4), T0, FABLE);
   assert.equal(t.version, 1);
@@ -457,7 +457,7 @@ test('S2: a scope report counts as a new snapshot only when what it shows change
   assert.equal(t.version, 3);
 });
 
-test('S2: the claims and the scope\'s figure are shared through usage.json, merged like the windows: models together, the newest figure wins', () => {
+test('the claims and the scope\'s figure are shared through usage.json, merged like the windows: models together, the newest figure wins', () => {
   const file = shared();
   const a = new UsageTracker(file, T0);
   a.record(claimed(0.4, false, SCOPE_RESET, SCOPE, { unifiedWindows: { five_hour: win(0.2, FIVE_HOUR_RESET) } }), T0, FABLE);
@@ -477,7 +477,7 @@ test('S2: the claims and the scope\'s figure are shared through usage.json, merg
   assert.deepEqual(summary(a, T0 + 3).slice(1), [[FABLE_1, false, [['week', 50]]], [FABLE, false, [['week', 50]]]]);
 });
 
-test('S2: a scope whose figure ended is not kept in the file with it, but its models are, and a fresh tracker shows nothing for it', () => {
+test('a scope whose figure ended is not kept in the file with it, but its models are, and a fresh tracker shows nothing for it', () => {
   const file = shared();
   const a = new UsageTracker(file, T0);
   a.record(claimed(0.4), T0, FABLE);
@@ -491,7 +491,7 @@ test('S2: a scope whose figure ended is not kept in the file with it, but its mo
   assert.deepEqual(limits(b, later + 1)!.map((l) => l.name), ['claude', FABLE]);
 });
 
-test('S2: a malformed scopes entry in the shared file is ignored without a word, the rest of the file still counts', () => {
+test('a malformed scopes entry in the shared file is ignored without a word, the rest of the file still counts', () => {
   const file = shared();
   mkdirSync(join(file, '..'), { recursive: true });
   writeFileSync(file, JSON.stringify({ windows: { five_hour: { percent: 10, rejected: false, resetAt: FIVE_HOUR_RESET, at: T0 } }, scopes: {
@@ -504,7 +504,7 @@ test('S2: a malformed scopes entry in the shared file is ignored without a word,
   assert.deepEqual(new UsageTracker(file, T0).snapshot(T0), PENDING(T0));
 });
 
-test('S2 reportedUsage: the scopes of a report with their id, percent, whether at limit and the model that claimed it', () => {
+test('reportedUsage: the scopes of a report with their id, percent, whether at limit and the model that claimed it', () => {
   const r = reportedUsage(claimed(0.456, true, SCOPE_RESET), FABLE);
   assert.deepEqual(r.scopes, [{ scope: SCOPE, percent: 45.6, atLimit: true, resetsAt: sec(SCOPE_RESET), models: [FABLE] }]);
   assert.deepEqual(reportedUsage(others(0.1), HAIKU).scopes, [{ scope: SCOPE, percent: 10, atLimit: false, resetsAt: sec(SCOPE_RESET), models: [] }]);

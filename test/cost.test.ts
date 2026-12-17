@@ -1,4 +1,4 @@
-// S2: reading pi-ai's price catalog. A catalog that cannot be read is not remembered as missing: the next ask tries again.
+// Reading pi-ai's price catalog. A catalog that cannot be read is not remembered as missing: the next ask tries again.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { apiListRates, catalogReader, type Rates } from '../src/cost.ts';

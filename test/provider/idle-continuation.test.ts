@@ -1,4 +1,4 @@
-// The summary asked as a continuation of the conversation (idle compaction, S2): the service records, per pi session, the
+// The summary asked as a continuation of the conversation (idle compaction): the service records, per pi session, the
 // context of the last answer it served with tools, and `continueConversation` sends exactly that conversation plus one
 // user message through the normal path, so the warm process (or a native resume) continues it and the prompt cache is read.
 // Against the scripted fake `claude`; test/conformance/idle-compaction.conformance.ts checks it on the pinned binary.

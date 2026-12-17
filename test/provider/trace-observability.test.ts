@@ -1,4 +1,4 @@
-// S2 of review-hardening: what the trace says about why a turn failed or a process ended, how the tool calls of a turn were
+// What the trace says about why a turn failed or a process ended, how the tool calls of a turn were
 // answered, the plan usage and cost of a turn, and a cache that keeps being written. Through the service against the fake
 // `claude`; everything is read from the trace file, which holds metadata only.
 import assert from 'node:assert/strict';

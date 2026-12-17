@@ -1,4 +1,4 @@
-// Idle compaction through the extension as pi loads it (S1, S2, S4): a fake pi that runs `ctx.compact` the way pi does
+// Idle compaction through the extension as pi loads it: a fake pi that runs `ctx.compact` the way pi does
 // (`session_before_compact` handlers, then the compaction or its cancel), a fake UI context, and the scripted fake `claude`
 // as the binary, so the summary request goes through the real provider path. The delay is shortened; its default is
 // checked as the provider's warm idle time minus five minutes.
@@ -138,7 +138,7 @@ test('the delay is the provider\'s warm idle time minus five minutes, so 50 minu
   assert.equal(IDLE_COMPACTION_DELAY_MS, 50 * 60_000);
 });
 
-test('S1+S2: idle with a long conversation, the summary is asked as a continuation and becomes pi\'s compaction, with a notice and a trace event', async () => {
+test('idle with a long conversation, the summary is asked as a continuation and becomes pi\'s compaction, with a notice and a trace event', async () => {
   const w = setup(SCRIPT);
   await w.turn('hello');
   await w.turn('second');
@@ -187,7 +187,7 @@ test('one trace writer: the extension opens the trace once, and the turns and th
   assert.ok(events.includes('turn') && events.includes('idle-compaction'), 'both kinds of event are in the session\'s trace');
 });
 
-test('S1: it does not fire below the threshold, and the values of the setting are the thresholds', async () => {
+test('it does not fire below the threshold, and the values of the setting are the thresholds', async () => {
   for (const [idle, tokens, fires] of [['200k', 199_999, false], ['200k', 200_000, true], ['100k', 100_000, true], ['100k', 99_999, false], ['300k', 250_000, false], ['300k', 300_000, true]] as const) {
     const w = setup(SCRIPT, { idle });
     w.state.tokens = tokens;
@@ -197,7 +197,7 @@ test('S1: it does not fire below the threshold, and the values of the setting ar
   }
 });
 
-test('S1: it does not fire with the setting off, without a UI, on another provider, with an unknown size, or while pi is busy', async () => {
+test('it does not fire with the setting off, without a UI, on another provider, with an unknown size, or while pi is busy', async () => {
   const cases: [string, (w: World) => void, IdleCompaction?][] = [
     ['off', () => {}, 'off'],
     ['no UI (print mode)', (w) => { w.state.hasUI = false; }],
@@ -227,7 +227,7 @@ test('S1: it does not fire with the setting off, without a UI, on another provid
   }
 });
 
-test('S1: the setting is read when it fires, so turning it off while waiting stops it', async () => {
+test('the setting is read when it fires, so turning it off while waiting stops it', async () => {
   const w = setup(SCRIPT, { delayMs: 150 });
   await w.turn('hello');
   writeClaudeSettings(w.paths.data, { claudeCodeContext: false, extraUsage: 'strict', idleCompaction: 'off' });
@@ -235,7 +235,7 @@ test('S1: the setting is read when it fires, so turning it off while waiting sto
   assert.equal(w.compactions.length, 0);
 });
 
-test('S1: it does not fire when this session was not served by the provider (a restarted pi), or the last turn ended in a tool call', async () => {
+test('it does not fire when this session was not served by the provider (a restarted pi), or the last turn ended in a tool call', async () => {
   const w = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'x' } }] }] }]);
   await w.turn('hello');
   await sleep(DELAY * 4);
@@ -246,7 +246,7 @@ test('S1: it does not fire when this session was not served by the provider (a r
   assert.equal(fresh.compactions.length, 0, 'nothing recorded for this session');
 });
 
-test('S1: any activity cancels it: a prompt, a run, a model change, a compaction, the end of the session or a new one', async () => {
+test('any activity cancels it: a prompt, a run, a model change, a compaction, the end of the session or a new one', async () => {
   for (const event of ['input', 'agent_start', 'model_select', 'session_shutdown', 'session_start', 'session_compact']) {
     const w = setup(SCRIPT, { delayMs: 120 });
     await w.turn('hello');
@@ -263,7 +263,7 @@ test('S1: any activity cancels it: a prompt, a run, a model change, a compaction
   assert.equal(w.compactions.length, 0, 'session_before_compact of pi');
 });
 
-test('S1: a run that ends before it fires starts the wait again; only the last wait counts', async () => {
+test('a run that ends before it fires starts the wait again; only the last wait counts', async () => {
   const w = setup(SCRIPT, { delayMs: 400 });
   await w.turn('hello');
   await sleep(250);
@@ -274,7 +274,7 @@ test('S1: a run that ends before it fires starts the wait again; only the last w
   assert.equal(w.compactions.length, 1);
 });
 
-test('S2: a summary turn that calls a tool cancels the compaction: nothing falls back to pi\'s default, the owner is told, the trace says why', async () => {
+test('a summary turn that calls a tool cancels the compaction: nothing falls back to pi\'s default, the owner is told, the trace says why', async () => {
   const w = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { toolCalls: [{ name: 'read_note', args: { name: 'x' } }] }] }]);
   await w.turn('hello');
   await w.turn('second');
@@ -290,7 +290,7 @@ test('S2: a summary turn that calls a tool cancels the compaction: nothing falls
   assert.equal(w.trace().filter((e) => e.event === 'idle-compaction').length, 1, 'once, though pi\'s own error followed');
 });
 
-test('S2: a summary billed to Extra Usage in ask mode cancels the compaction without asking: the owner is told why, the dialog never shows, and the trace says so', async () => {
+test('a summary billed to Extra Usage in ask mode cancels the compaction without asking: the owner is told why, the dialog never shows, and the trace says so', async () => {
   const w = setup([{ steps: [{ text: 'one' }, { overageInUse: true, text: 'SUMMARY' }] }], { extraUsage: 'ask' });
   const asked: string[] = [];
   w.ctx.ui.confirm = async (title: string) => { asked.push(title); return true; };
@@ -303,7 +303,7 @@ test('S2: a summary billed to Extra Usage in ask mode cancels the compaction wit
   assert.deepEqual([event.outcome, event.reason], ['cancelled', 'extra-usage']);
 });
 
-test('S2: a summary turn that fails or is empty cancels the compaction with its reason', async () => {
+test('a summary turn that fails or is empty cancels the compaction with its reason', async () => {
   for (const [step, reason, text] of [[{ error: 'boom' }, 'error', /the summary request failed \(claude: boom\)/], [{ text: '   ' }, 'empty', /the summary was empty/]] as const) {
     const w = setup([{ steps: [{ text: 'one' }, step] }]);
     await w.turn('hello');
@@ -315,7 +315,7 @@ test('S2: a summary turn that fails or is empty cancels the compaction with its 
   }
 });
 
-test('S2: an abort of the compaction (Escape) cancels the summary turn without a notice, and the queued prompt goes on a conversation as it was', async () => {
+test('an abort of the compaction (Escape) cancels the summary turn without a notice, and the queued prompt goes on a conversation as it was', async () => {
   const w = setup([{ steps: [{ text: 'one' }, { text: 'slow summary', slowMs: 400 }] }]);
   await w.turn('hello');
   await until(() => userInputs(w).length === 2, 'the summary request');
@@ -326,7 +326,7 @@ test('S2: an abort of the compaction (Escape) cancels the summary turn without a
   assert.equal(w.trace().find((e) => e.event === 'idle-compaction').reason, 'aborted');
 });
 
-test('S2: a conversation that pi\'s history left after the wait began (a note, a shell output or a prompt after the answer) is not summarized, and nothing is sent', async () => {
+test('a conversation that pi\'s history left after the wait began (a note, a shell output or a prompt after the answer) is not summarized, and nothing is sent', async () => {
   const note = () => ({ type: 'message', message: { role: 'bashExecution', command: 'ls', output: 'x', timestamp: Date.now() } });
   // Before it fires: it does not apply.
   const early = setup(SCRIPT, { delayMs: 120 });
@@ -345,7 +345,7 @@ test('S2: a conversation that pi\'s history left after the wait began (a note, a
   assert.deepEqual([w.appended.length, w.defaults.length], [0, 0]);
 });
 
-test('S2: a model that changed since the last answer is not summarized, and nothing is sent', async () => {
+test('a model that changed since the last answer is not summarized, and nothing is sent', async () => {
   const early = setup(SCRIPT, { delayMs: 120 });
   await early.turn('hello');
   early.state.model = 'claude-sonnet-5-5';
@@ -361,7 +361,7 @@ test('S2: a model that changed since the last answer is not summarized, and noth
   assert.deepEqual([w.appended.length, w.defaults.length], [0, 0]);
 });
 
-test('S2: /compact, threshold and overflow compactions stay pi\'s own: the handler answers nothing and sends nothing', async () => {
+test('/compact, threshold and overflow compactions stay pi\'s own: the handler answers nothing and sends nothing', async () => {
   const w = setup(SCRIPT, { delayMs: 60_000 });
   await w.turn('hello');
   const before = userInputs(w).length;
@@ -379,7 +379,7 @@ test('S2: /compact, threshold and overflow compactions stay pi\'s own: the handl
   assert.deepEqual(w.notices, []);
 });
 
-test('S2: while an idle compaction runs, another compaction (/compact with its own instructions, a forged marker) is still pi\'s own', async () => {
+test('while an idle compaction runs, another compaction (/compact with its own instructions, a forged marker) is still pi\'s own', async () => {
   const w = setup([{ steps: [{ text: 'one' }, { text: 'slow summary', slowMs: 200 }] }]);
   await w.turn('hello');
   await until(() => w.compactions.length === 1 && userInputs(w).length === 2, 'the summary request');
@@ -392,7 +392,7 @@ test('S2: while an idle compaction runs, another compaction (/compact with its o
   assert.equal(w.appended[0].summary, 'slow summary');
 });
 
-test('S4: pi\'s own refusal of the compaction (nothing to compact) is a failed attempt: noted once, with a warning', async () => {
+test('pi\'s own refusal of the compaction (nothing to compact) is a failed attempt: noted once, with a warning', async () => {
   const w = setup(SCRIPT);
   w.ctx.compact = (opts: { onError?: (e: Error) => void; customInstructions?: string }) => { w.compactions.push({ customInstructions: opts.customInstructions }); opts.onError?.(new Error('Nothing to compact (session too small)')); };
   await w.turn('hello');
@@ -402,7 +402,7 @@ test('S4: pi\'s own refusal of the compaction (nothing to compact) is a failed a
   assert.deepEqual([event.outcome, event.reason], ['failed', 'pi-error']);
 });
 
-test('S4: with the trace off nothing is written, and the notice is shown all the same', async () => {
+test('with the trace off nothing is written, and the notice is shown all the same', async () => {
   const w = setup(SCRIPT, { trace: false });
   await w.turn('hello');
   await until(() => w.appended.length === 1, 'the idle compaction');

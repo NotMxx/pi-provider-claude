@@ -330,7 +330,7 @@ const wireOrder = (env: Env) => env.log().filter((l) => l.kind === 'tool-answer'
   .map((l) => l.kind === 'tool-answer' ? `answer ${l.name}: ${JSON.stringify(l.result.content[0].text)}` : `user ${JSON.stringify(l.msg.message.content)}`);
 const text = (t: string) => ({ type: 'text', text: t });
 
-test('S2: tool results followed by user messages continue the same process: the messages go in, in order, while it waits, and the results answer the awaited calls', async () => {
+test('tool results followed by user messages continue the same process: the messages go in, in order, while it waits, and the results answer the awaited calls', async () => {
   const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'get_weather', args: { city: 'x' } }] }, { text: 'Steered.' }] }]);
   try {
     const messages: Message[] = [user('Go')];
@@ -359,7 +359,7 @@ test('S2: tool results followed by user messages continue the same process: the 
   } finally { await env.service.close(); }
 });
 
-test('S2: a system change made with the tool results and the user message goes in as one reminder, before the user content', async () => {
+test('a system change made with the tool results and the user message goes in as one reminder, before the user content', async () => {
   const env = setup([{ steps: [{ toolCalls: [{ name: 'read_note', args: { name: 'a' } }] }, { text: 'Steered.' }] }]);
   try {
     const messages: Message[] = [user('Go')];
@@ -371,7 +371,7 @@ test('S2: a system change made with the tool results and the user message goes i
   } finally { await env.service.close(); }
 });
 
-test('S2: tool results and a user message still start a new process when a setting, the leading prompt or the reminder cap says so', async () => {
+test('tool results and a user message still start a new process when a setting, the leading prompt or the reminder cap says so', async () => {
   const cases: Array<[string, (env: Env) => Extra, Options]> = [
     ['a changed reasoning level', () => ({ reasoning: 'high' }), {}],
     ['a changed leading prompt', () => ({ systemPrompt: 'You are another pi.' }), {}],
@@ -1384,7 +1384,7 @@ test('a crash whose error output reads like a transient error is not retried by 
   } finally { await env.service.close(); }
 });
 
-// S2: the API-equivalent cost. Prices are pi-ai's catalog for the `anthropic` provider's model with the same id, per million tokens.
+// The API-equivalent cost. Prices are pi-ai's catalog for the `anthropic` provider's model with the same id, per million tokens.
 const listed = (id: string) => getBuiltinModels('anthropic').find((m) => m.id === id)!.cost;
 const NO_PRICE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, totalFromProvider: false };
 const USAGE_STEP = { input_tokens: 12, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300, cache_creation: { ephemeral_1h_input_tokens: 200 }, output_tokens: 40 };
@@ -1471,7 +1471,7 @@ test('API-equivalent cost on, a model with no match in the catalog: its cost sta
   } finally { await env.service.close(); }
 });
 
-// S1: a listener of the rate-limit reports (the usage tracker) never breaks the turn or the Extra Usage guard that follows it.
+// A listener of the rate-limit reports (the usage tracker) never breaks the turn or the Extra Usage guard that follows it.
 test('a throwing rate-limit listener does not skip the Extra Usage guard or fail the turn', async () => {
   const seen: RateLimitInfo[] = [];
   const asked: string[] = [];
@@ -1495,7 +1495,7 @@ test('a throwing rate-limit listener does not skip the Extra Usage guard or fail
   } finally { await env.service.close(); }
 });
 
-// S2: the listener is told which model the turn ran on, so a usage scope the turn claims is that model's limit.
+// The listener is told which model the turn ran on, so a usage scope the turn claims is that model's limit.
 test('the rate-limit listener is given the model of the turn, with the usage scopes the report carries', async () => {
   const seen: [string | undefined, unknown][] = [];
   const scopes = { claimed: { usage_scope: '264d05e766ec', utilization: 0.25, resets_at: 1797494400, at_limit: false }, others: {} };
@@ -1507,7 +1507,7 @@ test('the rate-limit listener is given the model of the turn, with the usage sco
   } finally { await env.service.close(); }
 });
 
-// S2 (R4-002): a catalog that could not be read is tried again on a later turn, and says once that cost stays 0.
+// A catalog that could not be read is tried again on a later turn, and says once that cost stays 0.
 test('API-equivalent cost on, the price catalog unavailable: the turn goes on at cost 0, the owner is told once, and a later turn is priced when the catalog is back', async () => {
   const unpriced: string[] = [];
   let calls = 0;

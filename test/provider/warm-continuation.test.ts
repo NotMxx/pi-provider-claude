@@ -1,4 +1,4 @@
-// review-hardening T3 (S4): the warm process is kept when the next input is tool results with user text in any order, and a
+// The warm process is kept when the next input is tool results with user text in any order, and a
 // process whose conversation pi compacted is retired at once, also when the compaction collapsed pi's system messages.
 // Against the fake `claude` (test/fixtures/fake-claude.mjs); the trace says what the provider decided.
 import assert from 'node:assert/strict';
@@ -69,7 +69,7 @@ const two = { toolCalls: [{ name: 'read_note', args: { name: 'a' } }, { name: 'g
 const A = 'toolu_fake_1_0', B = 'toolu_fake_1_1';
 const block = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGk=' } };
 
-// ---------------------------------------------------------------- S4: user text with the tool results, in any order
+// ---------------------------------------------------------------- user text with the tool results, in any order
 
 type Shape = { name: string; after: (first: Message) => Message[]; users: unknown[]; answers: string[]; userMessages: number };
 const shapes: Shape[] = [
@@ -88,7 +88,7 @@ const shapes: Shape[] = [
 ];
 
 for (const shape of shapes) {
-  test(`S4: ${shape.name} continue the warm process: the user text goes in first, the results answer the awaited calls`, async () => {
+  test(`${shape.name} continue the warm process: the user text goes in first, the results answer the awaited calls`, async () => {
     const env = setup([{ steps: [two, { text: 'Steered.' }, { text: 'And on.' }] }]);
     try {
       const messages: Message[] = [user('Go')];
@@ -118,7 +118,7 @@ for (const shape of shapes) {
   });
 }
 
-test('S4: a system change among the tool results and user messages goes in as one reminder, and the process stays', async () => {
+test('a system change among the tool results and user messages goes in as one reminder, and the process stays', async () => {
   const env = setup([{ steps: [two, { text: 'Steered.' }] }]);
   try {
     const messages: Message[] = [user('Go')];
@@ -154,9 +154,9 @@ test('PRESERVE: a result missing among the awaited ones, or an answer this proce
   } finally { await foreign.service.close(); }
 });
 
-// ---------------------------------------------------------------- S4: the process of a compacted conversation is retired at once
+// ---------------------------------------------------------------- the process of a compacted conversation is retired at once
 
-test('S4: a compaction that collapsed pi\'s system messages into one retires the old process on the first compacted turn', async () => {
+test('a compaction that collapsed pi\'s system messages into one retires the old process on the first compacted turn', async () => {
   // pi writes the replayed system message into the compaction entry (session-manager appendCompaction, buildSessionContext):
   // the base prompt and every later system message are one leading message, so its key is not the base prompt's.
   const env = setup([{ steps: [{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }] }]);

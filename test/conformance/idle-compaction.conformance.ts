@@ -1,7 +1,6 @@
 // Idle compaction on the real pinned binary, against the scripted API (mock-api.ts), no account: the summary is asked through
 // the service's own `continueConversation` (src/provider/provider.ts) with the extension's own request text
-// (src/idle-compaction.ts), and what the API receives is checked. Odd/tasks/idle-compaction.md, L2 (the spike these cases were
-// made from): (a) the warm process continues the conversation, so the summary request extends the last request of the
+// (src/idle-compaction.ts), and what the API receives is checked: (a) the warm process continues the conversation, so the summary request extends the last request of the
 // conversation whole (same system prompt, tools, model, thinking and every message), which the prompt cache reads;
 // (c) when the warm process is gone, a new one resumes Claude Code's own transcript natively and the request extends it too;
 // a summary turn that calls a tool is discarded and the conversation goes on from where it was, natively.

@@ -1,4 +1,4 @@
-// T16 of stable-release: what a turn does before and while Claude Code answers. The first turn's directory scans (a dead pi's
+// What a turn does before and while Claude Code answers. The first turn's directory scans (a dead pi's
 // leftovers, expired context notes and transcripts, stale records) run after the first request is written, not before it; and a tool
 // call's arguments, which Claude Code streams in many small pieces, are not parsed again from the start for every piece. Through
 // the service against the fake `claude`.

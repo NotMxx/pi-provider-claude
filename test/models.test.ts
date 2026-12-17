@@ -23,7 +23,7 @@ test('pi still offers "off" on the models whose thinking Claude Code turns off',
   assert.deepEqual(offering, ['claude-opus-5', 'claude-sonnet-5']);
 });
 
-// S3 (CI guard): the API-equivalent cost prices a model by its id in pi-ai's `anthropic` catalog (src/cost.ts); a model of
+// A guard: the API-equivalent cost prices a model by its id in pi-ai's `anthropic` catalog (src/cost.ts); a model of
 // ours the catalog lacks would silently be priced at 0. Adding a model to models.ts without a price fails here instead.
 test('every model the extension declares has a price in the pi-ai anthropic catalog, the one the API-equivalent cost reads', async () => {
   const catalog = new Map(getBuiltinModels('anthropic').map((m) => [m.id, m.cost]));
