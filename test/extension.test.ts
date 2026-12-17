@@ -13,6 +13,8 @@ import { writeClaudeSettings } from '../src/settings.ts';
 import { createLimiter, WEB_CONCURRENCY, type Limiter } from '../src/web/limit.ts';
 import { EXTRA_USAGE_WARNING } from '../src/provider/provider.ts';
 import { scratch } from './fixtures/scratch.ts';
+import { until } from './fixtures/until.ts';
+import { isAlive } from '../src/process-tree.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 15_000 }, fn);
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-claude.mjs');
@@ -153,11 +155,6 @@ function installPrevious(paths: DataPaths, version: string, script: unknown[]) {
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 100));
-/** Waits until `done` holds: the offer runs unawaited, and checks the binary's version first (slow on a busy runner). */
-async function until(done: () => boolean, ms = 5000) {
-  const end = Date.now() + ms;
-  while (!done() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-}
 
 test('after a new pin, turns keep using the previous Claude Code until the owner downloads the new one', async () => {
   const paths = dataPaths(join(scratch('ppc-ext-'), 'data'));
@@ -190,7 +187,7 @@ test('S4: a session start does not offer a download of a pin another session rep
   installPrevious(paths, '99.0.0', []);
   const pi = load(paths, { confirm: [true] });
   await pi.emit('session_start');
-  await until(() => pi.shown.notify.length > 0);
+  await until(() => pi.shown.notify.length > 0, 'the notice');
   assert.deepEqual(pi.shown.confirm, []);
   assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} was replaced by an update from another pi session (99.0.0 is installed). Restart this session to use it.`, 'warning']);
   assert.equal(existsSync(binaryPath(paths)), false, 'nothing downloaded');
@@ -207,7 +204,7 @@ test('a session start offers the new Claude Code to a signed-in owner once; a ye
     return binaryPath(paths);
   });
   await pi.emit('session_start');
-  await until(() => pi.shown.notify.length > 0);
+  await until(() => pi.shown.notify.length > 0, 'the notice');
   assert.deepEqual(pi.shown.confirm, [['Claude Code update', `Claude Code ${CLAUDE_CODE_VERSION} needs a one-time download of about 148 MB (291 MB on disk). Download it now? Until then pi keeps using Claude Code 2.1.300; your sign-in is kept.`]]);
   assert.equal(downloads.length, 1);
   assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} is ready.`, 'info']);
@@ -224,7 +221,7 @@ test('a no at session start downloads nothing and is not asked again in this pi;
     throw new Error('no download expected');
   });
   await pi.emit('session_start');
-  await until(() => pi.shown.notify.length > 0);
+  await until(() => pi.shown.notify.length > 0, 'the notice');
   assert.equal(pi.shown.confirm.length, 1);
   assert.deepEqual(pi.shown.notify.at(-1), [`Claude Code ${CLAUDE_CODE_VERSION} was not downloaded; pi keeps using 2.1.300. /claude-login downloads it.`, 'info']);
   await pi.emit('session_start');
@@ -261,8 +258,7 @@ test('a signed-in turn streams through the provider pi registered, and session_s
   const pid = log.find((l) => l.kind === 'spawn').pid;
   assert.doesNotThrow(() => process.kill(pid, 0), 'warm after the turn');
   await pi.emit('session_shutdown');
-  await new Promise((r) => setTimeout(r, 200));
-  assert.throws(() => process.kill(pid, 0), 'stopped with the session');
+  await until(() => !isAlive(pid), 'the process to stop with the session');
 });
 
 test('extra usage, ask (default): pi\'s UI asks; a yes holds for this session, with a warning each billed turn; another session is asked again', async () => {
@@ -1464,7 +1460,7 @@ test('S2 footer: a missing Claude Code binary sets the status, and a turn that f
   writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
   const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
   await pi.emit('session_start');
-  await until(() => lastStatus(pi)?.[1] === NO_BINARY);
+  await until(() => lastStatus(pi)?.[1] === NO_BINARY, 'the status says there is no binary');
   assert.deepEqual(lastStatus(pi), [KEY, NO_BINARY]);
   const r = await turn(pi.providers[0]!, [user('Hi')]);
   assert.match(r.msg.errorMessage!, /is not installed for pi-provider-claude/);
@@ -1483,7 +1479,7 @@ test('S2 footer: a binary that is there but does not run is unusable, like a mis
   writeFileSync(join(paths.configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake' } }));
   const pi = load(paths, {}, [], undefined, null, undefined, undefined, PLAIN_PI);
   await pi.emit('session_start');
-  await until(() => lastStatus(pi)?.[1] === NO_BINARY);
+  await until(() => lastStatus(pi)?.[1] === NO_BINARY, 'the status says there is no binary');
   assert.deepEqual(lastStatus(pi), [KEY, NO_BINARY]);
   await pi.emit('session_shutdown');
 });
@@ -1608,7 +1604,7 @@ test('S2 footer: with another provider\'s model active, no state of ours is show
   const bare = load(dataPaths(join(scratch('ppc-ext-'), 'data')), {}, [], undefined, null, undefined, undefined, PLAIN_PI);
   bare.setProvider('openai');
   await bare.emit('session_start');
-  await until(() => false, 300);
+  await new Promise((resolve) => setTimeout(resolve, 300)); // nothing is shown: there is nothing to wait for
   assert.deepEqual(bare.shown.status, [], 'nor is a missing Claude Code');
 });
 
@@ -1746,7 +1742,7 @@ test('S3: on macOS a session start offers the new Claude Code although there is 
     return binaryPath(paths);
   }, null, undefined, undefined, { platform: 'darwin' });
   await mac.emit('session_start');
-  await until(() => macCalls.length > 0);
+  await until(() => macCalls.length > 0, 'the macOS check');
   assert.equal(mac.shown.confirm.length, 1, 'offered');
   assert.equal(mac.shown.confirm[0]![0], 'Claude Code update');
 });

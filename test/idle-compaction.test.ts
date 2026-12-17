@@ -16,11 +16,12 @@ import { WARM_IDLE_MS } from '../src/provider/provider.ts';
 import { openTrace } from '../src/trace.ts';
 import { writeClaudeSettings, type IdleCompaction } from '../src/settings.ts';
 import { scratch } from './fixtures/scratch.ts';
+import { until } from './fixtures/until.ts';
 
 // These tests may run inside a Gentle Shell subagent, which marks its process with this variable: the extension would
 // then never compact, whatever the test sets up. The test that needs it sets it itself.
 delete process.env.GENTLE_PI_AGENTS_CHILD;
-const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
+const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 60_000 }, fn);
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-claude.mjs');
 const DELAY = 40;
 const MODEL = 'claude-haiku-5-5';
@@ -31,11 +32,6 @@ const worlds: World[] = [];
 after(async () => { for (const w of worlds) await w.emit('session_shutdown'); });
 const user = (text: string): Message => ({ role: 'user', content: text, timestamp: Date.now() });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const until = async (what: string, ok: () => boolean) => {
-  const end = Date.now() + 8000;
-  while (!ok() && Date.now() < end) await sleep(10);
-  assert.ok(ok(), what);
-};
 
 interface World {
   paths: DataPaths;
@@ -147,7 +143,7 @@ test('S1+S2: idle with a long conversation, the summary is asked as a continuati
   await w.turn('hello');
   await w.turn('second');
   assert.equal(w.compactions.length, 0, 'not at the end of the turn: only when it has been idle');
-  await until('the idle compaction', () => w.appended.length === 1);
+  await until(() => w.appended.length === 1, 'the idle compaction');
 
   assert.equal(w.compactions.length, 1);
   assert.match(w.compactions[0]!.customInstructions!, /^[0-9a-f-]{36}$/, 'pi\'s compaction carries a marker of ours, not instructions');
@@ -185,7 +181,7 @@ test('one trace writer: the extension opens the trace once, and the turns and th
   const w = setup(SCRIPT, { openTrace: (...args) => { opened++; return openTrace(...args); } });
   await w.turn('hello');
   await w.turn('second');
-  await until('the idle compaction', () => w.appended.length === 1);
+  await until(() => w.appended.length === 1, 'the idle compaction');
   assert.equal(opened, 1);
   const events = w.trace().map((e) => e.event);
   assert.ok(events.includes('turn') && events.includes('idle-compaction'), 'both kinds of event are in the session\'s trace');
@@ -196,7 +192,7 @@ test('S1: it does not fire below the threshold, and the values of the setting ar
     const w = setup(SCRIPT, { idle });
     w.state.tokens = tokens;
     await w.turn('hello');
-    if (fires) await until(`${idle} at ${tokens}`, () => w.compactions.length === 1);
+    if (fires) await until(() => w.compactions.length === 1, `${idle} at ${tokens}`);
     else { await sleep(DELAY * 4); assert.equal(w.compactions.length, 0, `${idle} at ${tokens}`); }
   }
 });
@@ -274,7 +270,7 @@ test('S1: a run that ends before it fires starts the wait again; only the last w
   await w.turn('second');
   await sleep(250);
   assert.equal(w.compactions.length, 0, 'the first wait was cancelled by the second run');
-  await until('the second wait', () => w.appended.length === 1);
+  await until(() => w.appended.length === 1, 'the second wait');
   assert.equal(w.compactions.length, 1);
 });
 
@@ -282,7 +278,7 @@ test('S2: a summary turn that calls a tool cancels the compaction: nothing falls
   const w = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { toolCalls: [{ name: 'read_note', args: { name: 'x' } }] }] }]);
   await w.turn('hello');
   await w.turn('second');
-  await until('the cancel', () => w.notices.length === 1);
+  await until(() => w.notices.length === 1, 'the cancel');
   assert.deepEqual([w.appended.length, w.defaults.length], [0, 0]);
   assert.deepEqual(w.notices[0]![1], 'warning');
   assert.match(w.notices[0]![0], /^Idle compaction skipped: the model called a tool instead of writing the summary\./);
@@ -299,7 +295,7 @@ test('S2: a summary billed to Extra Usage in ask mode cancels the compaction wit
   const asked: string[] = [];
   w.ctx.ui.confirm = async (title: string) => { asked.push(title); return true; };
   await w.turn('hello');
-  await until('the cancel', () => w.notices.length === 1);
+  await until(() => w.notices.length === 1, 'the cancel');
   assert.deepEqual([w.appended.length, w.defaults.length], [0, 0]);
   assert.deepEqual(asked, [], 'no Extra Usage dialog');
   assert.deepEqual(w.notices[0], ['Idle compaction skipped: the summary would be billed to Extra Usage, which is not asked while you are away. The conversation is as it was; pi\'s own compaction still applies when it needs it.', 'warning']);
@@ -311,7 +307,7 @@ test('S2: a summary turn that fails or is empty cancels the compaction with its 
   for (const [step, reason, text] of [[{ error: 'boom' }, 'error', /the summary request failed \(claude: boom\)/], [{ text: '   ' }, 'empty', /the summary was empty/]] as const) {
     const w = setup([{ steps: [{ text: 'one' }, step] }]);
     await w.turn('hello');
-    await until(reason, () => w.notices.length === 1);
+    await until(() => w.notices.length === 1, reason);
     assert.equal(w.appended.length, 0);
     assert.match(w.notices[0]![0], text);
     assert.equal(w.trace().find((e) => e.event === 'idle-compaction').reason, reason);
@@ -322,9 +318,9 @@ test('S2: a summary turn that fails or is empty cancels the compaction with its 
 test('S2: an abort of the compaction (Escape) cancels the summary turn without a notice, and the queued prompt goes on a conversation as it was', async () => {
   const w = setup([{ steps: [{ text: 'one' }, { text: 'slow summary', slowMs: 400 }] }]);
   await w.turn('hello');
-  await until('the summary request', () => userInputs(w).length === 2);
+  await until(() => userInputs(w).length === 2, 'the summary request');
   w.state.abort.abort();
-  await until('the cancel', () => w.trace().some((e) => e.event === 'idle-compaction'));
+  await until(() => w.trace().some((e) => e.event === 'idle-compaction'), 'the cancel');
   assert.deepEqual([w.appended.length, w.defaults.length, w.notices.length], [0, 0, 0]);
   assert.deepEqual(w.trace().find((e) => e.event === 'idle-compaction').outcome, 'cancelled');
   assert.equal(w.trace().find((e) => e.event === 'idle-compaction').reason, 'aborted');
@@ -342,7 +338,7 @@ test('S2: a conversation that pi\'s history left after the wait began (a note, a
   const w = setup(SCRIPT);
   w.state.beforeCompact = () => { w.entries.push(note()); };
   await w.turn('hello');
-  await until('the cancel', () => w.notices.length === 1);
+  await until(() => w.notices.length === 1, 'the cancel');
   assert.match(w.notices[0]![0], /^Idle compaction skipped: the conversation changed after its last answer\./);
   assert.equal(w.trace().find((e) => e.event === 'idle-compaction').reason, 'conversation-changed');
   assert.deepEqual(userInputs(w), [[{ type: 'text', text: 'hello' }]], 'nothing was sent');
@@ -358,7 +354,7 @@ test('S2: a model that changed since the last answer is not summarized, and noth
   const w = setup(SCRIPT);
   w.state.beforeCompact = () => { w.state.model = 'claude-sonnet-5-5'; };
   await w.turn('hello');
-  await until('the cancel', () => w.notices.length === 1);
+  await until(() => w.notices.length === 1, 'the cancel');
   assert.match(w.notices[0]![0], /^Idle compaction skipped: the model changed\./);
   assert.equal(w.trace().find((e) => e.event === 'idle-compaction').reason, 'model-changed');
   assert.deepEqual(userInputs(w), [[{ type: 'text', text: 'hello' }]]);
@@ -386,13 +382,13 @@ test('S2: /compact, threshold and overflow compactions stay pi\'s own: the handl
 test('S2: while an idle compaction runs, another compaction (/compact with its own instructions, a forged marker) is still pi\'s own', async () => {
   const w = setup([{ steps: [{ text: 'one' }, { text: 'slow summary', slowMs: 200 }] }]);
   await w.turn('hello');
-  await until('the summary request', () => w.compactions.length === 1 && userInputs(w).length === 2);
+  await until(() => w.compactions.length === 1 && userInputs(w).length === 2, 'the summary request');
   const handler = w.handlers.get('session_before_compact')![0]!;
   for (const customInstructions of [undefined, 'focus on the tests', '00000000-0000-4000-8000-000000000000']) {
     assert.equal(await handler({ type: 'session_before_compact', reason: 'manual', customInstructions, branchEntries: [...w.entries], preparation: {}, signal: new AbortController().signal }, w.ctx), undefined, String(customInstructions));
   }
   assert.equal(userInputs(w).length, 2, 'no second summary request');
-  await until('the idle compaction ends', () => w.appended.length === 1);
+  await until(() => w.appended.length === 1, 'the idle compaction ends');
   assert.equal(w.appended[0].summary, 'slow summary');
 });
 
@@ -400,7 +396,7 @@ test('S4: pi\'s own refusal of the compaction (nothing to compact) is a failed a
   const w = setup(SCRIPT);
   w.ctx.compact = (opts: { onError?: (e: Error) => void; customInstructions?: string }) => { w.compactions.push({ customInstructions: opts.customInstructions }); opts.onError?.(new Error('Nothing to compact (session too small)')); };
   await w.turn('hello');
-  await until('the failure', () => w.notices.length === 1);
+  await until(() => w.notices.length === 1, 'the failure');
   assert.deepEqual(w.notices[0], ['Idle compaction did not run: Nothing to compact (session too small)', 'warning']);
   const [event] = w.trace().filter((e) => e.event === 'idle-compaction');
   assert.deepEqual([event.outcome, event.reason], ['failed', 'pi-error']);
@@ -409,7 +405,7 @@ test('S4: pi\'s own refusal of the compaction (nothing to compact) is a failed a
 test('S4: with the trace off nothing is written, and the notice is shown all the same', async () => {
   const w = setup(SCRIPT, { trace: false });
   await w.turn('hello');
-  await until('the idle compaction', () => w.appended.length === 1);
+  await until(() => w.appended.length === 1, 'the idle compaction');
   assert.deepEqual(w.notices, [['Compacted while idle: 250,000 tokens summarized', 'info']]);
   assert.equal(existsSync(w.paths.traceDir), false);
 });

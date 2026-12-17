@@ -16,6 +16,8 @@ import { dataPaths } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { openClaudeService } from '../../src/provider/provider.ts';
+import { until } from '../fixtures/until.ts';
+import { isAlive } from '../../src/process-tree.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -60,11 +62,6 @@ async function restart(env: Env) {
   await env.service.close();
   env.service = env.open();
 }
-async function until(what: string, check: () => boolean) {
-  const end = Date.now() + 8_000;
-  while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(check(), `${what} did not happen`);
-}
 
 const spawns = (env: Env) => env.log().filter((l) => l.kind === 'spawn');
 const requests = (env: Env) => env.log().filter((l) => l.kind === 'request').map((l) => l.messages);
@@ -75,7 +72,6 @@ const kept = (env: Env) => existsSync(env.paths.transcriptDir) ? readdirSync(env
 const transcript = (env: Env): any[] => readFileSync(join(env.paths.transcriptDir, kept(env).find((n) => n.endsWith('.jsonl'))!), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 const answers = (env: Env) => transcript(env).filter((e) => e.type === 'assistant');
 const decisions = (env: Env) => env.trace().filter((e) => e.event === 'decision' && e.decision === 'new-process');
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 const A_TURNS = [{ text: 'one' }, { text: 'two' }, { text: 'three' }, { text: 'four' }];
 
@@ -86,7 +82,7 @@ test('(1) a process restart (idle close, then a new turn) resumes natively at th
     messages.push(await step(env, messages), user('second'));
     messages.push(await step(env, messages), user('third'));
     const [first] = spawns(env);
-    await until('the idle close', () => !alive(first.pid) && kept(env).length === 2);
+    await until(() => !isAlive(first.pid) && kept(env).length === 2, 'the idle close');
     assert.deepEqual(readdirSync(join(env.paths.configDir, 'projects', '-fake')), [], 'the record Claude Code made is moved out of its folder');
     assert.equal(statSync(env.paths.transcriptDir).mode & 0o777, 0o700);
     for (const name of kept(env)) assert.equal(statSync(join(env.paths.transcriptDir, name)).mode & 0o777, 0o600, name);
@@ -357,7 +353,7 @@ test('(W1) a new process waits only for the retiring processes of its own conver
     const b = { sessionId: 's2', system: 'SLOW You are pi.' };
     assert.equal((await step(env, [user('b one')], b)).stopReason, 'stop');
     assert.equal((await step(env, [user('b other')], b)).stopReason, 'stop');
-    await until('the first process of s2 is told to stop', () => stops() > stopped);
+    await until(() => stops() > stopped, 'the first process of s2 is told to stop');
     const started = Date.now();
     const reply = await step(env, a);
     const elapsed = Date.now() - started;
@@ -442,7 +438,7 @@ test('(R1-001) /claude-logout during a turn leaves no transcript behind when the
     const messages: Message[] = [user('hi')];
     messages.push(await step(env, messages), user('second'));
     const turn = step(env, messages);
-    await until('the second request', () => requests(env).length === 2);
+    await until(() => requests(env).length === 2, 'the second request');
     assert.equal(await runCommand('claude-logout', '', owner(), env.paths, {}), 0);
     const reply = await turn;
     assert.equal(reply.stopReason, 'stop', reply.errorMessage);
@@ -473,7 +469,7 @@ test('(R1-002) expired transcripts are also swept on the periodic timer, not onl
     assert.equal(kept(env).length, 2);
     const old = (Date.now() - 2 * 3600_000) / 1000;
     for (const name of kept(env)) utimesSync(join(env.paths.transcriptDir, name), old, old);
-    await until('the timer sweeps the expired transcript', () => kept(env).length === 0);
+    await until(() => kept(env).length === 0, 'the timer sweeps the expired transcript');
   } finally { await env.service.close(); }
 });
 
@@ -583,8 +579,8 @@ test('(side turn) the turn after a warm side turn pi did not keep resumes native
     const [, previous, , next] = requests(env);
     assert.deepEqual(next.slice(0, previous.length), previous, 'the new request starts with the one before the side turn');
     assert.ok(!JSON.stringify(next).includes('SUMMARIZE-THIS') && !JSON.stringify(next).includes('summary'), 'the side turn is not resumed');
-    await until('the old process end', () => env.trace().some((e) => e.event === 'process-end' && e.process === first.args[first.args.indexOf('--session-id') + 1].slice(0, 8)));
-    assert.equal(alive(first.pid), false);
+    await until(() => env.trace().some((e) => e.event === 'process-end' && e.process === first.args[first.args.indexOf('--session-id') + 1].slice(0, 8)), 'the old process end');
+    assert.equal(isAlive(first.pid), false);
   } finally { await env.service.close(); }
 });
 
@@ -599,7 +595,7 @@ test('(side turn) another session\'s warm process is never retired by a turn tha
     const reply = await step(env, [user('elsewhere')], { sessionId: 's2' });
     assert.deepEqual(reply.content, [{ type: 'text', text: 'other' }]);
     assert.equal(spawns(env).length, 2);
-    assert.equal(alive(first.pid), true, 'the other session\'s process keeps running');
+    assert.equal(isAlive(first.pid), true, 'the other session\'s process keeps running');
     const own = env.trace().filter((e) => e.event === 'process-end');
     assert.deepEqual(own, [], 'no process of session s1 ended');
     const other = readFileSync(join(env.paths.data, 'trace', 's2.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));

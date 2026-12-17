@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileS
 import { join } from 'node:path';
 import { claudeEnv, type DataPaths } from '../../src/env.ts';
 import { ClaudeProcess, type McpTool } from '../../src/provider/claude-process.ts';
+import { until } from '../fixtures/until.ts';
 
 export const SYSTEM = 'You are pi, a coding agent. NATIVE-RESUME-SYSTEM-MARKER';
 export const READ_NOTE: McpTool = { name: 'read_note', description: 'Read a note by name.', inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } };
@@ -91,15 +92,14 @@ export const entriesOf = (text: string): any[] => text.trim().split('\n').map((l
 export async function end(made: Pick<Made, 'paths'>, p: Started): Promise<Saved> {
   const at: string = p.log.findLast((e) => e.type === 'assistant')?.uuid;
   if (!at) throw new Error('the process answered nothing');
-  const deadline = Date.now() + 5000;
   let file: string | undefined;
   let text = '';
-  while (Date.now() < deadline) {
+  await until(() => {
     file = recordPath(made, p.proc.sessionId);
-    if (file) { text = readFileSync(file, 'utf8'); if (text.includes(at)) break; }
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  if (!file || !text.includes(at)) throw new Error(`the transcript has no entry ${at} after 5 s`);
+    if (file) text = readFileSync(file, 'utf8');
+    return file !== undefined && text.includes(at);
+  }, `the transcript to have entry ${at}`, 5000);
+  if (!file) throw new Error('the transcript has no file');
   await p.proc.stop();
   writeFileSync(file, text);
   return { id: p.proc.sessionId, file, text, at, entries: entriesOf(text).filter((e) => e.uuid) };

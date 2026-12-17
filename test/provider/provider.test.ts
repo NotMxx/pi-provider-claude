@@ -17,6 +17,8 @@ import type { Rates, RatesLookup } from '../../src/cost.ts';
 import { claudeModel } from '../../src/models.ts';
 import { writeClaudeSettings, type ClaudeSettings } from '../../src/settings.ts';
 import { ASK_QUESTION, EXTRA_USAGE_WARNING, openClaudeService, type ExtraUsageHooks } from '../../src/provider/provider.ts';
+import { isAlive } from '../../src/process-tree.ts';
+import { until } from '../fixtures/until.ts';
 
 /** Every case fails within 15 s instead of hanging the run. */
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 15_000 }, fn);
@@ -56,8 +58,7 @@ type Extra = { model?: string; systemPrompt?: string; tools?: typeof tools } & S
 /** One streamSimple; returns pi's final message, the events, and their types in order. */
 /** Waits until the fake has sent its late billing report (`billingDelayMs`), and the provider has had time to read it. */
 async function lateReport(env: Env) {
-  const end = Date.now() + 10_000;
-  while (!env.log().some((l) => l.kind === 'late-billing') && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  await until(() => env.log().some((l) => l.kind === 'late-billing'), 'the late billing report');
   await new Promise((r) => setTimeout(r, 50));
 }
 
@@ -316,7 +317,7 @@ test('a message pi adds after only some of the awaited tool results resumes in a
     const spawns = env.log().filter((l) => l.kind === 'spawn');
     assert.equal(spawns.length, 2);
     assert.match(spawns[1].resume, /tool_result/);
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => !isAlive(spawns[0].pid), 'the superseded process to be stopped');
     assert.throws(() => process.kill(spawns[0].pid, 0), 'the superseded process was stopped');
   } finally { await env.service.close(); }
 });
@@ -636,7 +637,7 @@ test('a refused hot change retires that process, so it is neither stuck nor coun
     assert.match(refused.msg.errorMessage!, /model not available/);
     assert.deepEqual(refused.kinds, ['error']);
     const firstPid = env.log().find((l) => l.kind === 'spawn').pid;
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => !isAlive(firstPid), 'the refused process to be stopped');
     assert.throws(() => process.kill(firstPid, 0), 'the refused process was stopped');
     assert.deepEqual((await step(env, messages)).msg.content, [{ type: 'text', text: 'b' }]);
     assert.equal(env.log().filter((l) => l.kind === 'spawn').length, 2);
@@ -673,7 +674,7 @@ test('the pool keeps at most maxProcesses: the least recently used idle process 
     await step(env, [user('one')], { sessionId: 'x' });
     await step(env, [user('two')], { sessionId: 'y' });
     const [first, second] = env.log().filter((l) => l.kind === 'spawn').map((l) => l.pid);
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => !isAlive(first), 'the older process to be stopped');
     assert.throws(() => process.kill(first, 0), 'the older process was stopped');
     assert.doesNotThrow(() => process.kill(second, 0), 'the newer one stays warm');
   } finally { await env.service.close(); }
@@ -685,7 +686,7 @@ test('an idle process is stopped after idleMs; one awaiting a tool result is kep
     await step(env, [user('idle')], { systemPrompt: 'idle' });
     await step(env, [user('tool')], { systemPrompt: 'tool' });
     const [idle, awaiting] = env.log().filter((l) => l.kind === 'spawn').map((l) => l.pid);
-    await new Promise((r) => setTimeout(r, 600));
+    await until(() => !isAlive(idle), 'the idle process to be stopped');
     assert.throws(() => process.kill(idle, 0), 'the idle process was stopped');
     assert.doesNotThrow(() => process.kill(awaiting, 0), 'the process awaiting a tool stays');
   } finally { await env.service.close(); }
@@ -809,7 +810,7 @@ test('a shorter history for the same session (after compaction) starts a new pro
     const r = await step(env, [user('Summary of the conversation so far.'), user('three')]);
     assert.deepEqual(r.msg.content, [{ type: 'text', text: 'c' }]);
     const [old, fresh] = env.log().filter((l) => l.kind === 'spawn').map((l) => l.pid);
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => !isAlive(old), 'the process of the longer history to be closed');
     assert.throws(() => process.kill(old, 0), 'the process of the longer history was closed');
     assert.doesNotThrow(() => process.kill(fresh, 0), 'the new one stays warm');
   } finally { await env.service.close(); }
@@ -859,7 +860,7 @@ test('a process started with no tools (a reviewer, a compaction) is stopped afte
     await step(env, [user('review')], { systemPrompt: 'reviewer', tools: [], sessionId: 'r' });
     await step(env, [user('work')], { systemPrompt: 'main', sessionId: 'm' });
     const [oneShot, main] = env.log().filter((l) => l.kind === 'spawn').map((l) => l.pid);
-    await new Promise((r) => setTimeout(r, 600));
+    await until(() => !isAlive(oneShot), 'the one-shot process to be stopped');
     assert.throws(() => process.kill(oneShot, 0), 'the one-shot process was stopped');
     assert.doesNotThrow(() => process.kill(main, 0), 'the conversation stays warm');
   } finally { await env.service.close(); }
@@ -872,7 +873,7 @@ test('a full pool evicts a process with no tools before an older conversation', 
     await step(env, [user('review')], { systemPrompt: 'reviewer', tools: [], sessionId: 'r' });
     await step(env, [user('other')], { systemPrompt: 'other', sessionId: 'o' });
     const [main, oneShot, other] = env.log().filter((l) => l.kind === 'spawn').map((l) => l.pid);
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => !isAlive(oneShot), 'the one-shot process to be stopped');
     assert.throws(() => process.kill(oneShot, 0), 'the one-shot process went first');
     assert.doesNotThrow(() => process.kill(main, 0), 'the least recently used conversation stays');
     assert.doesNotThrow(() => process.kill(other, 0));
@@ -953,7 +954,7 @@ test('a changed leading system prompt starts a new process with the whole curren
     assert.equal(spawns.length, 2);
     assert.deepEqual(log.filter((l) => l.kind === 'initialize').map((l) => l.system), ['You are pi.', 'You are pi, now terser.\n\nBe brief.']);
     assert.deepEqual(userInputs(env).at(-1), [{ type: 'text', text: 'two' }]);
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => !isAlive(spawns[0].pid), 'the old process, which can never be continued, to be closed');
     assert.throws(() => process.kill(spawns[0].pid, 0), 'the old process, which can never be continued, was closed');
   } finally { await env.service.close(); }
 });
@@ -1053,8 +1054,7 @@ test('strict: a turn Claude Code reports as billed to Extra Usage (overageInUse 
     assert.deepEqual(first.msg.content, [], 'nothing of the billed answer is passed on');
     const second = await step(env, [user('Hi again')], { sessionId: 's2' });
     assert.match(second.msg.errorMessage!, /billed to Extra Usage/);
-    await new Promise((r) => setTimeout(r, 300));
-    for (const pid of env.log().filter((l) => l.kind === 'spawn').map((l) => l.pid)) assert.throws(() => process.kill(pid, 0), 'the billed process was stopped');
+    for (const pid of env.log().filter((l) => l.kind === 'spawn').map((l) => l.pid)) await until(() => !isAlive(pid), 'the billed process to be stopped');
     assert.deepEqual((await step(env, [user('third')])).msg.content, [{ type: 'text', text: 'plan' }]);
     assert.deepEqual(warned, [], 'strict never asks or lets it through');
   } finally { await env.service.close(); }

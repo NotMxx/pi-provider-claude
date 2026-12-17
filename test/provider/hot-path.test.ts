@@ -14,6 +14,7 @@ import { dataPaths } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import { reasoned } from '../../src/provider/observe.ts';
 import { openClaudeService, type ServiceOptions } from '../../src/provider/provider.ts';
+import { until } from '../fixtures/until.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 30_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -38,11 +39,6 @@ const tools = [{ name: 'write_file', description: 'Write a file.', parameters: {
 const user = (text: string): Message => ({ role: 'user', content: text, timestamp: Date.now() });
 const stream = (env: Env, messages: Message[]) =>
   env.service.streamSimple(claudeModel('claude-haiku-5-5')!, normalizeContext({ systemPrompt: 'You are pi.', messages, tools }), { sessionId: 's1' });
-async function until(check: () => boolean, what: string) {
-  const end = Date.now() + 8_000;
-  while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(check(), what);
-}
 
 // ---------------------------------------------------------------- 1. the first turn's scans come after its request
 

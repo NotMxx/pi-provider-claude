@@ -12,6 +12,7 @@ import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { inspectContext, keepContext } from '../../src/provider/context.ts';
 import { openClaudeService, usageFields } from '../../src/provider/provider.ts';
+import { until } from '../fixtures/until.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 15_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -56,11 +57,6 @@ async function step(env: Env, messages: Message[], extra: { model?: string; syst
 
 const named = (events: any[], event: string) => events.filter((e) => e.event === event);
 const decisions = (env: Env, session?: string) => named(env.trace(session), 'decision').map((e) => e.decision);
-async function until(check: () => boolean) {
-  const end = Date.now() + 8_000;
-  while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(check(), 'the expected trace event did not appear');
-}
 
 test('trace is off by default: no trace folder or file is written, with or without the variable set to something else', async () => {
   const env = setup([{ steps: [{ text: 'Hi.' }, { text: 'Again.' }] }], { settings: () => settings({ trace: false }) });
@@ -171,7 +167,7 @@ test('user messages after only some of the awaited tool results start a new proc
     const [skip] = named(env.trace(), 'skip');
     assert.equal(skip.reason, 'new-input-not-continuable');
     assert.deepEqual(skip.roles, ['toolResult', 'user']);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'not-continuable');
     assert.equal(skip.process, named(env.trace(), 'process-end')[0].process);
     assert.notEqual(skip.process, named(env.trace(), 'decision')[1].process);
@@ -221,7 +217,7 @@ test('a changed conversation records the first differing message and ends the si
     await step(env, [messages[0]!, messages[1]!, user('a different second message')]);
     const [skip] = named(env.trace(), 'skip');
     assert.deepEqual([skip.reason, skip.index], ['history-prefix-mismatch', 2]);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'session-sibling');
   } finally { await env.service.close(); }
 });
@@ -230,7 +226,7 @@ test('process ends record the cause: idle timeout, pool eviction, an error, an a
   const idle = setup([{ steps: [{ text: 'a' }] }], { settings: () => settings(), idleMs: 100 });
   try {
     await step(idle, [user('hi')]);
-    await until(() => named(idle.trace(), 'process-end').length === 1);
+    await until(() => named(idle.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(idle.trace(), 'process-end')[0].cause, 'idle-timeout');
   } finally { await idle.service.close(); }
 
@@ -238,7 +234,7 @@ test('process ends record the cause: idle timeout, pool eviction, an error, an a
   try {
     await step(pool, [user('hi')]);
     await step(pool, [user('hi')], { sessionId: 's2' });
-    await until(() => named(pool.trace('s1'), 'process-end').length === 1);
+    await until(() => named(pool.trace('s1'), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(pool.trace('s1'), 'process-end')[0].cause, 'pool-eviction');
   } finally { await pool.service.close(); }
 
@@ -246,7 +242,7 @@ test('process ends record the cause: idle timeout, pool eviction, an error, an a
   try {
     assert.equal((await step(failing, [user('hi')])).msg.stopReason, 'error');
     assert.equal((await step(failing, [user('again')], { sessionId: 's3' })).msg.stopReason, 'error');
-    await until(() => named(failing.trace('s1'), 'process-end').length === 1 && named(failing.trace('s3'), 'process-end').length === 1);
+    await until(() => named(failing.trace('s1'), 'process-end').length === 1 && named(failing.trace('s3'), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(failing.trace('s1'), 'process-end')[0].cause, 'error');
     assert.equal(named(failing.trace('s1'), 'turn-end')[0].stopReason, 'error');
     const exited = named(failing.trace('s3'), 'process-end')[0];
@@ -259,7 +255,7 @@ test('process ends record the cause: idle timeout, pool eviction, an error, an a
     const stream = abort.service.streamSimple(claudeModel('claude-haiku-5-5')!, normalizeContext({ systemPrompt: 'p', messages: [user('hi')], tools }), { sessionId: 's1', signal: controller.signal });
     for await (const e of stream) if (e.type === 'text_delta') controller.abort();
     assert.equal((await stream.result()).stopReason, 'aborted');
-    await until(() => named(abort.trace(), 'process-end').length === 1);
+    await until(() => named(abort.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(abort.trace(), 'process-end')[0].cause, 'abort');
   } finally { await abort.service.close(); }
 });
@@ -369,7 +365,7 @@ test('R3-002: reminders past maxReminderChars and the conversation are reminder-
     messages.push((await step(env, messages)).msg, sys('x'.repeat(2_000)), user('four'));
     await step(env, messages);
     assert.deepEqual(named(env.trace(), 'skip').map((s) => s.reason), ['reminder-cap-reached']);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'not-continuable');
   } finally { await env.service.close(); }
 });
@@ -492,7 +488,7 @@ test('R3-002: a model the plan refuses on the warm process is update-refused, th
     assert.equal(second.msg.stopReason, 'error');
     assert.equal(second.events.at(-1)?.type, 'error');
     assert.deepEqual(reasons(env), ['update-refused']);
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     assert.equal(named(env.trace(), 'process-end')[0].cause, 'update-refused');
     assert.equal(named(env.trace(), 'turn-end').at(-1).stopReason, 'error');
   } finally { await env.service.close(); }
@@ -656,7 +652,7 @@ test('S4: a new process says how long it took from spawn to ready, rebuilt and n
   try {
     const messages: Message[] = [user('one')];
     messages.push((await step(env, messages)).msg, user('two'));
-    await until(() => named(env.trace(), 'process-end').length === 1);
+    await until(() => named(env.trace(), 'process-end').length === 1, 'the process end in the trace');
     await step(env, messages);
     const news = named(env.trace(), 'decision').filter((d) => d.decision === 'new-process');
     assert.deepEqual(news.map((d) => d.resume), ['rebuilt', 'native']);

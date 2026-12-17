@@ -16,6 +16,7 @@ import { ContinuationError, openClaudeService, type ClaudeService } from '../../
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { fakeInstall, pinnedBinary, sealNetwork } from './claude.ts';
 import { sharedPrefix, startMockApi, uncached, type Captured, type MockApi } from './mock-api.ts';
+import { until } from '../fixtures/until.ts';
 
 const SETTINGS: ClaudeSettings = { claudeCodeContext: false, extraUsage: 'allow', webTools: true, contextWindow: '400k', trace: true };
 const MODEL = claudeModel('claude-sonnet-5-5')!;
@@ -147,9 +148,7 @@ test('(c) gone: after the warm process idles out, the summary resumes Claude Cod
   const made = install();
   const s = service(made, { idleMs: 400 });
   const { last } = await converse(s);
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && !events(made).some((e) => e.event === 'process-end' && e.cause === 'idle-timeout')) await new Promise((r) => setTimeout(r, 100));
-  assert.ok(events(made).some((e) => e.event === 'process-end' && e.cause === 'idle-timeout'), 'the warm process never idled out');
+  await until(() => events(made).some((e) => e.event === 'process-end' && e.cause === 'idle-timeout'), 'the warm process to idle out', 10_000);
   await new Promise((r) => setTimeout(r, 1500)); // its transcript is kept when it exits
   const mark = events(made).length;
   const from = api.requests.length;
@@ -170,9 +169,7 @@ test('a summary turn that calls a tool is refused, its process is closed, and th
   const mark = events(made).length;
   await assert.rejects(s.continueConversation(SESSION, SUMMARY_REQUEST), (e: unknown) => e instanceof ContinuationError && e.reason === 'tool-call');
   summaryReply = 'text';
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && !events(made).slice(mark).some((e) => e.event === 'process-end' && e.cause === 'side-turn-tool-call')) await new Promise((r) => setTimeout(r, 100));
-  assert.ok(events(made).slice(mark).some((e) => e.event === 'process-end' && e.cause === 'side-turn-tool-call'), 'the process waiting for a tool result was closed');
+  await until(() => events(made).slice(mark).some((e) => e.event === 'process-end' && e.cause === 'side-turn-tool-call'), 'the process waiting for a tool result to be closed', 10_000);
   await new Promise((r) => setTimeout(r, 1500));
   const mark2 = events(made).length;
   const from = api.requests.length;

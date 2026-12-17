@@ -12,6 +12,8 @@ import { dataPaths, SWITCHES } from '../../src/env.ts';
 import { claudeRunner, ClaudeRunError } from '../../src/web/run.ts';
 import { forModel } from '../../src/web/errors.ts';
 import { scratch } from '../fixtures/scratch.ts';
+import { until } from '../fixtures/until.ts';
+import { isAlive } from '../../src/process-tree.ts';
 
 const FIXTURE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude-run.mjs');
 
@@ -104,7 +106,7 @@ test('the time cap ends the run even when a helper of Claude Code holds its outp
   await assert.rejects(fake.run({ prompt: 'p', system: 's', model: 'm', timeoutMs: 500 }), ClaudeRunError);
   assert.ok(Date.now() - started < 5000);
   const pid = Number(await readFile(join(fake.dir, 'helper.pid'), 'utf8'));
-  await new Promise((r) => setTimeout(r, 200));
+  await until(() => !isAlive(pid), 'the helper to be stopped');
   assert.throws(() => process.kill(pid, 0), /ESRCH/);
 });
 
@@ -210,7 +212,7 @@ function recordingSpawn() {
     children.push(child);
     return child;
   }) as any;
-  const started = async () => { for (let i = 0; i < 100 && !calls.length; i++) await new Promise((r) => setTimeout(r, 10)); };
+  const started = () => until(() => calls.length > 0, 'the run to start');
   return { calls, children, spawn, started };
 }
 const RESULT = `${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'the answer' })}\n`;

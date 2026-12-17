@@ -14,6 +14,7 @@ import { MAX_FOLLOW_UPS, openClaudeService } from '../../src/provider/provider.t
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { scratch as tempDir } from '../fixtures/scratch.ts';
 import { readFileSync } from 'node:fs';
+import { until } from '../fixtures/until.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
 const FAKE = join(import.meta.dirname, '..', 'fixtures', 'fake-claude.mjs');
@@ -60,10 +61,6 @@ async function step(env: Env, messages: Message[], extra: SimpleStreamOptions = 
 }
 const spawns = (env: Env) => env.log().filter((l) => l.kind === 'spawn');
 const requests = (env: Env) => env.log().filter((l) => l.kind === 'request');
-async function until(check: () => boolean, what: string) {
-  for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 50));
-  assert.ok(check(), what);
-}
 
 // ---------------------------------------------------------------- S1
 
