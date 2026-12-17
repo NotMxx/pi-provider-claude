@@ -123,10 +123,25 @@ test('the update workflows merge by squash, and name docs/maintaining.md, not th
   }
   const anchors = (name: string) => [...read(`.github/workflows/${name}.yml`).matchAll(/docs\/maintaining\.md[^\s;)"]*#([\w-]+)/g)].map((m) => m[1]);
   assert.deepEqual([...new Set(anchors('claude-code-update'))].sort(), ['one-time-setup-of-the-update-workflow-repository-admin']);
-  assert.match(read('.github/workflows/claude-code-update.yml'), /see "Claude Code updates" in docs\/maintaining\.md \(#claude-code-updates\)/);
-  assert.match(read('.github/workflows/pi-update.yml'), /"pi updates" in docs\/maintaining\.md \(#pi-updates\)/);
-  assert.match(read('.github/workflows/gentle-shell-update.yml'), /"Gentle Shell updates" in docs\/maintaining\.md \(#gentle-shell-updates\)/);
+  // Each workflow names a heading of docs/maintaining.md and its anchor; both must be in that file.
+  const maintaining = read('docs/maintaining.md');
+  const headings = [...maintaining.matchAll(/^#{1,6} (.+)$/gm)].map((m) => m[1]!);
+  const anchorOf = (heading: string) => heading.toLowerCase().replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '-');
+  const named: [string, string, string][] = [
+    ['claude-code-update', 'Claude Code updates', 'claude-code-updates'],
+    ['pi-update', 'pi updates', 'pi-updates'],
+    ['gentle-shell-update', 'Gentle Shell updates', 'gentle-shell-updates'],
+  ];
+  for (const [name, heading, anchor] of named) {
+    assert.match(read(`.github/workflows/${name}.yml`), new RegExp(`"${heading}" in docs/maintaining\\.md \\(#${anchor}\\)`), name);
+    assert.ok(headings.includes(heading), `${name} names "${heading}", and docs/maintaining.md has no heading with that text`);
+    assert.equal(anchorOf(heading), anchor, `${name} links #${anchor}, which is not the anchor of "${heading}"`);
+  }
+  for (const name of ['claude-code-update', 'pi-update', 'gentle-shell-update']) {
+    for (const anchor of anchors(name)) assert.ok(headings.some((h) => anchorOf(h) === anchor), `${name} links docs/maintaining.md#${anchor}, which no heading has`);
+  }
   assert.match(read('test/gentle-shell/contract.test.ts'), /see "Gentle Shell updates" in docs\/maintaining\.md\)/);
+  assert.ok(headings.includes('Gentle Shell updates'), 'the contract test names "Gentle Shell updates", and docs/maintaining.md has no such heading');
 });
 
 // ---- the tests really run on every system ----
