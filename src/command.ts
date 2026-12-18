@@ -82,8 +82,10 @@ const API_COST = {
 
 const PRINT_MAX = 8000;
 const PROMPT = /Paste code here if prompted\s*>\s*$/;
+// What turning it on costs, measured on the first request, context on vs off (bench/results/2026-12-18.md): system prompt
+// 7,401 vs 2,811 bytes, messages 1,882 vs 1,195; and Claude Code puts the account email in with it on only.
 const CONTEXT = {
-  on: 'on (Claude Code keeps its own system prompt and pi\'s is added to it)',
+  on: 'on (Claude Code keeps its own system prompt and pi\'s is added to it: +4,590 bytes of system prompt and +687 bytes of messages in the first request, measured, and your account email is sent)',
   off: 'off (pi\'s system prompt replaces Claude Code\'s)',
 };
 const EXTRA_USAGE: Record<ExtraUsageMode, string> = {

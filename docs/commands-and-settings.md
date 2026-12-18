@@ -1,5 +1,7 @@
 # Commands and settings
 
+Five commands, `/claude-login`, `/claude-logout`, `/claude-status`, `/claude-settings` and `/claude-trace`, and seven settings in the `/claude-settings` menu. The defaults are the ones to keep unless you have a reason: Claude Code context off (smaller requests, no account email sent), Extra usage ask, Web tools on, Context window 400K, Trace off, Idle compaction 200K, API-equivalent cost off.
+
 ## Commands
 
 | Command | What it does |
@@ -16,7 +18,9 @@ In `/claude-settings`, choose a setting, then its value: it is saved and the men
 
 Off (the default), pi's system prompt replaces Claude Code's. On (in `/claude-settings`), Claude Code keeps its own system prompt and pi's is added after it.
 
-Claude Code also puts your account's email in front of each conversation, for commit authorship. Off, the extension removes it from its Claude Code config before Claude Code starts, so the model does not see it (signing in again writes it back, and the next start removes it). On, Claude Code keeps it. The web tools follow the same setting.
+**What turning it on costs.** Measured by the [benchmark](../bench/results/2026-12-18.md) (first request of a short conversation, 2026-12-18; Gentle Shell shows the same differences): the system prompt grows from 2,811 to 7,401 bytes (+4,590) and the messages from 1,195 to 1,882 bytes (+687) in pi, and the account email is sent. With it off, no request body carried the email (0 of 3); with it on, all did (3 of 3). The menu text says the same in one line.
+
+Claude Code puts your account's email in front of each conversation, for commit authorship. Off, the extension removes it from its Claude Code config before Claude Code starts, so the model does not see it (signing in again writes it back, and the next start removes it). On, Claude Code keeps it. The web tools follow the same setting.
 
 The saved transcript of a conversation (see [Where the cache is not read](how-it-works.md#where-the-cache-is-not-read)) holds what Claude Code added to it, your email among it when the context was on. It is therefore resumed only with the same setting it was saved with: after you switch Claude Code context on or off, the next new process of a conversation rebuilds it from pi's messages (`nativeMiss: context-changed` in the trace, which `/claude-trace` shows as `rebuilt: context-changed`) and the cache is written again once, rather than the other setting's notes reaching the model.
 
