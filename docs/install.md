@@ -34,6 +34,8 @@ pi install git:github.com/smugtoast/pi-provider-claude
 pi install ./pi-provider-claude
 ```
 
+npm follows the published releases: a version never changes once published, and `pi update --extensions` moves to a newer one. git follows `main`: `pi update --extensions` pulls every merged change, including the frequent new Claude Code pins, before they reach a release. A git source pinned to a tag or commit (`git:github.com/smugtoast/pi-provider-claude@v1.0.0-rc.1`) stays there. `/claude-status` shows which one you run on its `Plugin:` line: `from npm (releases)`, `from git: main @ <commit>`, or `from the folder <path>`.
+
 In Gentle Shell, install it as a package, not with `-e`, so subagents load it too: see [Gentle Shell](gentle-shell.md).
 
 ## First use

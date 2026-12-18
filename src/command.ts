@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { signedIn, signInExpired, signInState } from './account.ts';
+import { installSource } from './channel.ts';
 import { binaryPath, DownloadDeclined, ensureBinary as nodeEnsureBinary, experimentalNote, previousBinary } from './binary.ts';
 import { CLAUDE_CODE_VERSION, claudeEnv, type DataPaths } from './env.ts';
 import { killTree } from './process-tree.ts';
@@ -50,13 +51,15 @@ export interface CommandDeps {
   env?: NodeJS.ProcessEnv;
   /** The Node platform the commands act for (default: this system's); tests run macOS and Windows on Linux with it. */
   platform?: string;
+  /** The package folder `/claude-status` names the install source of (tests); default this package. */
+  packageRoot?: string;
 }
 
 /** The commands with what they take, as pi lists them. */
 export const COMMANDS = {
   'claude-login': { args: '', text: 'Download the pinned Claude Code (asks first) and sign in to your Claude subscription (when already signed in, it asks first)' },
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
-  'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, the plan usage and the settings' },
+  'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, the plan usage, the settings and where this plugin was installed from' },
   'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window, the trace, idle compaction and the API-equivalent cost' },
   'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes (and how long they took to start) and cache breaks with their reasons, system-prompt reminders, failed turns by cause, tool calls answered, cache plateaus, plan usage and cost (needs Trace on in /claude-settings)' },
 } as const;
@@ -401,7 +404,7 @@ export async function runCommand(name: CommandName, argText: string, owner: Owne
     const signIn = signInState(paths, { platform });
     const signed = signIn === true ? 'yes' : signIn === 'unknown' && platform === 'darwin' ? 'unknown (macOS keeps the sign-in in the Keychain, which is not read here; Claude Code reports it when a turn needs it)' : 'no';
     out.say(`Claude Code ${CLAUDE_CODE_VERSION}: ${state}\n${experimental ? `${experimental}\n` : ''}Signed in: ${signed}\n` +
-      `${usage ? `${usageText(usage)}\n` : ''}${settingsText(readClaudeSettings(paths.data))}\nData: ${paths.data}`);
+      `${usage ? `${usageText(usage)}\n` : ''}${settingsText(readClaudeSettings(paths.data))}\nPlugin: ${installSource(deps.packageRoot)}\nData: ${paths.data}`);
     exit = 0;
   } else if (name === 'claude-settings' && args.length === 0) {
     exit = await settingsMenu(owner, paths, out, deps, session);
