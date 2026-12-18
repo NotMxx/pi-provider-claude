@@ -183,3 +183,12 @@ export interface RoundsRecord extends Base {
 }
 
 export type ScenarioRecord = EmailRecord | QuitRecord | AbortRecord | RoundsRecord;
+
+/**
+ * Whether a pi RPC event shows the first words of an answer: a `message_update` whose `assistantMessageEvent` is a non-empty text delta.
+ * pi's RPC `message_update` carries only `type`, `usage` and `assistantMessageEvent`, never the message itself.
+ */
+export function isFirstWords(event: { readonly [key: string]: unknown }): boolean {
+  const e = event.assistantMessageEvent as { type?: unknown; delta?: unknown } | undefined;
+  return event.type === 'message_update' && e?.type === 'text_delta' && typeof e.delta === 'string' && e.delta.length > 0;
+}
