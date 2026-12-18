@@ -29,6 +29,9 @@ import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { binaryName, extract, tarEntry } from '../src/binary.ts';
 
+/** `text` as a regular expression that matches exactly it: every character with a meaning in a pattern is escaped. */
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /** The primary key fingerprint of Anthropic's Claude Code release signing key. */
 export const FINGERPRINT = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE';
 
@@ -333,7 +336,7 @@ export function reviewOf(changelog: string | undefined, from: string, to: string
   const lines = bullets(text).filter((line) => !isOtherSurface(line) && !isFix(line));
   const changes = lines.filter(isChange);
   const terms = SENSITIVE_TERMS.filter(({ pattern, wire }) => (wire ? lines : changes).some((line) => pattern.test(line))).map(({ term }) => term);
-  const own = new RegExp(`^## ${to.replace(/\./g, '\\.')}\\s*$([^]*?)(?=^## |(?![^]))`, 'm').exec(text.replace(/\r\n?/g, '\n'));
+  const own = new RegExp(`^## ${escapeRegExp(to)}\\s*$([^]*?)(?=^## |(?![^]))`, 'm').exec(text.replace(/\r\n?/g, '\n'));
   if (!own) return { reason: 'missing', terms };
   if (bullets(own[1]!).length === 0) return { reason: 'unparsed', terms };
   return terms.length ? { reason: 'terms', terms } : undefined;

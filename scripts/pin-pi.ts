@@ -16,6 +16,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
+/** `text` as a regular expression that matches exactly it: every character with a meaning in a pattern is escaped. */
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 const ROOT = join(import.meta.dirname, '..');
 
 /** Where a run gets the latest version, and the tree it rewrites. */
@@ -43,7 +46,7 @@ const README_NEWEST = /(the newest pi it was tested with, )(\d+\.\d+\.\d+)(?!\d)
 const README_DEV = /(the dev pi its types come from, )(\d+\.\d+\.\d+)(?!\d)/;
 /** The pi devDependencies of package.json (4-space indent, an exact version): `"name": "X.Y.Z"` is only ever there; the peer ones are ranges. */
 const DEV_PACKAGES = ['@earendil-works/pi-ai', '@earendil-works/pi-coding-agent'] as const;
-const packageLine = (name: string) => new RegExp(`^( {4}"${name.replace(/[/-]/g, '\\$&')}": ")(\\d+\\.\\d+\\.\\d+)(",?)$`, 'm');
+const packageLine = (name: string) => new RegExp(`^( {4}"${escapeRegExp(name)}": ")(\\d+\\.\\d+\\.\\d+)(",?)$`, 'm');
 
 /** Whether release version `a` is newer than `b`. */
 export function newer(a: string, b: string): boolean {

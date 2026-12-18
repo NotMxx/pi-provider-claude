@@ -15,6 +15,7 @@ import { readClaudeSettings } from '../src/settings.ts';
 import { openTrace, traceFileName } from '../src/trace.ts';
 import { fakeClaudeSource, fakePackage, fakeWindowsSource } from './fixtures/tarball.ts';
 import { scratch as tempDir } from './fixtures/scratch.ts';
+import { escapeRegExp } from './fixtures/regexp.ts';
 
 // No control or invisible characters but new lines and tabs, at most 8000 characters.
 const UNSAFE = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩﻿]/;
@@ -159,7 +160,7 @@ test('status names the previous Claude Code that turns use until the pin is down
   writeFileSync(join(paths.binDir, '2.1.300', 'claude'), fakeClaudeSource('2.1.300'), { mode: 0o700 });
   const owner = fakeOwner();
   assert.equal(await runCommand('claude-status', '', owner, paths, { platform: NOT_MAC }), 0);
-  assert.match(owner.printed[0]!, new RegExp(`^Claude Code ${CLAUDE_CODE_VERSION.replace(/\./g, '\\.')}: not downloaded yet; turns use 2\\.1\\.300 until /claude-login downloads it\n`));
+  assert.match(owner.printed[0]!, new RegExp(`^Claude Code ${escapeRegExp(CLAUDE_CODE_VERSION)}: not downloaded yet; turns use 2\\.1\\.300 until /claude-login downloads it\n`));
 });
 
 test('login asks before downloading Claude Code with its size, and a no cancels it with nothing downloaded', async () => {
