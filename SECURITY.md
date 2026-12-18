@@ -2,7 +2,7 @@
 
 ## Report a vulnerability
 
-Use GitHub's private vulnerability reporting: open the [Security tab](https://github.com/NotMxx/pi-provider-claude/security) and choose "Report a vulnerability", or go straight to the [report form](https://github.com/NotMxx/pi-provider-claude/security/advisories/new). Do not open a public issue or pull request for a vulnerability.
+Use GitHub's private vulnerability reporting: open the [Security tab](https://github.com/smugtoast/pi-provider-claude/security) and choose "Report a vulnerability", or go straight to the [report form](https://github.com/smugtoast/pi-provider-claude/security/advisories/new). Do not open a public issue or pull request for a vulnerability.
 
 Include what you found, how to reproduce it, the version you ran (see [the bug form](.github/ISSUE_TEMPLATE/bug_report.yml) for what to list), and what an attacker could do. Never include your own credentials, the sign-in file or a full conversation.
 

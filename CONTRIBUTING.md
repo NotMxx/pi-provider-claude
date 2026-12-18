@@ -4,7 +4,7 @@ Thanks for helping. Bug reports, feature requests, documentation fixes and pull 
 
 ## Before you start
 
-- **A bug or an idea:** open an issue with the [issue forms](https://github.com/NotMxx/pi-provider-claude/issues/new/choose). Never paste credentials, the sign-in file or full conversations.
+- **A bug or an idea:** open an issue with the [issue forms](https://github.com/smugtoast/pi-provider-claude/issues/new/choose). Never paste credentials, the sign-in file or full conversations.
 - **A question:** read the [docs](docs/README.md) and [Troubleshooting](docs/troubleshooting.md) first. If they do not answer, open a feature request and start its title with "Question:".
 - **A security problem:** do not open an issue. Follow [SECURITY.md](SECURITY.md).
 - **A large change:** open an issue first, so you do not spend time on something that will not be merged.

@@ -30,7 +30,7 @@ function fakePi(without: string[] = []) {
 // Not a Gentle Shell subagent: idle compaction is off in one.
 delete process.env.GENTLE_PI_AGENTS_CHILD;
 
-const ISSUES = 'https://github.com/NotMxx/pi-provider-claude/issues';
+const ISSUES = 'https://github.com/smugtoast/pi-provider-claude/issues';
 
 test('a pi with every API the extension uses has nothing missing', () => {
   assert.deepEqual(missingPiApis(piAi, fakePi().pi), []);

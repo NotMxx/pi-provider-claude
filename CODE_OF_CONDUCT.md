@@ -6,6 +6,6 @@ In short: be respectful, assume good faith, accept criticism of the work and not
 
 ## Reporting
 
-To report behavior, contact the maintainer ([@NotMxx](https://github.com/NotMxx)) privately, through the contact on their GitHub profile if it lists one. If it lists none, open an issue that only asks for a private way to talk, with no details of what happened. This project has no separate conduct email.
+To report behavior, contact the maintainer ([@smugtoast](https://github.com/smugtoast)) privately, through the contact on their GitHub profile if it lists one. If it lists none, open an issue that only asks for a private way to talk, with no details of what happened. This project has no separate conduct email.
 
 The maintainer may remove comments, issues or pull requests that break the code, and may block people who keep breaking it.

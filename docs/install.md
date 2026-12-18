@@ -30,7 +30,7 @@ gentle-shell install npm:pi-provider-claude@next
 From git, a git URL or a local checkout:
 
 ```sh
-pi install git:github.com/NotMxx/pi-provider-claude
+pi install git:github.com/smugtoast/pi-provider-claude
 pi install ./pi-provider-claude
 ```
 
