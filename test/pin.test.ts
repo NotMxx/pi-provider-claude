@@ -223,15 +223,15 @@ test('renderBody keeps changelog text from closing issues: references inside the
   const hostile = [
     '## 2.1.347',
     '',
-    '- Closes #1, fixes #2 and Resolves NotMxx/pi-provider-claude#3',
-    '- fixed GH-4 (see https://github.com/NotMxx/pi-provider-claude/issues/5 and /pull/6)',
+    '- Closes #1, fixes #2 and Resolves smugtoast/pi-provider-claude#3',
+    '- fixed GH-4 (see https://github.com/smugtoast/pi-provider-claude/issues/5 and /pull/6)',
     '- issue 7# 8 and a plain #-less 9',
   ].join('\n');
   const body = renderBody({ from: '2.1.346', to: '2.1.347', pin: BODY_PIN, changelog: changelogBetween(hostile, '2.1.346', '2.1.347'), closes: [12, 13] });
   const inside = body.slice(body.indexOf('```text'), body.lastIndexOf('```'));
   // Nothing in the fence is a reference GitHub could resolve: every number follows an invisible word joiner.
   assert.equal(/#\d|GH-\d|(issues|pull)\/\d/i.test(inside), false, 'no reference left intact in the fence');
-  assert.ok(inside.includes('Closes #\u20601, fixes #\u20602 and Resolves NotMxx/pi-provider-claude#\u20603'));
+  assert.ok(inside.includes('Closes #\u20601, fixes #\u20602 and Resolves smugtoast/pi-provider-claude#\u20603'));
   assert.ok(inside.includes('GH-\u20604') && inside.includes('/issues/\u20605') && inside.includes('/pull/\u20606'));
   assert.ok(inside.includes('issue 7# 8 and a plain #-less 9'), 'text that is no reference is left as written');
   // The pin's own closing lines, outside the fence, are untouched.
@@ -307,14 +307,14 @@ async function pinRun(argv: (dir: string) => string[], options: { changelog?: st
 
 test('the command with --body-file and --close writes the pin and a body with the changelog and the Closes lines', { skip: GPG }, async () => {
   const before = read('src/env.ts');
-  const changelog = '# Changelog\n\n## 99.0.0\n\n- Fixed it, Closes #77 and NotMxx/pi-provider-claude#78\n\n## 2.0.0\n\n- Old\n';
+  const changelog = '# Changelog\n\n## 99.0.0\n\n- Fixed it, Closes #77 and smugtoast/pi-provider-claude#78\n\n## 2.0.0\n\n- Old\n';
   const { result, dir, version } = await pinRun((d) => ['latest', '--body-file', join(d, 'body.md'), '--close', '12,13'], { changelog });
   assert.deepEqual(result, { from: /CLAUDE_CODE_VERSION = '([^']*)'/.exec(before)![1], to: version, changed: true });
   assert.match(readFileSync(join(dir, 'src', 'env.ts'), 'utf8'), /CLAUDE_CODE_VERSION = '99\.0\.0'/);
   assert.equal(read('src/env.ts'), before, 'the repository\'s own files are not touched');
   const body = readFileSync(join(dir, 'body.md'), 'utf8');
   assert.match(body, /Pins Claude Code \S+ → 99\.0\.0/);
-  assert.ok(body.includes('Fixed it, Closes #\u206077 and NotMxx/pi-provider-claude#\u206078'), 'the changelog, with its references defused');
+  assert.ok(body.includes('Fixed it, Closes #\u206077 and smugtoast/pi-provider-claude#\u206078'), 'the changelog, with its references defused');
   assert.ok(!body.includes('Old'), 'only the entries newer than the pin');
   assert.ok(body.trimEnd().endsWith('\n\nCloses #12\nCloses #13'));
   assert.equal(body.match(/^Closes #\d+$/gm)?.length, 2, 'the only closing lines are the two asked for');

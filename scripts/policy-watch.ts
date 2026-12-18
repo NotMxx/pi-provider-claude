@@ -45,7 +45,7 @@ export const PAGES: Page[] = [
 
 const SOURCES: Sources = { dir: join(import.meta.dirname, '..', '.github', 'policy'), pages: PAGES };
 const USAGE = 'usage: node scripts/policy-watch.ts check|update';
-const AGENT = 'pi-provider-claude policy watch (+https://github.com/NotMxx/pi-provider-claude)';
+const AGENT = 'pi-provider-claude policy watch (+https://github.com/smugtoast/pi-provider-claude)';
 const BLOCK = /<\/?(?:p|div|section|article|main|h[1-6]|li|ul|ol|tr|td|th|table|blockquote|pre|br|hr|dt|dd)\b[^>]*>/gi;
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'" };
 

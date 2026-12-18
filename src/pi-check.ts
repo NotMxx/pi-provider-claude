@@ -10,7 +10,7 @@
 export const MIN_PI_VERSION = '1.2.0';
 
 /** Where to report a pi that is up to date and still lacks something. */
-const ISSUES_URL = 'https://github.com/NotMxx/pi-provider-claude/issues';
+const ISSUES_URL = 'https://github.com/smugtoast/pi-provider-claude/issues';
 
 /** The pi-ai values the extension calls (pi 1.2.0 gives extensions all of them; test/compat.test.ts checks the code uses no others). */
 export const PI_AI_VALUES = ['calculateCost', 'createAssistantMessageEventStream', 'createProvider', 'getCurrentSystemPrompt', 'getCurrentTools', 'parseStreamingJson', 'renderSystemMessageUpdate'] as const;

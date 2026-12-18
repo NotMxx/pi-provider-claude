@@ -48,11 +48,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/NotMxx/pi-provider-claude.git"
+    "url": "git+https://github.com/smugtoast/pi-provider-claude.git"
   },
-  "homepage": "https://github.com/NotMxx/pi-provider-claude#readme",
+  "homepage": "https://github.com/smugtoast/pi-provider-claude#readme",
   "bugs": {
-    "url": "https://github.com/NotMxx/pi-provider-claude/issues"
+    "url": "https://github.com/smugtoast/pi-provider-claude/issues"
   },
   "publishConfig": {
     "access": "public"

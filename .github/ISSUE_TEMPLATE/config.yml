@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
-    url: https://github.com/NotMxx/pi-provider-claude/security/advisories/new
+    url: https://github.com/smugtoast/pi-provider-claude/security/advisories/new
     about: Report it privately here. Do not open a public issue for a vulnerability.
   - name: Questions and help
-    url: https://github.com/NotMxx/pi-provider-claude/blob/main/docs/troubleshooting.md
+    url: https://github.com/smugtoast/pi-provider-claude/blob/main/docs/troubleshooting.md
     about: Read Troubleshooting first. If it does not answer, open a feature request and start its title with "Question:".

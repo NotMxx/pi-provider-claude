@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Questions go here too: start the title with "Question:" and describe what you tried. Read the [documentation](https://github.com/NotMxx/pi-provider-claude/tree/main/docs) first.
+        Questions go here too: start the title with "Question:" and describe what you tried. Read the [documentation](https://github.com/smugtoast/pi-provider-claude/tree/main/docs) first.
 
         Never paste credentials, the sign-in file or a full conversation.
   - type: textarea

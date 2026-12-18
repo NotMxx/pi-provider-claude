@@ -19,7 +19,7 @@ const PIN = '.github/gentle-shell-version.json';
 const CI = '.github/workflows/ci.yml';
 const UPDATE = '.github/workflows/gentle-shell-update.yml';
 const current = (JSON.parse(read(PIN)) as { 'gentle-pi': string })['gentle-pi'];
-const RUN = 'https://github.com/NotMxx/pi-provider-claude/actions/runs/42';
+const RUN = 'https://github.com/smugtoast/pi-provider-claude/actions/runs/42';
 
 interface Served { dist?: { status?: number; body?: string }; issues?: Record<number, { status?: number; body?: unknown }> }
 

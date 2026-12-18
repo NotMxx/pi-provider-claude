@@ -71,7 +71,7 @@ export const OURS: Project = {
   id: 'ours',
   name: 'pi-provider-claude',
   source: { kind: 'local' },
-  homepage: 'https://github.com/NotMxx/pi-provider-claude',
+  homepage: 'https://github.com/smugtoast/pi-provider-claude',
   variants: [false, true].map((on): Variant => ({
     id: on ? 'context-on' : 'context-off',
     setting: `claudeCodeContext ${on ? 'on' : 'off'}${on ? '' : ' (default)'}`,
