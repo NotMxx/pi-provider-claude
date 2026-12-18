@@ -104,3 +104,16 @@ test('no tool round is a problem: the first request not answered with tool calls
   assert.match(checkScenario([a!, conv('first', [text('p1'), { role: 'assistant', content: [] }, text('not a result')]), c!, d!])!, /second request does not carry a tool_result/);
   assert.match(checkScenario([a!, conv('first', [text('p1'), toolResults('a'), text('after')]), c!, d!])!, /second request does not carry a tool_result/, 'the result is in the last user message, not earlier');
 });
+
+test('checkScenario can be asked for fewer turns than the whole conversation: the first prompt with its tool round and the follow-up', () => {
+  const asked = (turn: string, toolCalled: boolean, body: any) => ({ turn, toolCalled, body: { tools: tools('read'), max_tokens: 4096, ...body } });
+  const sample = [
+    asked('first', true, { messages: [text(prompts('short')[0])] }),
+    asked('first', false, { messages: [toolResults('t1')] }),
+    asked('follow-up', false, { messages: [toolResults('t1'), text('more')] }),
+  ];
+  assert.equal(checkScenario(sample, ['first', 'first', 'follow-up']), undefined);
+  assert.equal(checkScenario(sample), 'expected 4 conversation requests, saw 3 (first, first, follow-up)', 'the whole conversation is still the default');
+  assert.equal(checkScenario(sample, ['first', 'first']), 'expected 2 conversation requests, saw 3 (first, first, follow-up)');
+  assert.match(checkScenario(sample, ['first', 'follow-up', 'first'])!, /expected the conversation requests in the order first, follow-up, first, saw first, first, follow-up/);
+});

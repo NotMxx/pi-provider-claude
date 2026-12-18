@@ -102,49 +102,6 @@ export const BRIDGE: Project = {
   })),
 };
 
-export const SUBSCRIPTION: Project = {
-  id: 'pi-claude-subscription',
-  name: 'pi-claude-subscription',
-  source: { kind: 'npm', name: 'pi-claude-subscription', version: '0.2.4' },
-  homepage: 'https://github.com/JanWosnitza/pi-claude-subscription',
-  variants: ['claude', 'pi'].map((mode): Variant => ({
-    id: mode === 'claude' ? 'default' : 'prompt-pi',
-    setting: mode === 'claude' ? 'promptMode "claude" (default)' : 'promptMode "pi"',
-    isDefault: mode === 'claude',
-    context: 'other',
-    prepare({ extension, claude }) {
-      return { args: load(extension, 'claude-sdk/claude-sonnet-5-5'), env: { PI_CLAUDE_SDK_CLAUDE_PATH: claude, ...(mode === 'pi' ? { PI_CLAUDE_SDK_PROMPT: 'pi' } : {}) } };
-    },
-  })),
-};
-
-/** The wording the project asks every user to write for themselves (its README, "Read this part"): this is ours, neutral and short. */
-const DOPPEL_REPLACEMENTS = {
-  identity: 'You are a coding assistant working in a terminal. Help the user inspect files, run commands and change code.',
-  toolNameNote: 'Tool names reach you with an mcp__ prefix; the part after the last double underscore is the tool\'s own name.',
-  documentation: {
-    heading: 'Documentation for this assistant (read it only when asked about its own extensions, themes or skills):',
-    instructions: ['- Resolve relative doc paths against the locations above.', '- Read a file in full before changing anything.'],
-  },
-};
-
-export const DOPPEL: Project = {
-  id: 'pi-doppelclaude',
-  name: 'pi-doppelclaude',
-  source: { kind: 'npm', name: 'pi-doppelclaude', version: '0.15.2' },
-  homepage: 'https://github.com/thurstonsand/pi-doppelclaude',
-  variants: ['pi', 'append'].map((mode): Variant => ({
-    id: mode === 'pi' ? 'default' : 'append',
-    setting: mode === 'pi' ? 'systemPromptMode "pi" (default)' : 'systemPromptMode "append"',
-    isDefault: mode === 'pi',
-    context: mode === 'pi' ? 'off' : 'on',
-    prepare({ dirs, extension, claude }) {
-      writeJson(join(dirs.agent, 'settings.json'), { doppelclaude: { provider: { systemPromptMode: mode, systemPromptReplacements: DOPPEL_REPLACEMENTS, pathToClaudeCodeExecutable: claude } } });
-      return { args: load(extension, 'doppelclaude/claude-sonnet-5-5'), env: {} };
-    },
-  })),
-};
-
 export const PI_CLAUDE_CODE: Project = {
   id: 'pi-claude-code',
   name: 'earendil-works/pi-claude-code',
@@ -161,4 +118,4 @@ export const PI_CLAUDE_CODE: Project = {
   },
 };
 
-export const PROJECTS: Project[] = [OURS, BRIDGE, SUBSCRIPTION, DOPPEL, PI_CLAUDE_CODE];
+export const PROJECTS: Project[] = [OURS, BRIDGE, PI_CLAUDE_CODE];

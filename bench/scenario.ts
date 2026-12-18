@@ -87,13 +87,14 @@ export const EXPECTED_TURNS = ['first', 'first', 'follow-up', 'resumed'] as cons
 /**
  * Whether a run really played the scenario, from what the scripted API captured (the turn, the request and whether it answered with
  * tool calls): the conversation requests are the expected ones, in order, and the first was answered with tool calls that the second
- * answers with a tool_result. Returns why not, or nothing. Auxiliary requests (titles, quota checks) are not counted.
+ * answers with a tool_result. `expected` is the turn of each conversation request, in order (the whole conversation by default; the first two prompts for
+ * the email and quit scenarios). Returns why not, or nothing. Auxiliary requests (titles, quota checks) are not counted.
  */
-export function checkScenario(captured: Array<{ turn: string; body: any; toolCalled: boolean }>): string | undefined {
+export function checkScenario(captured: Array<{ turn: string; body: any; toolCalled: boolean }>, expected: readonly string[] = EXPECTED_TURNS): string | undefined {
   const conversation = captured.filter((c) => isConversation(c.body));
   const turns = conversation.map((c) => c.turn);
-  if (conversation.length !== EXPECTED_TURNS.length) return `expected ${EXPECTED_TURNS.length} conversation requests, saw ${conversation.length}${turns.length ? ` (${turns.join(', ')})` : ''}`;
-  if (turns.some((turn, i) => turn !== EXPECTED_TURNS[i])) return `expected the conversation requests in the order ${EXPECTED_TURNS.join(', ')}, saw ${turns.join(', ')}`;
+  if (conversation.length !== expected.length) return `expected ${expected.length} conversation requests, saw ${conversation.length}${turns.length ? ` (${turns.join(', ')})` : ''}`;
+  if (turns.some((turn, i) => turn !== expected[i])) return `expected the conversation requests in the order ${expected.join(', ')}, saw ${turns.join(', ')}`;
   if (!conversation[0]!.toolCalled) return 'no tool round: the first request was not answered with tool calls';
   if (!hasToolResult(conversation[1]!.body)) return 'no tool round: the second request does not carry a tool_result';
   return undefined;

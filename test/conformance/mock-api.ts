@@ -26,9 +26,13 @@ export interface Usage {
   cache_creation_input_tokens: number;
 }
 
-/** What one request is answered with: a streamed message, or an HTTP error with a JSON body. */
+/**
+ * What one request is answered with: a streamed message, or an HTTP error with a JSON body. With `hold`, the message is streamed up to its
+ * last block and then left open (no `message_delta`, no `message_stop`) until the client closes the request: a turn that is in the middle of
+ * an answer, for a test that aborts it.
+ */
 export type Reply =
-  | { blocks: Block[]; stop?: string; usage?: Partial<Usage>; headers?: Record<string, string> }
+  | { blocks: Block[]; stop?: string; usage?: Partial<Usage>; headers?: Record<string, string>; hold?: boolean }
   | { status: number; error: { type: string; message: string }; headers?: Record<string, string> };
 
 export interface MockApi {
@@ -106,6 +110,7 @@ export async function startMockApi(): Promise<MockApi> {
         }
         send('content_block_stop', { index });
       });
+      if (reply.hold) return;
       const stop = reply.stop ?? (reply.blocks.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn');
       send('message_delta', { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: usage.output_tokens } });
       send('message_stop', {});
