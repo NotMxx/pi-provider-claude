@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import { NOT_MAC, scriptTest as test } from './fixtures/platform.ts';
 import { test as nodeTest } from 'node:test';
 import { binaryPath, DownloadDeclined, ensureBinary, experimentalNote } from '../src/binary.ts';
+import { installSource } from '../src/channel.ts';
 import { COMMANDS, printable, runCommand, SIGN_IN_AGAIN } from '../src/command.ts';
 import { CLAUDE_CODE_VERSION, dataPaths, type DataPaths } from '../src/env.ts';
 import { loggedOutSince } from '../src/provider/context.ts';
@@ -161,6 +162,15 @@ test('status names the previous Claude Code that turns use until the pin is down
   const owner = fakeOwner();
   assert.equal(await runCommand('claude-status', '', owner, paths, { platform: NOT_MAC }), 0);
   assert.match(owner.printed[0]!, new RegExp(`^Claude Code ${escapeRegExp(CLAUDE_CODE_VERSION)}: not downloaded yet; turns use 2\\.1\\.300 until /claude-login downloads it\n`));
+});
+
+test('status shows where the plugin was installed from, before the data folder', async () => {
+  const root = join(tempDir('ppc-command-'), 'node_modules', 'pi-provider-claude');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'pi-provider-claude', version: '9.8.7-rc.6' }));
+  const owner = fakeOwner();
+  assert.equal(await runCommand('claude-status', '', owner, scratch(), { platform: NOT_MAC, packageRoot: root }), 0);
+  assert.match(owner.printed[0]!, /\nPlugin: pi-provider-claude 9\.8\.7-rc\.6 from npm \(releases\)\nData: /);
 });
 
 test('login asks before downloading Claude Code with its size, and a no cancels it with nothing downloaded', async () => {
@@ -334,8 +344,8 @@ test('status shows the version, the sign-in, the settings (defaults: context off
     "Context window: 400K (pi compacts the conversation near 400K tokens, Claude Code's default)\nTrace: off (nothing is recorded)\nIdle compaction: " + "200K (default: after about 50 minutes idle, a conversation over 200K tokens is summarized before its prompt cache expires)\n" +
     "API-equivalent cost: off (default: a turn shows no cost, as your subscription is billed by plan, not per token)";
   assert.deepEqual(owner.printed, [
-    `Claude Code ${CLAUDE_CODE_VERSION}: not downloaded yet\nSigned in: no\n${settings}\nData: ${paths.data}`,
-    `Claude Code ${CLAUDE_CODE_VERSION}: downloaded\nSigned in: yes\n${settings}\nData: ${paths.data}`,
+    `Claude Code ${CLAUDE_CODE_VERSION}: not downloaded yet\nSigned in: no\n${settings}\nPlugin: ${installSource()}\nData: ${paths.data}`,
+    `Claude Code ${CLAUDE_CODE_VERSION}: downloaded\nSigned in: yes\n${settings}\nPlugin: ${installSource()}\nData: ${paths.data}`,
   ]);
   assert.equal(fake.spawned.length, 0);
 });
@@ -683,7 +693,7 @@ test('a usage reading that fails leaves the rest of the status as it was', async
 });
 
 test('the /claude-status help names the plan usage', () => {
-  assert.equal(COMMANDS['claude-status'].text, 'Show Claude Code\'s version, whether you are signed in, the plan usage and the settings');
+  assert.equal(COMMANDS['claude-status'].text, 'Show Claude Code\'s version, whether you are signed in, the plan usage, the settings and where this plugin was installed from');
 });
 
 // ---- macOS and Windows (experimental) ----

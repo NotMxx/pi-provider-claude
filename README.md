@@ -28,6 +28,13 @@ Run the one command for your shell:
 
 `@next` is the npm tag of the release candidates.
 
+The two columns are two channels:
+
+- **npm: releases.** Each published version is fixed and checked before release. A new one (the next rc, then 1.0.x) arrives with `pi update --extensions`.
+- **git: main.** You get every change merged into `main` as soon as `pi update --extensions` runs, including the frequent new Claude Code pins. Each change passed the required CI checks, but has not been through a release yet.
+
+`/claude-status` names the channel you run, for example `Plugin: pi-provider-claude 1.0.0-rc.1 from npm (releases)` or `from git: main @ 0123456`.
+
 Install it as a package in Gentle Shell, not with `-e`, so subagents load it too.
 
 ## First use
