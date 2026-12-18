@@ -163,7 +163,7 @@ test("the binary runs with all of Claude Code's own features off, pi's prompt re
     assert.equal(spawned.env.CLAUDE_CODE_DISABLE_FAST_MODE, '1', 'fast mode, which bills at a higher rate, is off');
     assert.equal(spawned.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '9000');
     assert.deepEqual(env.log().find((l) => l.kind === 'mcp-list').tools,
-      tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters })));
+      tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters, _meta: { 'anthropic/maxResultSizeChars': 500000 } })));
     // The process reports its folder by its real path (the system's temp folder may be a link, as on macOS).
     assert.ok(spawned.cwd.startsWith(realpathSync(env.paths.workDir) + sep), 'a working folder of its own');
     assert.deepEqual(readdirSync(spawned.cwd), [], 'an empty working folder');

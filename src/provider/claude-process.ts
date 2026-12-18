@@ -50,6 +50,10 @@ export interface ClaudeLaunch {
 
 export const SERVER = 'pi';
 
+/** The tool setting that raises Claude Code's 50,000-character limit on one result (documented: MCP output limits, at most 500,000). */
+export const MAX_RESULT_SIZE = 'anthropic/maxResultSizeChars';
+export const MAX_RESULT_CHARS = 500_000;
+
 /** A process's mark in its pi's run folder: `<session id>.record`. */
 export const RECORD = '.record';
 
@@ -295,7 +299,7 @@ export class ClaudeProcess {
         protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: { listChanged: true } }, serverInfo: { name: SERVER, version: '1' },
       } } });
     } else if (m.method === 'tools/list') {
-      respond({ mcp_response: { jsonrpc: '2.0', id: m.id, result: { tools: this.tools } } });
+      respond({ mcp_response: { jsonrpc: '2.0', id: m.id, result: { tools: this.tools.map((tool) => ({ ...tool, _meta: { [MAX_RESULT_SIZE]: MAX_RESULT_CHARS } })) } } });
     } else if (m.method === 'tools/call') {
       const toolUseId = m.params?._meta?.[TOOL_USE_ID];
       this.calls.push({
