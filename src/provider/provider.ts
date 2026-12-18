@@ -535,11 +535,12 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           const made: Pooled = Object.assign(new ClaudeProcess({
             ...base, ...extra,
             // The transcript is kept for the next process of a conversation; a one-shot call's conversation is its own.
-            onRecord: tools.length ? (text, folder) => {
+            onRecord: tools.length ? async (text, folder) => {
               // Not after a /claude-logout: it removed what is kept, and this process (still running, or still exiting) would write it again.
               if (latest.get(conversationKey) === made.sessionId && !loggedOutSince(paths.data, born)) {
-                keepTranscript(paths.transcriptDir, conversationKey,
-                  { session: made.sessionId, folder, model: made.model, thinking: Boolean(made.effort), context: config.claudeCodeContext, marks: made.marks }, text);
+                await keepTranscript(paths.transcriptDir, conversationKey,
+                  { session: made.sessionId, folder, model: made.model, thinking: Boolean(made.effort), context: config.claudeCodeContext, marks: made.marks }, text,
+                  () => !loggedOutSince(paths.data, born));
               }
             } : undefined,
           }), {
@@ -560,7 +561,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
           const found = inspectTranscript(paths.transcriptDir, conversationKey, model.id, Boolean(effort), current.claudeCodeContext, fps);
           const input = 'miss' in found ? undefined : liveInput(conversation.slice(found.mark.messages), found.mark.calls);
           // Put back where Claude Code finds it; one that cannot be (gone, or not writable) is the same as one Claude Code refuses.
-          const restoreFailed = 'miss' in found || !input ? undefined : restoreTranscript(paths.transcriptDir, conversationKey, paths.configDir, found.saved);
+          const restoreFailed = 'miss' in found || !input ? undefined : await restoreTranscript(paths.transcriptDir, conversationKey, paths.configDir, found.saved);
           if ('miss' in found) nativeMiss = found.miss;
           else if (!input) nativeMiss = 'history-mismatch';
           else if (restoreFailed) nativeMiss = restoreFailed;
@@ -747,7 +748,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       if (session !== undefined && p.session === session && !oneShot && !p.oneShot && p.configKey === configKey && !p.awaiting.length) retire(p, 'session-sibling');
     };
     for (const p of pool) {
-      if (!p.alive) { skip(p, 'not-alive'); pool.delete(p); continue; }
+      // One that ended by itself may not have exited yet (it is still keeping its transcript): a process of this conversation waits for that.
+      if (!p.alive) { skip(p, 'not-alive'); pool.delete(p); leave(p); continue; }
       // Started before a /claude-logout: it still holds the old login and answers on its account (for as long as it lives).
       // A turn that is streaming finishes; it is retired here, and the new process goes through the sign-in check.
       if (!p.busy && loggedOutSince(paths.data, p.born)) { skip(p, 'logged-out'); retire(p, 'logged-out'); continue; }

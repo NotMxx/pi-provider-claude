@@ -23,6 +23,13 @@ export const NOT_MAC: string = process.platform === 'darwin' ? 'linux' : process
 export const POSIX_ONLY: string | false = process.platform === 'win32' ? 'POSIX file modes, links and permissions do not exist on Windows' : false;
 
 /**
+ * Why a test that renames a file over one another handle has open is skipped on Windows, or false elsewhere: Windows refuses
+ * the rename (EPERM) while the old file is open, as it did for the synchronous write before, so a reader that polls the file
+ * while it is replaced can only be tested where a rename replaces an open file.
+ */
+export const REPLACE_OPEN_FILE: string | false = process.platform === 'win32' ? 'Windows will not replace a file that another handle has open' : false;
+
+/**
  * `node:test`'s `test`, skipped on Windows because the test needs the stand-in Claude Code to start (see `SCRIPT_FAKES`). The
  * same call forms as `test(name, fn)` and `test(name, options, fn)`.
  */

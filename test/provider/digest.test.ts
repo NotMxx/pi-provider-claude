@@ -76,7 +76,7 @@ test('a mark made with the rolling digest is the mark made without it, system me
   assert.equal(rolling.system([]), whole([]));
 });
 
-test('inspecting a transcript picks the same mark as hashing each candidate prefix: the newest whose prefix matches and that leaves something after it', () => {
+test('inspecting a transcript picks the same mark as hashing each candidate prefix: the newest whose prefix matches and that leaves something after it', async () => {
   const rnd = random(7);
   const history = Array.from({ length: 40 }, () => element(rnd) + rnd());
   for (let round = 0; round < 60; round++) {
@@ -94,7 +94,7 @@ test('inspecting a transcript picks the same mark as hashing each candidate pref
     roots.push(root);
     const dir = join(root, 'context');
     const saved = { session: '11111111-2222-4333-8444-555555555555', folder: '-work', model: 'm', thinking: false, context: false, marks };
-    keepTranscript(dir, 'k', saved, marks.map((m) => m.uuid).join('\n'));
+    await keepTranscript(dir, 'k', saved, marks.map((m) => m.uuid).join('\n'));
     const found = inspectTranscript(dir, 'k', 'm', false, false, asked);
     if (expected) { assert.ok('mark' in found, `round ${round}`); assert.deepEqual(found.mark, expected, `round ${round}`); }
     else assert.deepEqual(found, { miss: 'history-mismatch' }, `round ${round}`);

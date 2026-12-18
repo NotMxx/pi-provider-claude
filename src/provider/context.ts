@@ -8,6 +8,7 @@
 // conversation they follow, until the prompt cache they serve has expired.
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SessionContext } from './history.ts';
 import { TEMP } from './claude-process.ts';
@@ -88,6 +89,39 @@ export function writePrivate(file: string, data: string | Buffer, temp = `${file
     renameSync(temp, file);
   } catch (error) {
     rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+/** The most characters of a string that are turned into bytes at one time: encoding a few megabytes at once holds the loop for tens of milliseconds. */
+export const WRITE_SLICE = 256 * 1024;
+
+/** Writes `data` to `file` (a new file, 0600) the way `writeFileSync(file, data, { mode: 0o600 })` does, the bytes of a long string made a slice at a time. */
+async function writeNew(file: string, data: string | Buffer): Promise<void> {
+  if (typeof data !== 'string' || data.length <= WRITE_SLICE) return writeFile(file, data, { mode: 0o600 });
+  const handle = await open(file, 'w', 0o600);
+  try {
+    for (let from = 0; from < data.length;) {
+      let to = Math.min(from + WRITE_SLICE, data.length);
+      // Never between the two halves of a character outside the BMP: the bytes are those of the whole string.
+      const last = data.charCodeAt(to - 1);
+      if (to < data.length && last >= 0xd800 && last <= 0xdbff) to++;
+      await handle.writeFile(Buffer.from(data.slice(from, to)));
+      from = to;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/** `writePrivate` without holding up the event loop: the same file, the same rights, the same order of steps, the same cleanup on failure. */
+export async function writePrivateAsync(file: string, data: string | Buffer, temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`): Promise<void> {
+  try {
+    await writeNew(temp, data);
+    await chmod(temp, 0o600);
+    await rename(temp, file);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => {});
     throw error;
   }
 }
@@ -260,20 +294,49 @@ export function keptSystem(mark: Mark, keys: string[]): { spawn: number; told: n
   return { spawn: s.spawn!, told: s.told! };
 }
 
+/** The keeps of each transcript that are not done: one at a time per conversation, in the order asked for (see `keepTranscript`). */
+const keeping = new Map<string, Promise<void>>();
+
 /**
  * Keeps the transcript `text` of the process `saved.session` for `key`, with the marks whose entry it holds (one Claude
  * Code had not written yet when the process ended is left out). Nothing is kept for a process with no mark of its own, so
  * the transcript of an earlier process stays.
+ *
+ * It is done without holding up the event loop (a long conversation's record is megabytes): the files are the same, written
+ * the same way, and the promise settles when they are. Keeps for one conversation in one process go one at a time, so the
+ * transcript and the index that are left are always those of one call, the last one asked for.
  */
-export function keepTranscript(dir: string, key: string, saved: SavedTranscript, text: string) {
-  const marks = saved.marks.filter((m) => text.includes(m.uuid));
-  if (!marks.length) return;
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+export function keepTranscript(dir: string, key: string, saved: SavedTranscript, text: string, wanted: () => boolean = () => true): Promise<void> {
   const base = baseOf(dir, key);
-  // The transcript first: an index that names a transcript is never written before it, and one the transcript lost an entry of is refused.
-  writePrivate(`${base}.jsonl`, text);
-  writePrivate(`${base}.json`, JSON.stringify({ ...saved, marks }));
+  const run = (keeping.get(base) ?? Promise.resolve()).then(async () => {
+    const marks = await marksIn(text, saved.marks);
+    // `wanted` is asked again now and once the files are written (a /claude-logout may come while this waits or writes): a keep
+    // it overtook writes nothing, or removes what it wrote, so no conversation is left on disk after the logout removed it.
+    if (!marks.length || !wanted()) return;
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+    // The transcript first: an index that names a transcript is never written before it, and one the transcript lost an entry of is refused.
+    await writePrivateAsync(`${base}.jsonl`, text);
+    await writePrivateAsync(`${base}.json`, JSON.stringify({ ...saved, marks }));
+    if (!wanted()) await Promise.all([rm(`${base}.jsonl`, { force: true }), rm(`${base}.json`, { force: true })]);
+  });
+  const tail = run.catch(() => {}).then(() => { if (keeping.get(base) === tail) keeping.delete(base); });
+  keeping.set(base, tail);
+  return run;
+}
+
+/** The marks of `marks` whose entry `text` holds, looking in slices of a few milliseconds: a search of a long record is not one stall. */
+async function marksIn(text: string, marks: Mark[]): Promise<Mark[]> {
+  const found: Mark[] = [];
+  let sliceStart = performance.now();
+  for (const mark of marks) {
+    if (text.includes(mark.uuid)) found.push(mark);
+    if (performance.now() - sliceStart > 4) {
+      await new Promise((resolve) => setImmediate(resolve));
+      sliceStart = performance.now();
+    }
+  }
+  return found;
 }
 
 /**
@@ -313,19 +376,19 @@ export function inspectTranscript(dir: string, key: string, _model: string, thin
  * config). It never throws: the reason it could not is returned (`none-saved`: the transcript is gone; `refused`: it could
  * not be written there), and the turn goes on rebuilt.
  */
-export function restoreTranscript(dir: string, key: string, configDir: string, saved: Pick<SavedTranscript, 'session' | 'folder'>): NativeMiss | undefined {
+export async function restoreTranscript(dir: string, key: string, configDir: string, saved: Pick<SavedTranscript, 'session' | 'folder'>): Promise<NativeMiss | undefined> {
   let text: Buffer;
   try {
-    text = readFileSync(`${baseOf(dir, key)}.jsonl`);
+    text = await readFile(`${baseOf(dir, key)}.jsonl`);
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'none-saved' : 'refused';
   }
   try {
     const folder = join(configDir, 'projects', saved.folder);
-    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    await mkdir(folder, { recursive: true, mode: 0o700 });
     // The temporary file has a name `removeRecords` knows, so a pi that dies between the write and the rename leaves nothing behind.
     const file = join(folder, `${saved.session}.jsonl`);
-    writePrivate(file, text, `${file}${TEMP}`);
+    await writePrivateAsync(file, text, `${file}${TEMP}`);
     return undefined;
   } catch {
     return 'refused';
