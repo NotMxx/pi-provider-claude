@@ -61,7 +61,7 @@ import { isAlive } from '../process-tree.ts';
 import { openTrace, type Trace, type TraceFn } from '../trace.ts';
 import { ClaudeProcess, RECORD, removeRecords, removeStaleRecords, type McpTool, type ToolResult } from './claude-process.ts';
 import {
-  inspectContext, inspectTranscript, keepContext, keepTranscript, keptSystem, loggedOutSince, markOf, notesOf, pruneContext, pruneTranscripts, restoreTranscript, touchContext,
+  inspectContext, inspectTranscript, keepContext, keepTranscript, keptSystem, loggedOutSince, markOf, notesOf, pruneContext, pruneTranscripts, restoreTranscript, RollingDigest, touchContext,
   type Mark, type NativeMiss, type SystemMiss,
 } from './context.ts';
 import {
@@ -219,6 +219,8 @@ type Pooled = ClaudeProcess & {
   contextKey?: string; capture?: string[];
   /** Where pi's conversation stood after each of its answers and the answer's last transcript entry, for the next process to resume from. */
   marks: Mark[];
+  /** The digest of what it has seen, kept so each answer's mark feeds only what is new. */
+  rolling: RollingDigest;
   /** Why the provider ended it, for the trace; none: it exited on its own. */
   endCause?: string;
   /** When it was started: a `/claude-logout` after that keeps what it holds of the conversation out of the saved files. */
@@ -530,7 +532,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
               }
             } : undefined,
           }), {
-            configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: held.keys, spawned: held.spawned, reminded: held.reminded, marks: [] as Mark[],
+            configKey, config, session: opts.sessionId, oneShot: tools.length === 0, system: held.keys, spawned: held.spawned, reminded: held.reminded, marks: [] as Mark[], rolling: new RollingDigest(),
             contextKey: tools.length ? conversationKey : undefined, capture, born,
           });
           return made;
@@ -668,7 +670,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       // Where this answer is in Claude Code's transcript (its last entry), for the next process to resume from.
       if (proc.contextKey !== undefined && reported.entry) {
         proc.entry = reported.entry;
-        proc.marks.push(markOf(proc.seen, reported.entry, output.content.flatMap((c) => c.type === 'toolCall' ? [toolId(c.id)] : []), proc.spawned, proc.system));
+        proc.marks.push(markOf(proc.seen, reported.entry, output.content.flatMap((c) => c.type === 'toolCall' ? [toolId(c.id)] : []), proc.spawned, proc.system, proc.rolling));
       }
       if (proc.contextKey !== undefined) {
         if (proc.capture) { if (!loggedOutSince(paths.data, proc.born)) keepContext(paths.contextDir, proc.contextKey, proc.model, proc.config.claudeCodeContext, proc.capture, notesOf(proc.transcript())); }

@@ -1,0 +1,264 @@
+{
+ "system": [
+  {
+   "role": "system",
+   "content": "You are a coding assistant. Be brief. \"quoted\" \\ back",
+   "timestamp": 1700000000000
+  },
+  {
+   "role": "system",
+   "content": [
+    {
+     "type": "text",
+     "text": "Second ß prompt"
+    }
+   ],
+   "sections": {
+    "2": "two",
+    "10": "ten",
+    "zeta": "z",
+    "alpha": "a"
+   },
+   "timestamp": 1700000000000
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "List the files in ./src, then read \"ß.ts\" and Å.ts 😀",
+   "timestamp": 1700000000000
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "thinking",
+     "thinking": "Let me look.",
+     "thinkingSignature": "sig"
+    },
+    {
+     "type": "text",
+     "text": "Listing."
+    },
+    {
+     "type": "toolCall",
+     "id": "toolu_01/a",
+     "name": "bash",
+     "arguments": {
+      "2": "y",
+      "10": "x",
+      "zed": 1,
+      "command": "ls src",
+      "alpha": [
+       3,
+       2,
+       {
+        "b": null,
+        "a": true
+       }
+      ],
+      "é": 1.5e+21,
+      "": 0
+     }
+    }
+   ],
+   "timestamp": 1700000000001
+  },
+  {
+   "role": "toolResult",
+   "toolCallId": "toolu_01/a",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "a.ts\nb.ts\n\ud83d lone"
+    }
+   ],
+   "isError": false,
+   "timestamp": 1700000000002
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "toolu_02",
+     "name": "read",
+     "arguments": {
+      "path": "src/ß.ts",
+      "limit": 100
+     }
+    }
+   ],
+   "timestamp": 1700000000003
+  },
+  {
+   "role": "toolResult",
+   "toolCallId": "toolu_02",
+   "toolName": "read",
+   "content": [
+    {
+     "type": "text",
+     "text": "export const ß = 1;"
+    },
+    {
+     "type": "image",
+     "data": "AAAA",
+     "mimeType": "image/png"
+    }
+   ],
+   "isError": true,
+   "timestamp": 1700000000004
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Both read; ß is exported."
+    }
+   ],
+   "timestamp": 1700000000005
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Now edit it."
+    }
+   ],
+   "timestamp": 1700000000006
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "toolu_03",
+     "name": "edit",
+     "arguments": {
+      "path": "src/ß.ts",
+      "edits": [
+       {
+        "oldText": "1",
+        "newText": "2"
+       }
+      ]
+     }
+    }
+   ],
+   "timestamp": 1700000000007
+  },
+  {
+   "role": "toolResult",
+   "toolCallId": "toolu_03",
+   "toolName": "edit",
+   "content": [
+    {
+     "type": "text",
+     "text": "ok"
+    }
+   ],
+   "isError": false,
+   "timestamp": 1700000000008
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Done."
+    }
+   ],
+   "timestamp": 1700000000009
+  },
+  {
+   "role": "user",
+   "content": "Thanks",
+   "timestamp": 1700000000010
+  }
+ ],
+ "keys": [
+  "[\"s\",\"You are a coding assistant. Be brief. \\\"quoted\\\" \\\\ back\",{}]",
+  "[\"s\",[{\"text\":\"Second ß prompt\",\"type\":\"text\"}],{\"2\":\"two\",\"10\":\"ten\",\"alpha\":\"a\",\"zeta\":\"z\"}]"
+ ],
+ "fingerprints": [
+  "[\"s\",\"You are a coding assistant. Be brief. \\\"quoted\\\" \\\\ back\"]",
+  "[\"s\",[{\"text\":\"Second ß prompt\",\"type\":\"text\"}]]",
+  "[\"u\",\"List the files in ./src, then read \\\"ß.ts\\\" and Å.ts 😀\"]",
+  "[\"a\",\"\",[[\"k\",\"Let me look.\"],[\"t\",\"Listing.\"],[\"c\",\"toolu_01/a\",\"bash\",{\"2\":\"y\",\"10\":\"x\",\"\":0,\"alpha\":[3,2,{\"a\":true,\"b\":null}],\"command\":\"ls src\",\"é\":1.5e+21,\"zed\":1}]]]",
+  "[\"r\",\"toolu_01/a\",[{\"text\":\"a.ts\\nb.ts\\n\\ud83d lone\",\"type\":\"text\"}],false]",
+  "[\"a\",\"\",[[\"c\",\"toolu_02\",\"read\",{\"limit\":100,\"path\":\"src/ß.ts\"}]]]",
+  "[\"r\",\"toolu_02\",[{\"text\":\"export const ß = 1;\",\"type\":\"text\"},{\"data\":\"AAAA\",\"mimeType\":\"image/png\",\"type\":\"image\"}],true]",
+  "[\"a\",\"\",[[\"t\",\"Both read; ß is exported.\"]]]",
+  "[\"u\",[{\"text\":\"Now edit it.\",\"type\":\"text\"}]]",
+  "[\"a\",\"\",[[\"c\",\"toolu_03\",\"edit\",{\"edits\":[{\"newText\":\"2\",\"oldText\":\"1\"}],\"path\":\"src/ß.ts\"}]]]",
+  "[\"r\",\"toolu_03\",[{\"text\":\"ok\",\"type\":\"text\"}],false]",
+  "[\"a\",\"\",[[\"t\",\"Done.\"]]]",
+  "[\"u\",\"Thanks\"]"
+ ],
+ "marks": [
+  {
+   "messages": 4,
+   "prefix": "aef9738ccf6e5cf723fbfb6b00e096756cae1882da303199a530cb537e283d58",
+   "uuid": "99999999-2222-4333-8444-000000000001",
+   "calls": [
+    "toolu_01_a"
+   ],
+   "system": {
+    "spawn": 2,
+    "told": 2,
+    "prefix": "aabef59a556e04a925e9066c3ee340d9242c212933029c6985808fc179eccebe"
+   }
+  },
+  {
+   "messages": 6,
+   "prefix": "813de23ee348232d128105bb3d539b90f24c89825be5e9d6b11f1eb0b2c3c40c",
+   "uuid": "99999999-2222-4333-8444-000000000002",
+   "calls": [
+    "toolu_02"
+   ],
+   "system": {
+    "spawn": 2,
+    "told": 2,
+    "prefix": "aabef59a556e04a925e9066c3ee340d9242c212933029c6985808fc179eccebe"
+   }
+  },
+  {
+   "messages": 8,
+   "prefix": "354ba39b47696afa0d72200f0656a4f068b40f35627b96c60551257f281bacf4",
+   "uuid": "99999999-2222-4333-8444-000000000003",
+   "calls": [],
+   "system": {
+    "spawn": 2,
+    "told": 2,
+    "prefix": "aabef59a556e04a925e9066c3ee340d9242c212933029c6985808fc179eccebe"
+   }
+  },
+  {
+   "messages": 10,
+   "prefix": "4db6250ff38b101b3376afcffa2fbfd93d2db3312114bb5d3b35b3db426e4445",
+   "uuid": "99999999-2222-4333-8444-000000000004",
+   "calls": [
+    "toolu_03"
+   ],
+   "system": {
+    "spawn": 2,
+    "told": 2,
+    "prefix": "aabef59a556e04a925e9066c3ee340d9242c212933029c6985808fc179eccebe"
+   }
+  },
+  {
+   "messages": 12,
+   "prefix": "1b452638632db296bfe3d87dd563541abdb22dda6e3193e5a36a0bdaed81f2f1",
+   "uuid": "99999999-2222-4333-8444-000000000005",
+   "calls": [],
+   "system": {
+    "spawn": 2,
+    "told": 2,
+    "prefix": "aabef59a556e04a925e9066c3ee340d9242c212933029c6985808fc179eccebe"
+   }
+  }
+ ]
+}
