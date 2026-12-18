@@ -70,10 +70,11 @@ jobs:
             echo '```text'
             sed -n '/start of coverage report/,/end of coverage report/p' "$RUNNER_TEMP/spec.txt" | sed 's/^ℹ //'
             echo '```'
+            # sed reads all of sort's output: with head, sort gets SIGPIPE and pipefail fails the step.
             echo '## The 15 slowest tests (seconds)'
             echo '```text'
             grep -o '<testcase name="[^"]*" time="[^"]*"' "$RUNNER_TEMP/junit.xml" \
-              | sed -E 's/<testcase name="(.*)" time="(.*)"/\2\t\1/' | sort -rn | head -15
+              | sed -E 's/<testcase name="(.*)" time="(.*)"/\2\t\1/' | sort -rn | sed -n '1,15p'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
