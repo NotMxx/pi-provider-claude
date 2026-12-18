@@ -99,6 +99,20 @@ test('fast mode is switched off in every Claude Code process, by the name Claude
   for (const platform of ['linux', 'darwin', 'win32']) assert.equal(claudeEnv(dataPaths('/d'), {}, {}, platform).CLAUDE_CODE_DISABLE_FAST_MODE, '1', platform);
 });
 
+test('the start-up switches Claude Code documents (code.claude.com/docs/en/env-vars) are set, with these exact values, in every Claude Code process on every system', () => {
+  const values = {
+    CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1', // no registration of the official plugin marketplace on a first start
+    ENABLE_CLAUDEAI_MCP_SERVERS: 'false', // no claude.ai connectors of the account: they would add tools and a fetch
+    CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1', // no small-model request for a terminal title
+  };
+  for (const [name, value] of Object.entries(values)) {
+    assert.equal(SWITCHES[name as keyof typeof SWITCHES], value, name);
+    for (const platform of ['linux', 'darwin', 'win32']) assert.equal(claudeEnv(dataPaths('/d'), {}, {}, platform)[name], value, `${platform}: ${name}`);
+    // The environment of pi does not turn one back on.
+    assert.equal(claudeEnv(dataPaths('/d'), {}, { [name]: 'x' }, 'linux')[name], value, name);
+  }
+});
+
 test('Claude Code\'s "not logged in" answer is recognized by its words, and only by them; what the owner is told names /claude-login, which is this extension\'s command (/login is pi\'s own)', () => {
   for (const text of ['Not logged in · Please run /login', 'Not logged in', '  not logged in · Please run /login\n']) assert.equal(isNotLoggedIn(text), true, text);
   for (const text of ['API Error: 401 Please run /login', 'Invalid API key · Fix external API key', 'You are not logged in to the web', 'Claude Code failed (success)', '', 'Logged in as me']) assert.equal(isNotLoggedIn(text), false, text);

@@ -314,18 +314,18 @@ test('the web tools say what they use and take a query, or a URL and an optional
   const search = pi.tools.get('claude_web_search');
   const fetch = pi.tools.get('claude_web_fetch');
   assert.match(search.description, /Claude Code's WebSearch/);
-  assert.match(search.description, /one Haiku turn on your Claude plan per call/);
+  assert.match(search.description, /one Haiku turn on your plan per call/);
   assert.match(search.description, /up to 8 results/i);
   assert.match(search.description, /claude_web_fetch/, 'a result is read with the fetch tool');
   assert.match(fetch.description, /Claude Code's WebFetch/);
-  assert.match(fetch.description, /one Haiku turn on your Claude plan per call/);
+  assert.match(fetch.description, /one Haiku turn on your plan per call/);
   assert.match(fetch.description, /untrusted/, 'a page is data, not instructions');
   assert.match(fetch.description, /24 KB.*narrower question/, 'the model knows the answer is cut, and what to do');
   assert.match(fetch.description, /without a question|no question|omit/i, 'the model knows the question is optional');
   for (const tool of [search, fetch]) assert.match(tool.promptSnippet, /Claude Code/);
-  // Both descriptions and both snippets go in every request: 586 bytes before, kept under 500.
+  // Both descriptions and both snippets: 586 bytes once, 464 before the plan wording was shortened, kept at 450 or fewer.
   const sent = [search, fetch].reduce((n, tool) => n + Buffer.byteLength(tool.description) + Buffer.byteLength(tool.promptSnippet), 0);
-  assert.ok(sent <= 500, `descriptions and snippets are ${sent} bytes`);
+  assert.ok(sent <= 450, `descriptions and snippets are ${sent} bytes`);
   assert.deepEqual(search.parameters.required, ['query']);
   assert.deepEqual(Object.keys(fetch.parameters.properties).sort(), ['question', 'url']);
   assert.deepEqual(fetch.parameters.required, ['url']);
