@@ -107,20 +107,18 @@ export function emailCounts(bodies: any[], email: string): { requests: number; w
 
 export interface WrapperLog {
   starts: Array<{ at: number; pid: number; flags: string }>;
-  exits: Array<{ at: number; pid: number; code: number }>;
 }
 
 /**
- * The wrapper's log (`wrapper.ts`): `<ns>\tstart\t<pid>\t<flag names>` when the real `claude` is started and `<ns>\texit\t<pid>\t<code>` when it ends.
- * Times are milliseconds. A line that is not one of these is skipped.
+ * The wrapper's log (`wrapper.ts`): `<ns>\tstart\t<pid>\t<flag names>` when the real `claude` is started, with the pid it runs as.
+ * Exits are not logged (the wrapper `exec`s the binary). Times are milliseconds. A line that is not a start is skipped.
  */
 export function parseWrapperLog(text: string): WrapperLog {
-  const log: WrapperLog = { starts: [], exits: [] };
+  const log: WrapperLog = { starts: [] };
   for (const line of text.split('\n')) {
     const [ns, kind, pid, rest = ''] = line.split('\t');
     if (!/^\d+$/.test(ns ?? '') || !/^\d+$/.test(pid ?? '')) continue;
     if (kind === 'start') log.starts.push({ at: Number(ns) / 1e6, pid: Number(pid), flags: rest.trim() });
-    else if (kind === 'exit' && /^\d+$/.test(rest)) log.exits.push({ at: Number(ns) / 1e6, pid: Number(pid), code: Number(rest) });
   }
   return log;
 }
@@ -148,8 +146,8 @@ export interface EmailRecord extends Base {
 export interface QuitRecord extends Base {
   scenario: 'quit';
   counts: {
-    /** Every `claude` process started (conversation and probes), and how many ended with a line in the log. */
-    started: number; exitsLogged: number;
+    /** Every `claude` process started (conversation and probes). */
+    started: number;
     /** Of the processes started, how many were running when pi had exited, and 5 s later. */
     runningAtExit: number; runningAfter5s: number;
     piExit: number | null;

@@ -1,5 +1,5 @@
 // The scenarios beyond the conversation (bench/scenarios.ts): the scripted answers of the abort and many-rounds scenarios, what is counted from
-// the requests (the account email, the rounds), and how the wrapper's log of starts and exits and /proc say which `claude` processes still run.
+// the requests (the account email, the rounds), and how the wrapper's log of starts and /proc say which `claude` processes still run.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -100,15 +100,10 @@ test('the email count is the request bodies that contain the address, anywhere i
   assert.deepEqual(emailCounts([], email), { requests: 0, withEmail: 0 });
 });
 
-test('the wrapper\'s log is read into starts (time, pid, flag names) and exits (time, pid, code), and a broken line is skipped', () => {
-  const text = [
-    '1000\tstart\t41\t-p --verbose ', '1100\tstart\t42\t--version ', '1200\texit\t42\t0', '1300\tgarbage', '', '1400\texit\t41\t143', '1500\tstart\tx\t-p ', '1600\texit\t43\t',
-  ].join('\n');
-  assert.deepEqual(parseWrapperLog(text), {
-    starts: [{ at: 1000 / 1e6, pid: 41, flags: '-p --verbose' }, { at: 1100 / 1e6, pid: 42, flags: '--version' }],
-    exits: [{ at: 1200 / 1e6, pid: 42, code: 0 }, { at: 1400 / 1e6, pid: 41, code: 143 }],
-  });
-  assert.deepEqual(parseWrapperLog(''), { starts: [], exits: [] });
+test('the wrapper\'s log is read into starts (time, pid, flag names), and a broken line is skipped', () => {
+  const text = ['1000\tstart\t41\t-p --verbose ', '1100\tstart\t42\t--version ', '1200\texit\t42\t0', '1300\tgarbage', '', '1500\tstart\tx\t-p '].join('\n');
+  assert.deepEqual(parseWrapperLog(text), { starts: [{ at: 1000 / 1e6, pid: 41, flags: '-p --verbose' }, { at: 1100 / 1e6, pid: 42, flags: '--version' }] }, 'an exit line of an older log is not a start');
+  assert.deepEqual(parseWrapperLog(''), { starts: [] });
 });
 
 test('isRunning reads /proc: a process whose state is anything but zombie or dead is running, a missing one is not', () => {

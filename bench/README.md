@@ -52,7 +52,7 @@ A run that could not be played is a failed run, listed in the report with its re
 2. **email**: the first two prompts of the conversation. The made-up sign-in has an account email (`EMAIL` in `test/conformance/claude.ts`). Counted: the Messages requests the API captured, and how many of their
    bodies contain that email anywhere. Claude Code puts the email in front of the conversation unless the extension hides it; the number is for each setting (for ours, `claudeCodeContext` off and on).
 3. **quit** and **abort**, the two ways to leave `claude` processes behind:
-   - *quit*: the first two prompts, then pi is closed (its stdin ends, as pi's RPC documentation asks). Counted: the `claude` processes started and how many wrote an exit line, and how many of the started processes
+   - *quit*: the first two prompts, then pi is closed (its stdin ends, as pi's RPC documentation asks). Counted: the `claude` processes started, and how many of them
      were still running when pi had exited and 5 s later (looked up by pid in `/proc`; a zombie is not running).
    - *abort*: the scripted API streams the first words of an answer and holds it open (`hold` in `test/conformance/mock-api.ts`), so the turn is in the middle of its answer. After 2 s, or when pi has shown some
      text, pi is sent an RPC `abort`, then another prompt. Counted: whether pi had shown any text before the abort (Claude Code may hand pi nothing until an answer is whole, so this can be no while the API's answer is open), whether the abort
@@ -73,7 +73,7 @@ The scripted answers of the abort and rounds scenarios and their counts are in `
 | `claude` processes started | A wrapper around the one Claude Code binary logs each start (its flag names, never their values). Processes that run a conversation (`sessions`) are counted apart from the ones that only ask something (`--version`, `auth status`: `probes`), in total and after the restart. |
 | Time to the request | From sending the prompt to pi to the first conversation request arriving at the API (prompts 1, 3 and 4), and from the API's answer with the tool calls to the request that carries the results. Median and [min–max] over the repeats. |
 | Account email in the bodies | The captured Messages request bodies that contain the sign-in's account email, over all the captured ones (email scenario). |
-| `claude` processes still running | The processes the wrapper logged a start for (with the real binary's pid) whose `/proc/<pid>/stat` shows a state other than zombie or dead, when pi had exited and 5 s after (quit scenario), and at the steps of the abort scenario. The wrapper also logs each exit and its code. |
+| `claude` processes still running | The processes the wrapper logged a start for (with the real binary's pid) whose `/proc/<pid>/stat` shows a state other than zombie or dead, when pi had exited and 5 s after (quit scenario), and at the steps of the abort scenario. Exits are not logged; the pid is the binary's own. |
 | Rounds, tools offered | The `tool_result` blocks the last request of the turn carried, and whether every request of the turn (those whose history holds the scenario's prompt) offered the `read` tool (rounds scenario). |
 | Auxiliary requests | Requests that are not the conversation's: no tools, or a few tokens (titles, quota checks). Counted apart and kept out of every other column. Other paths of the API (token counts and the like) are counted as "other API requests". |
 
@@ -109,9 +109,8 @@ answered with tool calls, the second carrying a `tool_result`); email and quit n
   the setting it documents (`pathToClaudeCodeExecutable` in its settings), and ours finds it in its own data folder. It is a small script that logs the start, points `ANTHROPIC_BASE_URL` at the scripted API
   and runs the real binary. pi-claude-bridge carries its own copy of Claude Code in the Agent SDK; it is not used.
 - Every project is loaded the same way, `-ne -e <entry file of the package>` (no other discovered extension), not through `pi install`, so that the
-  install needs no network at run time. Nothing else of pi differs between projects. The `claude` wrapper does not `exec` the binary: it starts it, logs the start with its pid,
-  passes its stdin and the terminate, interrupt and hangup signals on, waits and logs the exit and its code (`wrapper.ts`). A process that is killed with SIGKILL cannot pass that on, so
-  the count of running processes looks at the real binary's pid, not the wrapper's.
+  install needs no network at run time. Nothing else of pi differs between projects. The `claude` wrapper logs the start (the time, the pid and the flag names) and then `exec`s the binary, so the binary runs as the process the project started: same pid,
+  stdin, stdout, stderr and signals (SIGKILL included), as without the wrapper (`wrapper.ts`). Exits are not logged: processes are counted by pid, looked up in `/proc` when asked.
 
 ### Not measured
 
@@ -167,7 +166,7 @@ Results written before the second host (`schema` 1) are read as the host `pi` wi
 | `options.ts` | `BENCH_REPEATS`, `BENCH_SIZES`, `BENCH_HOSTS` and `BENCH_SCENARIOS`, checked before anything is installed |
 | `scenario.ts` | the conversation: the prompts, the two files, the scripted answers, and the check that a run played it |
 | `sandbox.ts` | the bubblewrap command line |
-| `wrapper.ts` | the `claude` wrapper that logs each start and exit (one `printf` per line) |
+| `wrapper.ts` | the `claude` wrapper that logs each start (one `printf` per line) and `exec`s the binary |
 | `projects.ts` | how each project is installed, loaded and set up, per variant |
 | `metrics.ts` | the calculations (`test/bench.test.ts`; the other files have tests in `test/bench/`) |
 | `pi-rpc.ts` | a small client for pi's RPC mode |
@@ -187,5 +186,6 @@ The tables are in [`results/`](results/), one Markdown report and one JSON file 
   request and as a string in the next ones, which ends the byte prefix there for every project; whether the API treats those as equal is not visible here).
 - The setting pairs are the nearest documented ones, not equivalents (see above), and a project's other defaults (for example this extension's two web tools,
   `webTools` on) are left as they ship.
+- The abort and rounds scenarios are exercised only by a real run: their scripted answers and counts have unit tests, but playing them against pi (`scenario-runs.ts`) has none.
 - Gentle Shell is measured without its companion packages (see Hosts): what a fully provisioned home adds is not in the numbers.
 - Versions and behaviour are those of the date in the file name. The projects change; re-run before quoting.

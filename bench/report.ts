@@ -149,9 +149,9 @@ const SCENARIO_TABLES: Record<ExtraScenario, { title: string; short: string; int
   },
   quit: {
     title: '`claude` processes still running after pi exits', short: 'processes after pi exits',
-    intro: 'The first two prompts of the conversation, then pi is closed (its stdin ends, as pi\'s RPC documentation asks) and the `claude` processes the wrapper logged are looked up in `/proc`: how many were still running when pi had exited, and 5 s later. "Exits logged" is how many of the processes started wrote an exit line.',
-    head: ['Project — setting', '`claude` started', 'Exits logged', 'Running when pi exited', 'Running 5 s later', 'Runs ok'],
-    row: (c) => [numOf(c, 'started'), numOf(c, 'exitsLogged'), numOf(c, 'runningAtExit'), numOf(c, 'runningAfter5s'), `${c.ok} of ${c.runs}`],
+    intro: 'The first two prompts of the conversation, then pi is closed (its stdin ends, as pi\'s RPC documentation asks) and the `claude` processes the wrapper logged a start for are looked up by pid in `/proc`: how many were still running when pi had exited, and 5 s later.',
+    head: ['Project — setting', '`claude` started', 'Running when pi exited', 'Running 5 s later', 'Runs ok'],
+    row: (c) => [numOf(c, 'started'), numOf(c, 'runningAtExit'), numOf(c, 'runningAfter5s'), `${c.ok} of ${c.runs}`],
   },
   abort: {
     title: 'Abort in the middle of an answer, then another prompt', short: 'abort',

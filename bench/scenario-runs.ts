@@ -65,8 +65,7 @@ async function playQuit(session: Session): Promise<QuitRecord['counts']> {
   const { piExit } = await twoPrompts(session, true);
   const runningAtExit = session.running();
   await sleep(QUIT_WAIT_MS);
-  const log = session.claudeLog();
-  return { started: log.starts.length, exitsLogged: log.exits.length, runningAtExit, runningAfter5s: session.running(), piExit };
+  return { started: session.claudeLog().starts.length, runningAtExit, runningAfter5s: session.running(), piExit };
 }
 
 async function playAbort(session: Session): Promise<AbortRecord['counts']> {

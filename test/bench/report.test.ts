@@ -193,8 +193,8 @@ test('render writes a table for each scenario that was run, per host, with the r
   const records: ScenarioRecord[] = [
     scen('email', { requests: 3, withEmail: 0 }), scen('email', { requests: 3, withEmail: 0 }, { repeat: 2 }),
     scen('email', { requests: 3, withEmail: 3 }, { host: 'gentle-shell' }),
-    scen('quit', { started: 3, exitsLogged: 3, runningAtExit: 1, runningAfter5s: 0, piExit: 0 }),
-    scen('quit', { started: 3, exitsLogged: 2, runningAtExit: 1, runningAfter5s: 1, piExit: 0 }, { repeat: 2 }),
+    scen('quit', { started: 3, runningAtExit: 1, runningAfter5s: 0, piExit: 0 }),
+    scen('quit', { started: 3, runningAtExit: 1, runningAfter5s: 1, piExit: 0 }, { repeat: 2 }),
     scen('abort', { textShown: true, abortSettled: true, nextCompleted: true, nextStopReason: 'stop', sessionsStarted: 2, runningAfterAbort: 1, runningAfterNext: 1, runningAfterExit5s: 0 }),
     scen('rounds', { requests: 9, rounds: 8, offeredEvery: true, minTools: 4, answered: true, ended: 'stop', sessionsDuringTurn: 1, probesDuringTurn: 0 }),
     scen('rounds', { requests: 9, rounds: 8, offeredEvery: true, minTools: 4, answered: true, ended: 'stop', sessionsDuringTurn: 1, probesDuringTurn: 0 }, { repeat: 2 }),
@@ -204,7 +204,7 @@ test('render writes a table for each scenario that was run, per host, with the r
   const shell = text.slice(text.indexOf('## Host: Gentle Shell\n'));
   assert.match(pi, /### Account email in the request bodies\n[\s\S]*\| pi-provider-claude 1\.0\.0 — context off \| 3 \| 0 \| 2 of 2 \|/);
   assert.match(shell, /### Account email in the request bodies\n[\s\S]*\| pi-provider-claude 1\.0\.0 — context off \| 3 \| 3 \| 1 of 1 \|/);
-  assert.match(pi, /### `claude` processes still running after pi exits\n[\s\S]*\| pi-provider-claude 1\.0\.0 — context off \| 3 \| 2\.5 \[2–3\] \| 1 \| 0\.5 \[0–1\] \| 2 of 2 \|/);
+  assert.match(pi, /### `claude` processes still running after pi exits\n[\s\S]*\| pi-provider-claude 1\.0\.0 — context off \| 3 \| 1 \| 0\.5 \[0–1\] \| 2 of 2 \|/);
   assert.match(pi, /### Abort in the middle of an answer, then another prompt\n[\s\S]*\| pi-provider-claude 1\.0\.0 — context off \| 1 of 1 \| 1 of 1 \| 1 of 1 \| stop \| 2 \| 1 \| 1 \| 0 \|/);
   assert.match(pi, /### Many tool rounds in one turn\n[\s\S]*\| pi-provider-claude 1\.0\.0 — context off \| 8 \| 9 \| 2 of 2 \| 4 \| 2 of 2 \| stop \| 1 \| 0 \| 2 of 2 \|/);
   assert.match(shell, /\| Other 0\.1\.0 — default \| not measured \|/, 'a cell with no record in a scenario that was run says so');
