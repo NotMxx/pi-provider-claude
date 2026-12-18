@@ -10,7 +10,7 @@ import type { PiProcess } from './pi-rpc.ts';
 import type { Project, Variant } from './projects.ts';
 import { checkScenario, prompts, replyFor } from './scenario.ts';
 import {
-  ABORT_PROMPT, AFTER_ABORT_PROMPT, AFTER_ABORT_REPLY, emailCounts, FINAL_ROUNDS_REPLY, MARK, QUIT_WAIT_MS, replyForAbort, replyForRounds, ROUNDS_PROMPT, roundsOutcome,
+  ABORT_PROMPT, AFTER_ABORT_PROMPT, AFTER_ABORT_REPLY, emailCounts, FINAL_ROUNDS_REPLY, isFirstWords, MARK, QUIT_WAIT_MS, replyForAbort, replyForRounds, ROUNDS_PROMPT, roundsOutcome,
   type AbortRecord, type EmailRecord, type ExtraScenario, type QuitRecord, type RoundsRecord, type ScenarioRecord,
 } from './scenarios.ts';
 import { now, Session, sleep } from './session.ts';
@@ -84,7 +84,7 @@ async function playAbort(session: Session): Promise<AbortRecord['counts']> {
     await pi.command({ type: 'prompt', message: ABORT_PROMPT });
     if (!(await apiSaw(session, MARK.abort, 30_000))) throw new Error('the first prompt never reached the scripted API');
     // The API's answer is open and has streamed its first words. Give pi a moment to show them, then abort: Claude Code may hand pi nothing until the answer is whole.
-    textShown = await pi.waitFor((r) => r.type === 'message_update' && r.message?.role === 'assistant', FIRST_WORDS_MS, from, 'the first words of the answer').then(() => true, () => false);
+    textShown = await pi.waitFor(isFirstWords, FIRST_WORDS_MS, from, 'the first words of the answer').then(() => true, () => false);
     try {
       await pi.command({ type: 'abort' }, 30_000);
       await pi.waitFor((r) => r.type === 'agent_settled', 30_000, from, 'the end of the aborted turn');

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Captured } from '../conformance/mock-api.ts';
 import {
-  AFTER_ABORT_REPLY, emailCounts, FINAL_ROUNDS_REPLY, isRunning, latestMarker, MARK, parseWrapperLog, replyForAbort, replyForRounds, roundsOutcome, ROUNDS, SCENARIOS, toolResultCount,
+  AFTER_ABORT_REPLY, emailCounts, FINAL_ROUNDS_REPLY, isFirstWords, isRunning, latestMarker, MARK, parseWrapperLog, replyForAbort, replyForRounds, roundsOutcome, ROUNDS, SCENARIOS, toolResultCount,
 } from '../../bench/scenarios.ts';
 
 const asRequest = (body: any): Captured => ({ url: '/v1/messages', headers: {}, body });
@@ -120,4 +120,11 @@ test('isRunning reads /proc: a process whose state is anything but zombie or dea
     assert.equal(isRunning(13, proc), false);
     assert.equal(isRunning(99, proc), false);
   } finally { rmSync(proc, { recursive: true, force: true }); }
+});
+
+test('the first words of an answer are a text delta of pi\'s message_update, which carries no message', () => {
+  assert.equal(isFirstWords({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', delta: 'Hel' } }), true);
+  assert.equal(isFirstWords({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'hm' } }), false, 'thinking is not words shown');
+  assert.equal(isFirstWords({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: '' } }), false, 'an empty delta shows nothing');
+  assert.equal(isFirstWords({ type: 'message_end', assistantMessageEvent: { type: 'text_delta', delta: 'x' } }), false);
 });
