@@ -103,8 +103,10 @@ test('a usage limit, an error result, a crash, the time cap, too much output and
 test('the time cap ends the run even when a helper of Claude Code holds its output open, and the helper is stopped too', async () => {
   const fake = await fakeClaude('helper');
   const started = Date.now();
-  await assert.rejects(fake.run({ prompt: 'p', system: 's', model: 'm', timeoutMs: 500 }), ClaudeRunError);
-  assert.ok(Date.now() - started < 5000);
+  // The cap leaves the stand-in time to start its helper on a slow runner (500 ms was not enough on macOS Intel); the helper
+  // would hold the output open for 60 s, so ending well before that proves the cap.
+  await assert.rejects(fake.run({ prompt: 'p', system: 's', model: 'm', timeoutMs: 3000 }), ClaudeRunError);
+  assert.ok(Date.now() - started < 20_000);
   const pid = Number(await readFile(join(fake.dir, 'helper.pid'), 'utf8'));
   await until(() => !isAlive(pid), 'the helper to be stopped');
   assert.throws(() => process.kill(pid, 0), /ESRCH/);
