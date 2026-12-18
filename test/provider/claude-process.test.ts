@@ -90,7 +90,7 @@ function recording(entry: string) {
   const kept: string[] = [];
   const proc = new ClaudeProcess({
     claudePath, env: { PATH: process.env.PATH ?? '', CLAUDE_CONFIG_DIR: config }, model: 'm', systemPrompt: 'p', tools: [], cwd: root, runDir: join(root, 'run'),
-    onRecord: (text) => kept.push(text),
+    onRecord: (text) => { kept.push(text); },
   });
   proc.entry = entry;
   return { proc, kept, file: join(folder, `${proc.sessionId}.jsonl`), folder };

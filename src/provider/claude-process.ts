@@ -10,6 +10,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { killTree } from '../process-tree.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { canonical, toolId, userBlocks, type ImagePart, type TextPart } from './history.ts';
@@ -36,8 +37,11 @@ export interface ClaudeLaunch {
    * entry `at`: `--resume <id> --fork-session --resume-session-at <at>`. Instead of `session`.
    */
   resume?: { id: string; at: string };
-  /** Called when the process has ended, with the session Claude Code recorded for it and its folder, before it is removed. */
-  onRecord?: (text: string, folder: string) => void;
+  /**
+   * Called when the process has ended, with the session Claude Code recorded for it and its folder, before it is removed.
+   * `exited` resolves after what it returns has settled (a failure is ignored: keeping the transcript only helps the next process).
+   */
+  onRecord?: (text: string, folder: string) => void | Promise<void>;
   /** The working folder: empty, and the same for one conversation, because Claude Code's context depends on it. */
   cwd: string;
   /** Where the private folder for the session file goes. */
@@ -202,7 +206,7 @@ export class ClaudeProcess {
         if (finished) return;
         finished = true;
         this.exit = { code, signal: reason };
-        setImmediate(() => {
+        const settle = async () => {
           const why = code || reason;
           if (why) this.events.push({ type: 'exit', code: why, stderr });
           this.closed = true;
@@ -210,16 +214,21 @@ export class ClaudeProcess {
           this.requests.clear();
           this.wake?.();
           if (this.dir) rmSync(this.dir, { recursive: true, force: true });
-          if (this.configDir) {
-            const record = this.record();
-            if (record) try { launch.onRecord?.(record.text, record.folder); } catch { /* keeping the transcript only helps the next process */ }
-            removeRecords(this.configDir, this.sessionId);
-            if (launch.resume) removeRecords(this.configDir, launch.resume.id);
+          try {
+            if (this.configDir) {
+              // The record is read, and handed over, without holding up the loop: it is megabytes in a long conversation.
+              const record = await this.recordAsync();
+              if (record) try { await launch.onRecord?.(record.text, record.folder); } catch { /* keeping the transcript only helps the next process */ }
+              removeRecords(this.configDir, this.sessionId);
+              if (launch.resume) removeRecords(this.configDir, launch.resume.id);
+            }
+            rmSync(this.mark, { force: true });
+            if (this.resumeMark) rmSync(this.resumeMark, { force: true });
+          } finally {
+            resolve(code);
           }
-          rmSync(this.mark, { force: true });
-          if (this.resumeMark) rmSync(this.resumeMark, { force: true });
-          resolve(code);
-        });
+        };
+        setImmediate(() => void settle());
       };
       this.child.on('exit', (code, sig) => finish(code, sig));
       this.child.on('error', (error: NodeJS.ErrnoException) => {
@@ -436,6 +445,14 @@ export class ClaudeProcess {
   private record(): { text: string; folder: string } | undefined {
     for (const file of this.configDir ? recordFiles(this.configDir, this.sessionId) : []) {
       try { return { text: readFileSync(file, 'utf8'), folder: basename(dirname(file)) }; } catch { /* not this folder */ }
+    }
+    return undefined;
+  }
+
+  /** `record`, read without holding up the event loop. */
+  private async recordAsync(): Promise<{ text: string; folder: string } | undefined> {
+    for (const file of this.configDir ? recordFiles(this.configDir, this.sessionId) : []) {
+      try { return { text: await readFile(file, 'utf8'), folder: basename(dirname(file)) }; } catch { /* not this folder */ }
     }
     return undefined;
   }

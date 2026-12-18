@@ -89,26 +89,26 @@ const SESSION = '11111111-2222-4333-8444-555555555555';
 const ENTRY = '99999999-2222-4333-8444-555555555555';
 const saved = { session: SESSION, folder: '-work', model: 'm', thinking: false, context: false, marks: [markOf(['a', 'b'], ENTRY, [])] };
 
-test('a transcript is restored where Claude Code finds it; what cannot be restored is reported, never thrown', () => {
+test('a transcript is restored where Claude Code finds it; what cannot be restored is reported, never thrown', async () => {
   const root = dir();
   const config = join(root, '..', 'config');
-  keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
-  assert.equal(restoreTranscript(root, 'k', config, saved), undefined);
+  await keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
+  assert.equal(await restoreTranscript(root, 'k', config, saved), undefined);
   assert.equal(readFileSync(join(config, 'projects', '-work', `${SESSION}.jsonl`), 'utf8'), `{"uuid":"${ENTRY}"}\n`);
   assertMode(join(config, 'projects', '-work', `${SESSION}.jsonl`), 0o600);
   // The transcript went away after it was inspected: nothing saved.
   for (const name of readdirSync(root)) if (name.endsWith('.jsonl')) rmSync(join(root, name));
-  assert.equal(restoreTranscript(root, 'k', config, saved), 'none-saved');
+  assert.equal(await restoreTranscript(root, 'k', config, saved), 'none-saved');
   // The place for it is not writable: the resume is refused.
-  keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
+  await keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
   rmSync(join(config, 'projects'), { recursive: true });
   writeFileSync(join(config, 'projects'), 'a file where the folder goes');
-  assert.equal(restoreTranscript(root, 'k', config, saved), 'refused');
+  assert.equal(await restoreTranscript(root, 'k', config, saved), 'refused');
 });
 
-test('inspecting a transcript never throws, whatever the index holds', () => {
+test('inspecting a transcript never throws, whatever the index holds', async () => {
   const root = dir();
-  keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
+  await keepTranscript(root, 'k', saved, `{"uuid":"${ENTRY}"}\n`);
   const index = join(root, readdirSync(root).find((n) => n.endsWith('.json'))!);
   const inspect = () => inspectTranscript(root, 'k', 'm', false, false, ['a', 'b', 'c']);
   assert.ok('mark' in inspect());
@@ -132,13 +132,13 @@ const OLD = JSON.parse(readFileSync(new URL('../fixtures/old-digests.json', impo
   system: any[]; messages: any[]; keys: string[]; fingerprints: string[]; marks: ReturnType<typeof markOf>[];
 };
 
-test('a transcript saved with the digests of the old code resumes from its newest mark, and its system messages are the ones it was told', () => {
+test('a transcript saved with the digests of the old code resumes from its newest mark, and its system messages are the ones it was told', async () => {
   const fps = [...OLD.system, ...OLD.messages].map(fingerprint);
   assert.deepEqual(fps, OLD.fingerprints, 'the fingerprints are the ones the old code made');
   assert.deepEqual(OLD.system.map(systemKey), OLD.keys);
   const root = dir();
   const newest = OLD.marks.at(-1)!;
-  keepTranscript(root, 'k', { session: SESSION, folder: '-work', model: 'm', thinking: false, context: false, marks: OLD.marks }, OLD.marks.map((m) => `{"uuid":"${m.uuid}"}`).join('\n') + '\n');
+  await keepTranscript(root, 'k', { session: SESSION, folder: '-work', model: 'm', thinking: false, context: false, marks: OLD.marks }, OLD.marks.map((m) => `{"uuid":"${m.uuid}"}`).join('\n') + '\n');
   // pi's history now: the whole conversation (one message after the newest answer), or a branch from the middle of it.
   const found = inspectTranscript(root, 'k', 'm', false, false, fps);
   assert.ok('mark' in found);

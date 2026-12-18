@@ -378,6 +378,19 @@ test('(W1) a new process still waits for its own conversation\'s retiring proces
   } finally { await env.service.close(); }
 });
 
+test('(W1) a process that ends by itself keeps its transcript before the next turn of its conversation starts a process, so that turn resumes it', async () => {
+  const env = setup([{ steps: [{ text: 'one', exitAfterMessage: true, crashCode: 0 }] }, { steps: A_TURNS }]);
+  try {
+    const messages: Message[] = [user('hi')];
+    messages.push(await step(env, messages), user('second'));
+    // The first process exits right after its answer, on its own: the turn comes while it is still handing its record over.
+    const reply = await step(env, messages);
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    assert.equal(spawns(env).length, 2);
+    assert.equal(decisions(env).at(-1).resume, 'native', 'the transcript the process that ended kept was waited for');
+  } finally { await env.service.close(); }
+});
+
 test('(W3) a restored transcript is marked in the run folder so a dead pi\'s next start removes it', async () => {
   const env = setup([{ steps: A_TURNS }]);
   try {
