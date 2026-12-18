@@ -255,13 +255,30 @@ export class ClaudeProcess {
     if (!this.closed) this.child.stdin!.write(JSON.stringify(o) + '\n');
   }
 
-  /** A control request to Claude Code, resolved with its control response. */
-  request(request: Record<string, unknown>): Promise<any> {
+  /**
+   * A control request to Claude Code, resolved with its control response. It never rejects: a process that exits, or is gone
+   * already, answers it with an error response, and so does a write that fails. A process that is alive and never answers leaves
+   * it pending until the process exits, unless `signal` aborts first (the request is then dropped and answered with an error;
+   * a response that comes later is ignored).
+   */
+  request(request: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
     if (this.closed) return Promise.resolve({ subtype: 'error', error: 'claude exited' });
     const id = `pi-${++this.nextRequest}`;
     return new Promise((resolve) => {
-      this.requests.set(id, resolve);
-      this.write({ type: 'control_request', request_id: id, request });
+      const give = (response: any) => {
+        signal?.removeEventListener('abort', abandon);
+        resolve(response);
+      };
+      const abandon = () => { if (this.requests.delete(id)) give({ subtype: 'error', error: 'request abandoned' }); };
+      this.requests.set(id, give);
+      signal?.addEventListener('abort', abandon, { once: true });
+      if (signal?.aborted) { abandon(); return; }
+      try {
+        this.write({ type: 'control_request', request_id: id, request });
+      } catch (error) {
+        this.requests.delete(id);
+        give({ subtype: 'error', error: `claude could not be written to: ${(error as Error).message}` });
+      }
     });
   }
 

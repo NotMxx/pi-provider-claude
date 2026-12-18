@@ -229,3 +229,73 @@ nodeTest('on Windows kill() and the kill after the grace period end the process 
   assert.equal(posix.calls.length, 1, 'no taskkill');
   assert.deepEqual(posix.children[0]!.killed, ['SIGKILL']);
 });
+
+// ---- control requests: they never reject, and one that is never answered does not stay pending ----
+
+nodeTest('a control request is answered with an error, not rejected, when the process exits meanwhile or is gone already', async () => {
+  const fake = fakeSpawn();
+  const proc = launchWith('linux', fake);
+  const pending = proc.request({ subtype: 'mcp_status' });
+  fake.children[0]!.emit('exit', 1, null);
+  assert.deepEqual(await pending, { subtype: 'error', error: 'claude exited with 1' });
+  await proc.exited;
+  assert.deepEqual(await proc.request({ subtype: 'mcp_status' }), { subtype: 'error', error: 'claude exited' });
+});
+
+nodeTest('a control request whose write fails is answered with an error, not rejected, and a response that comes for it later is ignored', async () => {
+  const fake = fakeSpawn();
+  const proc = launchWith('linux', fake);
+  const child = fake.children[0]!;
+  (child as any).stdin.write = () => { throw new Error('write failed'); };
+  const seen: unknown[] = [];
+  const on = (e: unknown) => seen.push(e);
+  process.on('unhandledRejection', on);
+  try {
+    assert.deepEqual(await proc.request({ subtype: 'mcp_status' }), { subtype: 'error', error: 'claude could not be written to: write failed' });
+    (child as any).stdout.write('{"type":"control_response","response":{"subtype":"success","request_id":"pi-2"}}\n');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(seen, [], 'no unhandled rejection');
+  } finally { process.off('unhandledRejection', on); }
+});
+
+nodeTest('a control request that is never answered is dropped when its signal aborts, and an answer that comes later changes nothing', async () => {
+  const fake = fakeSpawn();
+  const proc = launchWith('linux', fake);
+  const child = fake.children[0]!;
+  const written: string[] = [];
+  (child as any).stdin.on('data', (d: Buffer) => written.push(String(d)));
+  const controller = new AbortController();
+  const pending = proc.request({ subtype: 'mcp_status' }, controller.signal);
+  let answered = false;
+  void pending.then(() => { answered = true; });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(answered, false, 'pending while alive, with no answer and no abort: there is no timeout of its own');
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 1);
+  controller.abort();
+  assert.deepEqual(await pending, { subtype: 'error', error: 'request abandoned' });
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  const id = JSON.parse(written.join('').trim().split('\n').find((l) => l.includes('mcp_status'))!).request_id;
+  (child as any).stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: id } }) + '\n');
+  await new Promise((r) => setTimeout(r, 20));
+  // an already aborted signal writes nothing
+  const before = written.join('').split('\n').filter((l) => l.includes('mcp_status')).length;
+  assert.deepEqual(await proc.request({ subtype: 'mcp_status' }, AbortSignal.abort()), { subtype: 'error', error: 'request abandoned' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(written.join('').split('\n').filter((l) => l.includes('mcp_status')).length, before);
+});
+
+test('next hands back what is already queued before it honours an aborted signal, so a billing report read before the wait ends is never dropped', { timeout: 10_000 }, async () => {
+  const root = scratch();
+  const claudePath = join(root, 'claude');
+  // The report and the answer that ends the billing wait, written in one chunk, as Claude Code writes them back to back.
+  writeFileSync(claudePath, `#!/bin/sh\nprintf '%s\\n%s\\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}' '{"type":"system","subtype":"status"}'\ncat >/dev/null\n`);
+  chmodSync(claudePath, 0o755);
+  const proc = new ClaudeProcess({ claudePath, env: { PATH: process.env.PATH ?? '' }, model: 'm', systemPrompt: 'p', tools: [], cwd: root, runDir: join(root, 'run') });
+  try {
+    assert.equal((await proc.next()).type, 'rate_limit_event');
+    await new Promise((r) => setTimeout(r, 200));
+    const ended = AbortSignal.abort();
+    assert.equal((await proc.next(ended)).type, 'system', 'the queued line comes back although the signal is aborted');
+    await assert.rejects(proc.next(ended), 'with nothing queued, the aborted signal ends the wait');
+  } finally { await proc.stop(); }
+});
