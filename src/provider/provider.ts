@@ -87,7 +87,7 @@ export interface ServiceOptions {
   binary: (note?: BinaryNote) => Promise<string>;
   /** The extension's settings, read again for every turn (default: the settings file in `paths.data`). */
   settings?: () => ClaudeSettings;
-  /** At most this many warm processes; the least recently used one is closed first (default 8). */
+  /** At most this many warm processes; the least recently used one is closed first (default 4: a parked Claude Code process holds about 135 MB). */
   maxProcesses?: number;
   /**
    * A warm process with nothing to do is closed after this long (default `WARM_IDLE_MS`, 55 minutes, inside the 1-hour
@@ -270,7 +270,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
   let started = false;
   const idleMs = options.idleMs ?? WARM_IDLE_MS;
   const oneShotIdleMs = options.oneShotIdleMs ?? 30_000;
-  const maxProcesses = options.maxProcesses ?? 8;
+  const maxProcesses = options.maxProcesses ?? 4;
   const maxReminderChars = options.maxReminderChars ?? 32_000;
   /**
    * What a process may be told as reminders over its life: `within(reminded, added)` is whether it can take `added` more
