@@ -122,3 +122,35 @@ test('a process that exits right after a message that calls tools ends the turn 
     await env.service.close();
   }
 });
+
+test('a message with parallel tool calls sends one control request and hands pi every call', async () => {
+  const env = setup([{ steps: [{ toolCalls: [call, { name: 'read_note', args: { name: 'todo' } }] }, { text: 'ok' }] }]);
+  try {
+    const r = await turn(env, [user('Both notes?')]);
+    assert.equal(r.msg.stopReason, 'toolUse', r.msg.errorMessage);
+    assert.equal(r.msg.content.filter((c) => c.type === 'toolCall').length, 2);
+    assert.equal(statusRequests(env).length, 1);
+    assert.ok(r.waited < 60, `waited ${r.waited.toFixed(1)} ms`);
+  } finally { await env.service.close(); }
+});
+
+test('calls Claude Code answers itself send no control request: the turn waits for the next response as before', async () => {
+  const env = setup([{ steps: [{ toolCalls: [{ name: 'NoSuchTool', args: {} }] }, { text: 'after' }] }]);
+  try {
+    const r = await turn(env, [user('Go')]);
+    assert.equal(r.msg.stopReason, 'stop', r.msg.errorMessage);
+    assert.deepEqual(r.msg.content, [{ type: 'text', text: 'after' }]);
+    assert.equal(statusRequests(env).length, 0);
+  } finally { await env.service.close(); }
+});
+
+test('a billing report that comes before a late control response, within the ceiling, still stops a billed answer', async () => {
+  const env = setup([{ statusDelayMs: 150, steps: [{ overageInUse: true, billingDelayMs: 60, toolCalls: [call] }, { text: 'never' }] }], 'strict');
+  try {
+    const r = await turn(env, [user('Fruit on my note?')]);
+    assert.equal(r.msg.stopReason, 'error');
+    assert.match(r.msg.errorMessage!, /billed to Extra Usage/);
+    assert.deepEqual(r.msg.content, []);
+    assert.deepEqual(env.log().filter((l) => l.kind === 'mcp-result'), [], 'no tool result reached Claude Code');
+  } finally { await env.service.close(); }
+});
