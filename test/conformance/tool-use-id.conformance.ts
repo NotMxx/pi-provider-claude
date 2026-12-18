@@ -5,12 +5,13 @@
 // matching a call by name and arguments refused it ("pi has no pending call <tool> with these arguments") although pi had run
 // the tool. The provider now matches a call by the tool_use id Claude Code names in the call's `_meta` (ClaudeProcess,
 // TOOL_USE_ID = 'claudecode/toolUseId'), and keeps the name-and-arguments match for a call without it (a fallback this case
-// does not exercise: here the arguments differ, so only the id can match).
+// does not exercise: here the arguments differ, so only the id can match). Claude Code 2.1.352 no longer rewrites: the history it
+// sends back holds the text as the API sent it. The id match stays: it is harmless there and still needed by any pin that rewrites.
 //
 // This case would be red if a Claude Code update dropped `_meta`: the fallback would then refuse the rewritten call. The
 // provider's API does not expose the call's `_meta`, so the proof that it still arrives is the result: the call is answered with
 // pi's tool result, which with the arguments differing only the id can pair. A third check pins the rewrite itself, so that a
-// pin that stops rewriting (the id path is then unneeded but harmless) is noticed.
+// pin that starts rewriting again is noticed.
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { after, before, test } from 'node:test';
@@ -67,7 +68,7 @@ async function turn(s: ClaudeService, messages: Message[]): Promise<AssistantMes
   return message;
 }
 
-test('a call whose argument holds the text backslash-u-2060: pi gets the text as the API sent it, its result answers the call (matched by tool_use id), and Claude Code sends the character back in the history', async (t) => {
+test('a call whose argument holds the text backslash-u-2060: pi gets the text as the API sent it, its result answers the call (matched by tool_use id), and Claude Code sends the same text back in the history', async (t) => {
   const made = fakeInstall(binary, api.url);
   roots.push(made.root);
   const s = openClaudeService({ paths: made.paths, binary: async () => made.binary, settings: () => SETTINGS });
@@ -103,9 +104,9 @@ test('a call whose argument holds the text backslash-u-2060: pi gets the text as
   assert.match(JSON.stringify(results[0].content), new RegExp(PI_RESULT));
   assert.doesNotMatch(JSON.stringify(results[0].content), /no pending call/);
 
-  // 3. The Claude Code behaviour that made the id match necessary: the tool_use input in the history it sends back holds the character.
+  // 3. Since 2.1.352 the tool_use input in the history Claude Code sends back is the API's text; 2.1.347 and 2.1.348 put the character there.
   const use = next.at(-2).content.find((b: any) => b.type === 'tool_use');
   assert.equal(use.id, TOOL_USE);
   t.diagnostic(`tool_use input Claude Code sent back: ${JSON.stringify(use.input)} (codes ${[...use.input.name].map((c: string) => c.codePointAt(0)!.toString(16)).join(' ')})`);
-  assert.deepEqual(use.input, { name: `note${CHARACTER}end` }, 'Claude Code no longer rewrites the text to the character: the id match may be unneeded (pin changed)');
+  assert.deepEqual(use.input, { name: NAME }, 'Claude Code rewrites the text again: only the tool_use id can match the call (pin changed)');
 });
