@@ -397,7 +397,7 @@ test('settings: Claude Code context is switched and saved, and the menu comes ba
     menu('off', 'ask', 'on'),
   ]);
   assert.deepEqual(owner.printed, [
-    `Claude Code context: ${CONTEXT_ON}; it applies from the next Claude turn.`,
+    `Claude Code context: on (Claude Code keeps its own system prompt and pi's is added to it); it applies from the next Claude turn.`,
     `Claude Code context: ${CONTEXT_OFF}; it applies from the next Claude turn.`,
   ]);
   assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: false, idleCompaction: '200k', apiCost: false });
