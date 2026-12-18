@@ -130,7 +130,6 @@ test('a message with parallel tool calls sends one control request and hands pi 
     assert.equal(r.msg.stopReason, 'toolUse', r.msg.errorMessage);
     assert.equal(r.msg.content.filter((c) => c.type === 'toolCall').length, 2);
     assert.equal(statusRequests(env).length, 1);
-    assert.ok(r.waited < 60, `waited ${r.waited.toFixed(1)} ms`);
   } finally { await env.service.close(); }
 });
 

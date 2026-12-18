@@ -283,3 +283,19 @@ nodeTest('a control request that is never answered is dropped when its signal ab
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(written.join('').split('\n').filter((l) => l.includes('mcp_status')).length, before);
 });
+
+test('next hands back what is already queued before it honours an aborted signal, so a billing report read before the wait ends is never dropped', { timeout: 10_000 }, async () => {
+  const root = scratch();
+  const claudePath = join(root, 'claude');
+  // The report and the answer that ends the billing wait, written in one chunk, as Claude Code writes them back to back.
+  writeFileSync(claudePath, `#!/bin/sh\nprintf '%s\\n%s\\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}' '{"type":"system","subtype":"status"}'\ncat >/dev/null\n`);
+  chmodSync(claudePath, 0o755);
+  const proc = new ClaudeProcess({ claudePath, env: { PATH: process.env.PATH ?? '' }, model: 'm', systemPrompt: 'p', tools: [], cwd: root, runDir: join(root, 'run') });
+  try {
+    assert.equal((await proc.next()).type, 'rate_limit_event');
+    await new Promise((r) => setTimeout(r, 200));
+    const ended = AbortSignal.abort();
+    assert.equal((await proc.next(ended)).type, 'system', 'the queued line comes back although the signal is aborted');
+    await assert.rejects(proc.next(ended), 'with nothing queued, the aborted signal ends the wait');
+  } finally { await proc.stop(); }
+});
