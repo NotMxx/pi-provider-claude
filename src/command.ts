@@ -61,7 +61,7 @@ export const COMMANDS = {
   'claude-logout': { args: '', text: 'Sign out and forget the Claude Code login' },
   'claude-status': { args: '', text: 'Show Claude Code\'s version, whether you are signed in, the plan usage, the settings and where this plugin was installed from' },
   'claude-settings': { args: '', text: 'Choose the settings: Claude Code context, Extra Usage, the web tools, the context window, the trace, idle compaction and the API-equivalent cost' },
-  'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes (and how long they took to start) and cache breaks with their reasons, system-prompt reminders, failed turns by cause, tool calls answered, cache plateaus, plan usage and cost (needs Trace on in /claude-settings)' },
+  'claude-trace': { args: '', text: 'Summarize this pi session\'s trace: turns, cache usage, new processes (why there was no warm one, and how long they took to start) and cache breaks with their reasons, call and phase times, one-shot calls, process age and memory, Extra Usage, system-prompt reminders, failed turns by cause, tool calls answered, cache plateaus, plan usage and cost (needs Trace on in /claude-settings)' },
 } as const;
 export type CommandName = keyof typeof COMMANDS;
 

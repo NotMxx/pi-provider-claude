@@ -578,6 +578,10 @@ function recordTurns(paths: DataPaths, session: string | undefined) {
   at('turn', { session, model: 'claude-opus-5-5', messages: 5 });
   at('decision', { decision: 'continued-user-input', process: 'aaaaaaaa' });
   at('turn-end', { process: 'aaaaaaaa', input: 1, output: 2, cacheRead: 61_000, cacheWrite: 400, stopReason: 'stop', ms: 5 });
+  at('turn', { session, model: 'claude-opus-5-5', messages: 7 });
+  at('skip', { process: 'aaaaaaaa', reason: 'config-change', changed: ['effort'] });
+  at('decision', { decision: 'new-process', process: 'bbbbbbbb', contextReused: false, contextMiss: 'other-day' });
+  at('turn-end', { process: 'bbbbbbbb', input: 1, output: 2, cacheRead: 1_000, cacheWrite: 60_000, stopReason: 'stop', ms: 5 });
   at('process-end', { process: 'aaaaaaaa', cause: 'idle-timeout', code: null, signal: null });
 }
 
@@ -590,10 +594,11 @@ test('/claude-trace summarizes the current session\'s trace file, with a UI, and
   assert.equal(owner.printed.length, 1);
   const [text] = owner.printed as [string];
   const file = join(paths.traceDir, traceFileName('sess-1'));
-  assert.match(text, new RegExp(`^Claude trace of this pi session: ${file}\\nTurns: 2\\nCache: 61,000 tokens read, 61,400 written\\nNew processes: 1\\n`));
+  assert.match(text, new RegExp(`^Claude trace of this pi session: ${file}\\nTurns: 3\\nCache: 62,000 tokens read, 121,400 written\\nCalls: 3 in 3 prompts; tool rounds per prompt: median 0, mean 0\\.0, most 0\\nCall time, median / 90th percentile: answer 5 ms / 5 ms \\(1 call\\), new process 5 ms / 5 ms \\(2 calls\\)\\nNew processes: 2\\n`));
   assert.match(text, /aaaaaaaa  no warm process \(context notes: other-day\)\n/);
-  assert.match(text, /Cache breaks \(more than 20,000 tokens written, and more than read\): 1, 61,000 tokens rewritten\n  \S+  61,000 tokens  new-process \(context notes: other-day\)\n/);
-  assert.match(text, /\nProcess ends: idle-timeout 1\nAPI-equivalent cost: not priced on any of the 2 turns \(the setting was off, or the trace is from before it\)$/); // the recorded turns have no `priced` field
+  assert.match(text, /bbbbbbbb  config-change \(effort\) \(context notes: other-day\)\n/);
+  assert.match(text, /Cache breaks \(more than 10,000 tokens, and more than 25%, of what the call before had cached were not read\): 1, 60,400 tokens not read\n  \S+  60,400 tokens not read \(60,000 written\)  config-change \(effort\); new-process \(context notes: other-day\)\n/);
+  assert.match(text, /\nProcess ends: idle-timeout 1\nAPI-equivalent cost: not priced on any of the 3 turns \(the setting was off, or the trace is from before it\)$/); // the recorded turns have no `priced` field
   assert.doesNotMatch(text, /claude-opus-5-5|sess-1\b(?!\.jsonl)/, 'metadata only: no model or session text beyond the file name');
   assert.deepEqual(owner.menus, [], 'nothing is asked');
 });
@@ -606,7 +611,7 @@ test('without a UI /claude-trace prints the same text; with no session it reads 
   assert.equal(await runCommand('claude-trace', '', withUi, paths), 0);
   assert.equal(await runCommand('claude-trace', '', noUi, paths), 0);
   assert.deepEqual(noUi.printed, withUi.printed);
-  assert.match(noUi.printed[0]!, /no-session\.jsonl\nTurns: 2\n/);
+  assert.match(noUi.printed[0]!, /no-session\.jsonl\nTurns: 3\n/);
 });
 
 test('with no trace file /claude-trace says how to turn the trace on when it is off, and that there are no turns yet when it is on', async () => {

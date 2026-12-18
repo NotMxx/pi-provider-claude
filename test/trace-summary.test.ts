@@ -10,7 +10,7 @@ const end = (t: string, cacheRead: number, cacheWrite: number, process = 'aaaaaa
 const TRACE = [
   turn('2026-12-14T06:00:00.000Z'),
   line('2026-12-14T06:00:00.100Z', 'decision', { decision: 'new-process', process: 'aaaaaaaa', contextReused: false, contextMiss: 'none-kept' }),
-  end('2026-12-14T06:00:05.000Z', 0, 60_000), // a break: the first turn writes the whole prefix
+  end('2026-12-14T06:00:05.000Z', 0, 60_000), // the first turn writes the whole prefix: nothing before it to lose
   turn('2026-12-14T06:01:00.000Z'),
   line('2026-12-14T06:01:00.050Z', 'decision', { decision: 'continued-user-input', process: 'aaaaaaaa', messages: 1 }),
   end('2026-12-14T06:01:03.000Z', 60_000, 500),
@@ -18,12 +18,12 @@ const TRACE = [
   line('2026-12-14T06:02:00.020Z', 'skip', { process: 'aaaaaaaa', reason: 'config-change', changed: ['maxTokens', 'effort'] }),
   line('2026-12-14T06:02:00.030Z', 'skip', { process: 'cccccccc', reason: 'history-prefix-mismatch', index: 4 }),
   line('2026-12-14T06:02:00.040Z', 'decision', { decision: 'new-process', process: 'bbbbbbbb', contextReused: true }),
-  end('2026-12-14T06:02:09.000Z', 20_000, 45_000, 'bbbbbbbb'), // a break
+  end('2026-12-14T06:02:09.000Z', 20_000, 45_000, 'bbbbbbbb'), // a break: 60,500 were cached before it, 20,000 are read
   turn('2026-12-14T06:03:00.000Z'),
   line('2026-12-14T06:03:00.020Z', 'decision', { decision: 'continued-tool-results', process: 'bbbbbbbb', results: 1 }),
-  end('2026-12-14T06:03:02.000Z', 30_000, 30_000), // writes as much as it reads: not a break (not more than read, and under the floor)
+  end('2026-12-14T06:03:02.000Z', 65_000, 500, 'bbbbbbbb'), // reads all that was cached before it: no break
   turn('2026-12-14T06:04:00.000Z'),
-  end('2026-12-14T06:04:02.000Z', 10_000, 20_000), // exactly 20,000 is not over the floor
+  end('2026-12-14T06:04:02.000Z', 65_500, 20_000, 'bbbbbbbb'), // the conversation grows by 20,000: not a break, however much it writes
   line('2026-12-14T06:05:00.000Z', 'process-end', { process: 'aaaaaaaa', cause: 'idle-timeout', code: null, signal: null }),
   line('2026-12-14T06:05:01.000Z', 'process-end', { process: 'bbbbbbbb', cause: 'idle-timeout', code: null, signal: null }),
   line('2026-12-14T06:05:02.000Z', 'process-end', { process: 'cccccccc', cause: 'exit', code: 1, signal: null }),
@@ -32,15 +32,15 @@ const TRACE = [
 test('the summary counts turns and cache, new processes with their reasons, cache breaks and process ends', () => {
   const s = summarizeTrace(TRACE);
   assert.equal(s.turns, 5);
-  assert.equal(s.cacheRead, 120_000);
-  assert.equal(s.cacheWrite, 155_500);
+  assert.equal(s.cacheRead, 210_500);
+  assert.equal(s.cacheWrite, 126_000);
   assert.deepEqual(s.newProcesses, [
     { t: '2026-12-14T06:00:00.100Z', process: 'aaaaaaaa', reasons: ['no warm process (context notes: none-kept)'] },
     { t: '2026-12-14T06:02:00.040Z', process: 'bbbbbbbb', reasons: ['config-change (maxTokens, effort)', 'history-prefix-mismatch (first difference at message 4)'] },
   ]);
-  assert.deepEqual(s.breaks.map((b) => [b.t, b.tokens]), [['2026-12-14T06:00:05.000Z', 60_000], ['2026-12-14T06:02:09.000Z', 45_000]]);
-  assert.deepEqual(s.breaks[1]!.reasons, ['config-change (maxTokens, effort)', 'history-prefix-mismatch (first difference at message 4)', 'new-process']);
-  assert.equal(s.tokensLost, 105_000);
+  assert.deepEqual(s.breaks.map((b) => [b.t, b.tokens]), [['2026-12-14T06:02:09.000Z', 40_500]]);
+  assert.deepEqual(s.breaks[0]!.reasons, ['config-change (maxTokens, effort)', 'history-prefix-mismatch (first difference at message 4)', 'new-process']);
+  assert.equal(s.tokensLost, 40_500);
   assert.deepEqual(s.ends, { 'idle-timeout': 2, exit: 1 });
   assert.equal(s.malformed, 0);
   assert.equal(s.truncated, false);
@@ -50,7 +50,6 @@ test('a new process says whether it resumed natively or was rebuilt, and why not
   const text = [
     turn('2026-12-14T06:00:00.000Z'),
     line('2026-12-14T06:00:00.100Z', 'decision', { decision: 'new-process', process: 'aaaaaaaa', resume: 'native', resumedMessages: 4 }),
-    end('2026-12-14T06:00:05.000Z', 0, 60_000),
     turn('2026-12-14T06:01:00.000Z'),
     line('2026-12-14T06:01:00.100Z', 'decision', { decision: 'new-process', process: 'bbbbbbbb', resume: 'rebuilt', nativeMiss: 'history-mismatch', contextMiss: 'none-kept' }),
     turn('2026-12-14T06:02:00.000Z'),
@@ -119,13 +118,14 @@ test('the text shows the file, the totals, each new process, each break with its
   assert.equal(text, [
     'Claude trace of this pi session: /data/trace/s.jsonl',
     'Turns: 5',
-    'Cache: 120,000 tokens read, 155,500 written',
+    'Cache: 210,500 tokens read, 126,000 written',
+    'Calls: 5 in 5 prompts; tool rounds per prompt: median 0, mean 0.0, most 0',
+    'Call time, median / 90th percentile: answer 5 ms / 5 ms (3 calls), new process 5 ms / 5 ms (2 calls)',
     'New processes: 2',
     '  2026-12-14T06:00:00.100Z  aaaaaaaa  no warm process (context notes: none-kept)',
     '  2026-12-14T06:02:00.040Z  bbbbbbbb  config-change (maxTokens, effort); history-prefix-mismatch (first difference at message 4)',
-    'Cache breaks (more than 20,000 tokens written, and more than read): 2, 105,000 tokens rewritten',
-    '  2026-12-14T06:00:05.000Z  60,000 tokens  new-process (context notes: none-kept)',
-    '  2026-12-14T06:02:09.000Z  45,000 tokens  config-change (maxTokens, effort); history-prefix-mismatch (first difference at message 4); new-process',
+    'Cache breaks (more than 10,000 tokens, and more than 25%, of what the call before had cached were not read): 1, 40,500 tokens not read',
+    '  2026-12-14T06:02:09.000Z  40,500 tokens not read (45,000 written)  config-change (maxTokens, effort); history-prefix-mismatch (first difference at message 4); new-process',
     'Process ends: idle-timeout 2, exit 1',
     'API-equivalent cost: not priced on any of the 5 turns (the setting was off, or the trace is from before it)', // the turns have no `priced` field
     '1 line could not be read and was ignored.',
@@ -137,15 +137,17 @@ test('a trace without breaks, new processes or ends says so, and long lists are 
   assert.match(quiet, /^New processes: 0$/m);
   assert.match(quiet, /^Cache breaks .*: none$/m);
   assert.match(quiet, /^Process ends: none$/m);
-  const many = Array.from({ length: 30 }, (_, i) => [turn(`2026-12-14T06:${String(i).padStart(2, '0')}:00.000Z`), end(`2026-12-14T06:${String(i).padStart(2, '0')}:01.000Z`, 0, 30_000)]).flat().join('\n');
+  const many = Array.from({ length: 31 }, (_, i) => [turn(`2026-12-14T06:${String(i).padStart(2, '0')}:00.000Z`), end(`2026-12-14T06:${String(i).padStart(2, '0')}:01.000Z`, 0, 30_000)]).flat().join('\n');
   const text = formatTraceSummary(summarizeTrace(many), 'f');
-  assert.match(text, /Cache breaks .*: 30, 900,000 tokens rewritten/);
+  assert.match(text, /Cache breaks .*: 30, 900,000 tokens not read/); // the first call has nothing before it; each later one read none of the 30,000 before
   assert.match(text, /\.\.\. and 10 more/);
   assert.ok(text.length < 8000, 'fits one print');
 });
 
 test('each cache break shows the API\'s cache miss reason when it reported one, and a turn that is not a break does not', () => {
   const trace = [
+    turn('2026-12-14T05:59:00.000Z'),
+    line('2026-12-14T05:59:03.000Z', 'turn-end', { cacheRead: 100_000, cacheWrite: 0, stopReason: 'stop' }),
     turn('2026-12-14T06:00:00.000Z'),
     line('2026-12-14T06:00:00.100Z', 'decision', { decision: 'new-process', process: 'aaaaaaaa', contextReused: true }),
     line('2026-12-14T06:00:05.000Z', 'turn-end', { cacheRead: 46_000, cacheWrite: 60_000, stopReason: 'stop', cacheMissReason: 'previous_message_not_found' }),
@@ -161,8 +163,8 @@ test('each cache break shows the API\'s cache miss reason when it reported one, 
   const s = summarizeTrace(trace);
   assert.deepEqual(s.breaks.map((b) => b.cacheMissReason), ['previous_message_not_found', undefined, undefined, undefined]);
   const text = formatTraceSummary(s, '/data/trace/s.jsonl');
-  assert.match(text, /^  2026-12-14T06:00:05\.000Z  60,000 tokens  new-process  \(API cache miss reason: previous_message_not_found\)$/m);
-  assert.match(text, /^  2026-12-14T06:02:03\.000Z  50,000 tokens  no reason recorded$/m, 'no reported reason adds nothing');
+  assert.match(text, /^  2026-12-14T06:00:05\.000Z  54,000 tokens not read \(60,000 written\)  no warm process: no process end recorded; 57\.0 s since the last call; new-process  \(API cache miss reason: previous_message_not_found\)$/m);
+  assert.match(text, /^  2026-12-14T06:02:03\.000Z  105,500 tokens not read \(50,000 written\)  no reason recorded$/m, 'no reported reason adds nothing');
   assert.equal((text.match(/API cache miss reason/g) ?? []).length, 1);
   assert.ok(!text.includes('ignored_here') && !text.includes('free text'));
 });
