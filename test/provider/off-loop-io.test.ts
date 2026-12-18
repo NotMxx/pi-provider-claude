@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { inspectTranscript, keepTranscript, markOf, restoreTranscript, WRITE_SLICE } from '../../src/provider/context.ts';
 import { ClaudeProcess } from '../../src/provider/claude-process.ts';
-import { assertMode } from '../fixtures/platform.ts';
+import { assertMode, REPLACE_OPEN_FILE, scriptTest } from '../fixtures/platform.ts';
 
 const roots: string[] = [];
 after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -56,7 +56,7 @@ test('keepTranscript keeps nothing for a process none of whose marks are in the 
   assert.deepEqual(readdirSync(dir).map((n) => [n, readFileSync(join(dir, n), 'utf8')]), before);
 });
 
-test('a reader that polls while a transcript is replaced finds the old one or the new one, whole, and an index only after the transcript it names', async () => {
+test('a reader that polls while a transcript is replaced finds the old one or the new one, whole, and an index only after the transcript it names', { skip: REPLACE_OPEN_FILE }, async () => {
   const dir = join(scratch(), 'transcripts');
   const old = record(20_000, [1], 'old ');
   const fresh = record(20_000, [2], 'new ');
@@ -146,7 +146,7 @@ function ending(onRecord: ConstructorParameters<typeof ClaudeProcess>[0]['onReco
   return { proc, file, root };
 }
 
-test('exited resolves only after what onRecord returned has settled, and the record and marks are removed after it', { timeout: 10_000 }, async () => {
+scriptTest('exited resolves only after what onRecord returned has settled, and the record and marks are removed after it', { timeout: 10_000 }, async () => {
   let handed: [string, string] | undefined;
   let finished = false;
   let fileAtHandover: boolean | undefined;
@@ -167,7 +167,7 @@ test('exited resolves only after what onRecord returned has settled, and the rec
   assert.deepEqual(readdirSync(join(made.root, 'run')), [], 'and its mark');
 });
 
-test('an onRecord that throws or rejects never stops the process from ending, and its record is removed all the same', { timeout: 10_000 }, async () => {
+scriptTest('an onRecord that throws or rejects never stops the process from ending, and its record is removed all the same', { timeout: 10_000 }, async () => {
   const sync = ending(() => { throw new Error('disk full'); });
   await sync.proc.stop();
   assert.equal(sync.proc.alive, false);
@@ -178,7 +178,7 @@ test('an onRecord that throws or rejects never stops the process from ending, an
   assert.equal(existsSync(later.file), false);
 });
 
-test('the record is read off the loop: the loop turns before onRecord is called', { timeout: 10_000 }, async () => {
+scriptTest('the record is read off the loop: the loop turns before onRecord is called', { timeout: 10_000 }, async () => {
   let ticks = 0;
   let atHandover: number | undefined;
   const made = ending(() => { atHandover = ticks; }, `{"type":"user","text":"${'x'.repeat(30_000_000)}"}\n`);
@@ -189,7 +189,7 @@ test('the record is read off the loop: the loop turns before onRecord is called'
   assert.ok(atHandover !== undefined && atHandover >= 1, `the loop turned ${atHandover} times before the handover`);
 });
 
-test('a process with no record to keep ends as before', { timeout: 10_000 }, async () => {
+scriptTest('a process with no record to keep ends as before', { timeout: 10_000 }, async () => {
   let called = false;
   const made = ending(() => { called = true; });
   rmSync(made.file);
