@@ -103,3 +103,22 @@ for (const statusReply of ['none', 'error'] as const) {
     } finally { await env.service.close(); }
   });
 }
+
+test('a process that exits right after a message that calls tools ends the turn without an unhandled rejection or a hang', async () => {
+  const env = setup([{ steps: [{ toolCalls: [call], exitAfterMessage: true }] }]);
+  const seen: unknown[] = [];
+  const on = (e: unknown) => seen.push(e);
+  process.on('unhandledRejection', on);
+  process.on('uncaughtException', on);
+  try {
+    const r = await turn(env, [user('Go')]);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(r.msg.stopReason === 'toolUse' || r.msg.stopReason === 'error', `${r.msg.stopReason}: ${r.msg.errorMessage}`);
+    assert.ok(r.waited < 2_000, `ended after ${r.waited.toFixed(1)} ms`);
+    assert.deepEqual(seen, [], 'nothing was left unhandled');
+  } finally {
+    process.off('unhandledRejection', on);
+    process.off('uncaughtException', on);
+    await env.service.close();
+  }
+});

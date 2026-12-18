@@ -960,31 +960,38 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       // A response with calls for pi also asks Claude Code something: it writes the billing report before it
       // answers, so its answer ends the wait, and the ceiling stays for the answer that never comes (or comes as an error).
       const ended = new AbortController();
+      // The request is dropped when the wait is over (`finished`), so one that is never answered does not stay pending.
+      const finished = new AbortController();
       if (!unbounded && calls.length > 0) {
-        void proc.request({ subtype: 'mcp_status' }).then((r) => { if (r?.subtype === 'success') ended.abort(); });
+        // `request` does not reject; the handler keeps it so whatever happens, and only a success ends the wait.
+        proc.request({ subtype: 'mcp_status' }, finished.signal).then((r) => { if (r?.subtype === 'success') ended.abort(); }, () => {});
       }
       const wait = unbounded ? undefined : AbortSignal.any([AbortSignal.timeout(BILLING_WAIT_MS), ended.signal]);
       let continues = false;
-      for (;;) {
-        let e: any;
-        try {
-          const stop = [signal, wait].filter((s): s is AbortSignal => s !== undefined);
-          e = await proc.next(stop.length > 1 ? AbortSignal.any(stop) : stop[0]);
-        } catch (error) {
-          // Only the end of the wait ends it quietly.
-          if (signal?.aborted || !wait?.aborted) throw error;
-          break;
+      try {
+        for (;;) {
+          let e: any;
+          try {
+            const stop = [signal, wait].filter((s): s is AbortSignal => s !== undefined);
+            e = await proc.next(stop.length > 1 ? AbortSignal.any(stop) : stop[0]);
+          } catch (error) {
+            // Only the end of the wait ends it quietly.
+            if (signal?.aborted || !wait?.aborted) throw error;
+            break;
+          }
+          if (e === undefined || e.type === 'exit') break;
+          // The next response itself: it is read, with its hook, by the loop that streams it.
+          if (e.type === 'stream_event' && e.event?.type === 'message_start' && !e.parent_tool_use_id) { proc.unread(e); continues = true; break; }
+          await opts.onProviderStreamEvent?.(e, model);
+          noteEntry(e);
+          if (e.type === 'result') break;
+          if (e.type === 'rate_limit_event') await billing(e.rate_limit_info ?? {});
+          else if ((e.type === 'user' && e.isSynthetic === true) || (e.type === 'system' && e.subtype === 'status' && e.status === 'requesting')) { continues = true; break; }
         }
-        if (e === undefined || e.type === 'exit') break;
-        // The next response itself: it is read, with its hook, by the loop that streams it.
-        if (e.type === 'stream_event' && e.event?.type === 'message_start' && !e.parent_tool_use_id) { proc.unread(e); continues = true; break; }
-        await opts.onProviderStreamEvent?.(e, model);
-        noteEntry(e);
-        if (e.type === 'result') break;
-        if (e.type === 'rate_limit_event') await billing(e.rate_limit_info ?? {});
-        else if ((e.type === 'user' && e.isSynthetic === true) || (e.type === 'system' && e.subtype === 'status' && e.status === 'requesting')) { continues = true; break; }
+        if (proc.overage) await guard();
+      } finally {
+        finished.abort();
       }
-      if (proc.overage) await guard();
       return continues;
     };
     /** The transcript entry an answer of the API wrote (its `uuid`; each block of an answer has an entry, the last one is the cut). */

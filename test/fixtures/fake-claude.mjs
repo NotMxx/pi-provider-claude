@@ -38,6 +38,7 @@
 // `limit` is a rate_limit_info sent with status `rejected`, followed by an error result, as when the plan limit is reached.
 // An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports; and `exitDelayMs`, how
 // long the process takes to exit once it is told to (an interrupt, or the end of its input): a slow retiring process.
+// `exitAfterMessage` ends the process right after the message and its billing report (exit code `crashCode`, default 3).
 // `initDelayMs` is how long `initialize` takes to answer: a slow process start.
 // `mcp_status` (the control request the extension sends after a message that calls tools, to learn when the billing report is
 // behind it) is answered with `{ mcpServers: [] }` as the real binary does; it comes after the billing report, which the fake writes
@@ -217,6 +218,8 @@ async function respond() {
     if (step.billingDelayMs) setTimeout(() => { out({ type: 'rate_limit_event', rate_limit_info: info }); log({ kind: 'late-billing' }); }, step.billingDelayMs);
     else out({ type: 'rate_limit_event', rate_limit_info: info });
   }
+  // `exitAfterMessage`: the process exits (with `crashCode`, default 3) right after the message and its billing report, before it reads anything more.
+  if (step.exitAfterMessage) process.exit(step.crashCode ?? 3);
   if (step.empty) {
     if (step.nudgeDelayMs) await sleep(step.nudgeDelayMs);
     // Claude Code asks again by itself: its nudge is a synthetic user message, merged into the user message of the next request.
