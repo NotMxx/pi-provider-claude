@@ -146,9 +146,55 @@ export function sessionFile(messages: AnthropicMessage[], cwd: string, model: st
   }), ...notes(i + 1)])].join('\n') + '\n';
 }
 
+/** Thrown by `plain` for a value the general `canonical` has to write: it is not plain JSON data. */
+const NOT_PLAIN = new Error('not plain JSON data');
+/** How deep `plain` goes; deeper data is left to `general`, well before either runs out of stack. */
+const PLAIN_DEPTH = 1000;
+
+/** A property name an object lists before all others, in numeric order: an array index (0 to 2 ** 32 - 2), as `Object.fromEntries` creates them. */
+const isIndex = (key: string) => /^(0|[1-9][0-9]{0,9})$/.test(key) && Number(key) < 4294967295;
+
+/**
+ * `canonical` of plain JSON data (strings, finite numbers, booleans, null, arrays, objects made by `{}` or `Object.create(null)`),
+ * written directly: `JSON.stringify` takes a slow path when it is given a replacer function. The text is the same: the keys
+ * sorted with `localeCompare`, array-index keys first in numeric order. Anything else (undefined, a function, a symbol, a bigint,
+ * a number that is not finite, an object of another class, anything with `toJSON`, data nested deeper than `PLAIN_DEPTH`) throws
+ * `NOT_PLAIN` and `general` writes it, so very deep data gives the text or the stack overflow it always gave.
+ */
+function plain(v: unknown, depth = 0): string {
+  switch (typeof v) {
+    case 'string': return JSON.stringify(v);
+    case 'boolean': return v ? 'true' : 'false';
+    case 'number': if (Number.isFinite(v)) return String(v); throw NOT_PLAIN;
+    case 'object': {
+      if (v === null) return 'null';
+      if (depth > PLAIN_DEPTH || 'toJSON' in v) throw NOT_PLAIN;
+      if (Array.isArray(v)) {
+        let text = '[';
+        for (let i = 0; i < v.length; i++) text += (i ? ',' : '') + plain(v[i], depth + 1);
+        return text + ']';
+      }
+      const proto = Object.getPrototypeOf(v);
+      if (proto !== Object.prototype && proto !== null) throw NOT_PLAIN;
+      const keys = Object.keys(v).sort((a, b) => a.localeCompare(b));
+      const indexes = keys.filter(isIndex).sort((a, b) => Number(a) - Number(b));
+      const ordered = indexes.length ? [...indexes, ...keys.filter((k) => !isIndex(k))] : keys;
+      const record = v as Record<string, unknown>;
+      let text = '{';
+      for (let i = 0; i < ordered.length; i++) text += (i ? ',' : '') + JSON.stringify(ordered[i]) + ':' + plain(record[ordered[i]!], depth + 1);
+      return text + '}';
+    }
+    default: throw NOT_PLAIN;
+  }
+}
+
 /** JSON with object keys sorted, so two equal objects compare equal whatever their key order. */
-export const canonical = (v: unknown): string => JSON.stringify(v, (_k, x) =>
+const general = (v: unknown): string => JSON.stringify(v, (_k, x) =>
   x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x);
+export const canonical = (v: unknown): string => {
+  // Whatever stopped `plain` (not plain data, or a value too deep or circular for it), `general` gives the answer or the error it always gave.
+  try { return plain(v); } catch { return general(v); }
+};
 
 /**
  * What a message says, without what pi adds around it (timestamps, usage, signatures). An answer is read as a run of
