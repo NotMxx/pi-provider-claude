@@ -27,7 +27,11 @@ const MAPS = ['properties', 'patternProperties', '$defs', 'definitions', 'depend
 const LISTS = ['anyOf', 'oneOf', 'allOf', 'prefixItems'];
 const SINGLE = ['items', 'additionalProperties', 'unevaluatedProperties', 'unevaluatedItems', 'contains', 'propertyNames', 'not', 'if', 'then', 'else'];
 /** Where a schema's meaning depends on the schemas around it (a branch that must fail, or the only one that matches): nothing is dropped inside. */
-const CONTEXT = new Set(['anyOf', 'oneOf', 'allOf', 'not', 'if', 'then', 'else', 'contains', 'dependentSchemas']);
+// `$defs` and `definitions` are in it too: a definition can be a branch through `$ref`. The keywords left out (`properties`, `items` and the
+// like) hold a schema that is checked on its own part of the value, where closing it decides nothing else.
+const CONTEXT = new Set(['anyOf', 'oneOf', 'allOf', 'not', 'if', 'then', 'else', 'contains', 'dependentSchemas', '$defs', 'definitions']);
+/** Keywords next to which a closed object still decides what matches (they add properties of their own, or check what is left). */
+const BESIDE = ['patternProperties', 'allOf', 'anyOf', 'oneOf', '$ref', 'unevaluatedProperties', 'dependentSchemas', 'if'];
 
 /** `{ anyOf: [{ const: 'a', type: 'string' }, { const: 'b', type: 'string' }] }` as `{ type: 'string', enum: ['a', 'b'] }`: the same set of values, shorter. */
 function collapseConsts(node: Json): Json {
@@ -69,7 +73,7 @@ export function slimSchema(schema: unknown, closed = true): unknown {
     const value = node[key];
     if (isObject(value) || (key === 'items' && Array.isArray(value))) node[key] = slimSchema(value, closed && !CONTEXT.has(key));
   }
-  if (closed && node.additionalProperties === false && isObject(node.properties) && Object.keys(node.properties).length > 0 && !('patternProperties' in node)) delete node.additionalProperties;
+  if (closed && node.additionalProperties === false && isObject(node.properties) && Object.keys(node.properties).length > 0 && !BESIDE.some((key) => key in node)) delete node.additionalProperties;
   node = collapseConsts(node);
   return node;
 }

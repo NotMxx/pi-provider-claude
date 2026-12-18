@@ -105,3 +105,13 @@ test('the input is not changed, and what is not a schema comes back as it is', (
   for (const value of [undefined, null, true, 7, 'text']) assert.equal(slimSchema(value), value);
   assert.deepEqual(slimSchema({}), {});
 });
+
+test('a closed object stays closed where it can decide which schema matches: inside $defs, and next to allOf, $ref or unevaluatedProperties', () => {
+  const closed = (extra: Record<string, unknown> = {}) => ({ type: 'object', properties: { a: { type: 'string' } }, additionalProperties: false, ...extra });
+  const defs = { type: 'object', properties: { x: { oneOf: [{ $ref: '#/$defs/A' }, { $ref: '#/$defs/B' }] } }, $defs: { A: closed(), B: closed() } };
+  assert.deepEqual(slimSchema(defs), defs, 'a definition can be a branch through $ref');
+  for (const sibling of [{ allOf: [{ properties: { b: { type: 'number' } } }] }, { $ref: '#/$defs/A' }, { unevaluatedProperties: false }]) {
+    const node = closed(sibling);
+    assert.equal((slimSchema(node) as Record<string, unknown>).additionalProperties, false, `kept next to ${Object.keys(sibling)[0]}`);
+  }
+});
