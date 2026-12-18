@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { parseRepeats, parseSizes, readOptions } from '../../bench/options.ts';
+import { isPartial, parseHosts, parseRepeats, parseScenarios, parseSizes, readOptions } from '../../bench/options.ts';
 
 const run = join(import.meta.dirname, '..', '..', 'bench', 'run.ts');
 const results = join(import.meta.dirname, '..', '..', 'bench', 'results');
@@ -29,14 +29,43 @@ test('the sizes are known sizes, both when unset, each once and in the order giv
   }
 });
 
-test('readOptions reads both from the environment', () => {
-  assert.deepEqual(readOptions({}), { repeats: 5, sizes: ['short', 'long'] });
-  assert.deepEqual(readOptions({ BENCH_REPEATS: '2', BENCH_SIZES: 'short' }), { repeats: 2, sizes: ['short'] });
-  assert.throws(() => readOptions({ BENCH_REPEATS: 'many' }), /BENCH_REPEATS/);
-  assert.throws(() => readOptions({ BENCH_SIZES: 'tiny' }), /BENCH_SIZES/);
+test('the hosts are known hosts, both when unset, each once and in the order given', () => {
+  assert.deepEqual(parseHosts(undefined), ['pi', 'gentle-shell']);
+  assert.deepEqual(parseHosts('gentle-shell'), ['gentle-shell']);
+  assert.deepEqual(parseHosts(' gentle-shell , pi '), ['gentle-shell', 'pi']);
+  assert.deepEqual(parseHosts('pi,pi'), ['pi']);
+  for (const bad of ['', 'gentle', 'pi,', 'pi,codex', ',']) {
+    assert.throws(() => parseHosts(bad), (error: Error) => /^BENCH_HOSTS must list hosts from: pi, gentle-shell/.test(error.message) && error.message.includes(JSON.stringify(bad)) && !error.message.includes('\n'), `rejects ${JSON.stringify(bad)}`);
+  }
 });
 
-for (const [name, value] of [['BENCH_REPEATS', 'many'], ['BENCH_REPEATS', '0'], ['BENCH_SIZES', 'tiny']] as const) {
+test('the scenarios are known scenarios, all of them when unset, each once and in the order given', () => {
+  assert.deepEqual(parseScenarios(undefined), ['conversation', 'email', 'quit', 'abort', 'rounds']);
+  assert.deepEqual(parseScenarios('rounds'), ['rounds']);
+  assert.deepEqual(parseScenarios(' abort , email,abort'), ['abort', 'email']);
+  for (const bad of ['', 'orphans', 'email,', ',', 'Email']) {
+    assert.throws(() => parseScenarios(bad), (error: Error) => /^BENCH_SCENARIOS must list scenarios from: conversation, email, quit, abort, rounds/.test(error.message) && error.message.includes(JSON.stringify(bad)) && !error.message.includes('\n'), `rejects ${JSON.stringify(bad)}`);
+  }
+});
+
+test('readOptions reads all four from the environment', () => {
+  assert.deepEqual(readOptions({}), { repeats: 5, sizes: ['short', 'long'], hosts: ['pi', 'gentle-shell'], scenarios: ['conversation', 'email', 'quit', 'abort', 'rounds'] });
+  assert.deepEqual(readOptions({ BENCH_REPEATS: '2', BENCH_SIZES: 'short', BENCH_HOSTS: 'pi', BENCH_SCENARIOS: 'email,rounds' }), { repeats: 2, sizes: ['short'], hosts: ['pi'], scenarios: ['email', 'rounds'] });
+  assert.throws(() => readOptions({ BENCH_REPEATS: 'many' }), /BENCH_REPEATS/);
+  assert.throws(() => readOptions({ BENCH_SIZES: 'tiny' }), /BENCH_SIZES/);
+  assert.throws(() => readOptions({ BENCH_HOSTS: 'vim' }), /BENCH_HOSTS/);
+  assert.throws(() => readOptions({ BENCH_SCENARIOS: 'sleep' }), /BENCH_SCENARIOS/);
+});
+
+test('only the full run, 5 repeats or more of everything on every project, is not partial', () => {
+  const full = readOptions({});
+  assert.equal(isPartial(full), false);
+  assert.equal(isPartial(readOptions({ BENCH_REPEATS: '8' })), false);
+  for (const env of [{ BENCH_REPEATS: '4' }, { BENCH_SIZES: 'short' }, { BENCH_HOSTS: 'pi' }, { BENCH_SCENARIOS: 'email' }]) assert.equal(isPartial(readOptions(env)), true, JSON.stringify(env));
+  assert.equal(isPartial(full, ['ours']), true, 'some projects');
+});
+
+for (const [name, value] of [['BENCH_REPEATS', 'many'], ['BENCH_REPEATS', '0'], ['BENCH_SIZES', 'tiny'], ['BENCH_HOSTS', 'vim'], ['BENCH_SCENARIOS', 'sleep']] as const) {
   test(`npm run bench with ${name}=${value} stops before installing anything: one line, exit code 1, no result file`, () => {
     const before = existsSync(results) ? readdirSync(results).sort() : [];
     const started = Date.now();

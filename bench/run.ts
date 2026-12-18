@@ -1,26 +1,27 @@
 // `npm run bench`: installs the projects, runs the scenario through each, and writes bench/results/<date>.{json,md}.
 //
-// Phase 1 (network): pi, the projects (`--ignore-scripts`, each in its own new folder under the OS temp folder) and the pinned
-// Claude Code binary are fetched. Phase 2 (no network): `measure.ts` runs inside a bubblewrap sandbox that has no network but
+// Phase 1 (network): pi, Gentle Shell (`gentle-pi` at the version in .github/gentle-shell-version.json), the projects (`--ignore-scripts`, each in
+// its own new folder under the OS temp folder) and the pinned Claude Code binary are fetched. Phase 2 (no network): `measure.ts` runs inside a bubblewrap sandbox that has no network but
 // loopback and no view of the real home folder, with a scratch HOME, a made-up sign-in and no credential in the environment.
 // Without bubblewrap only our own extension runs, unless BENCH_UNSANDBOXED=1 says the other projects may run on the bare host.
 //
-// BENCH_REPEATS (a positive whole number, default 5), BENCH_SIZES (short,long; an invalid one stops the run at once, exit code 1), BENCH_ONLY (project ids, comma-separated), BENCH_UNSANDBOXED=1,
+// BENCH_REPEATS (a positive whole number, default 5), BENCH_SIZES (short,long), BENCH_HOSTS (pi,gentle-shell), BENCH_SCENARIOS (conversation,email,quit,abort,rounds);
+// an invalid one stops the run at once, exit code 1. BENCH_ONLY (project ids, comma-separated), BENCH_UNSANDBOXED=1,
 // BENCH_KEEP=1 (keep the install folders, `ppc-bench-*` in the OS temp folder, to look at them).
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { arch, cpus, platform, release, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { CLAUDE_CODE_VERSION } from '../src/env.ts';
 import { pinnedBinary } from '../test/conformance/claude.ts';
 import { findPath, scrubPaths } from './metrics.ts';
-import type { Plan, RunRecord } from './measure.ts';
+import { HOST_NOTES } from './hosts.ts';
+import type { Output, Plan } from './measure.ts';
 import type { Diagnosis } from './probe.ts';
 import { PROJECTS, type Project } from './projects.ts';
 import { render, type Result } from './report.ts';
-import { readOptions } from './options.ts';
+import { isPartial, readOptions } from './options.ts';
 import { sandboxAvailable, sandboxed } from './sandbox.ts';
-import { SIZES } from './scenario.ts';
 
 const PI_VERSION = '1.10.0';
 const root = resolve(import.meta.dirname, '..');
@@ -35,7 +36,7 @@ try {
   log(`bench: ${(error as Error).message}`);
   process.exit(1);
 }
-const { repeats, sizes } = options;
+const { repeats, sizes, hosts, scenarios } = options;
 const only = process.env.BENCH_ONLY?.split(',').map((s) => s.trim());
 
 /** Runs a command to completion and returns its stdout; a failure throws with its stderr. */
@@ -51,22 +52,26 @@ const created: string[] = [];
 /** A new, empty folder under the OS temp folder; the run removes it at the end unless BENCH_KEEP=1. */
 const fresh = (name: string) => { const dir = mkdtempSync(join(tmpdir(), `ppc-bench-${name}-`)); created.push(dir); return dir; };
 
-/** Installs from npm (an exact version) or an exact git commit, scripts off, into a new folder; returns the package's folder. */
+/** Installs an npm package at an exact version, scripts off, into a new folder; returns the package's folder. */
+function installNpm(name: string, version: string): { dir: string; packageDir: string; notes: Record<string, string | undefined> } {
+  const dir = fresh(name.replace(/[^\w-]/g, '-'));
+  run('npm', ['install', '--prefix', dir, '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', `${name}@${version}`]);
+  const packageDir = join(dir, 'node_modules', name);
+  const lock = readJson(join(dir, 'package-lock.json'));
+  return { dir, packageDir, notes: {
+    version: readJson(join(packageDir, 'package.json')).version,
+    integrity: lock.packages?.[`node_modules/${name}`]?.integrity,
+    gitHead: run('npm', ['view', `${name}@${version}`, 'gitHead']).trim() || undefined,
+    agentSdk: sdkVersion(dir),
+  } };
+}
+
+/** Installs a project from npm (an exact version) or an exact git commit, scripts off, into a new folder; returns the package's folder. */
 function install(project: Project): { dir: string; packageDir: string; notes: Record<string, string | undefined> } {
   const source = project.source;
   if (source.kind === 'local') return { dir: root, packageDir: root, notes: { version: readJson(join(root, 'package.json')).version } };
+  if (source.kind === 'npm') return installNpm(source.name, source.version);
   const dir = fresh(project.id);
-  if (source.kind === 'npm') {
-    run('npm', ['install', '--prefix', dir, '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', `${source.name}@${source.version}`]);
-    const packageDir = join(dir, 'node_modules', source.name);
-    const lock = readJson(join(dir, 'package-lock.json'));
-    return { dir, packageDir, notes: {
-      version: readJson(join(packageDir, 'package.json')).version,
-      integrity: lock.packages?.[`node_modules/${source.name}`]?.integrity,
-      gitHead: run('npm', ['view', `${source.name}@${source.version}`, 'gitHead']).trim() || undefined,
-      agentSdk: sdkVersion(dir),
-    } };
-  }
   const checkout = join(dir, 'checkout');
   mkdirSync(checkout);
   run('git', ['init', '-q'], checkout);
@@ -113,6 +118,29 @@ async function main(): Promise<void> {
   const cells: Plan['cells'] = [];
   const diagnose: Plan['cells'] = [];
   const readonly = [root, piDir, dirname(claude)];
+
+  // The hosts every cell runs in: pi as installed above, and Gentle Shell (`gentle-pi`, the version the contract tests pin), installed like the projects.
+  const hostEntries: Result['hosts'] = [];
+  let gentleShell: string | undefined;
+  for (const id of hosts) {
+    if (id === 'pi') { hostEntries.push({ id, name: 'pi', version: PI_VERSION, how: HOST_NOTES.pi }); continue; }
+    const entry: Result['hosts'][number] = { id, name: 'Gentle Shell', how: HOST_NOTES[id] };
+    hostEntries.push(entry);
+    if (!sandbox && !unsandboxed) { entry.skipped = 'no sandbox on this machine (bubblewrap), and third-party code is not run without one; BENCH_UNSANDBOXED=1 overrides'; continue; }
+    const version: string = readJson(join(root, '.github', 'gentle-shell-version.json'))['gentle-pi'];
+    log(`installing gentle-pi@${version} (Gentle Shell)`);
+    try {
+      const installed = installNpm('gentle-pi', version);
+      const launcher = join(installed.packageDir, 'bin', 'gentle-shell.mjs');
+      if (!existsSync(launcher)) throw new Error('the package has no bin/gentle-shell.mjs');
+      accessSync(piCli, constants.X_OK); // `GENTLE_SHELL_PI` runs the file itself, not through node
+      entry.version = `gentle-pi ${installed.notes.version}`;
+      gentleShell = launcher;
+      readonly.push(installed.dir);
+    } catch (error) {
+      entry.skipped = `install failed: ${scrubPaths(String((error as Error).message)).slice(0, 300)}`;
+    }
+  }
   for (const project of selected) {
     const entry: Result['projects'][number] = { id: project.id, name: project.name, homepage: project.homepage, source: project.source, notMeasured: project.notMeasured, variants: project.variants.map(({ id, setting, isDefault, context }) => ({ id, setting, isDefault, context })) };
     projects.push(entry);
@@ -134,11 +162,12 @@ async function main(): Promise<void> {
   const planFile = join(scratch, 'plan.json');
   const outDir = join(scratch, 'out');
   mkdirSync(outDir);
-  const plan: Plan = { out: join(outDir, 'runs.json'), node: process.execPath, piCli, claude, repeats, sizes, cells };
+  const running = hostEntries.filter((h) => !h.skipped).map((h) => h.id);
+  const plan: Plan = { out: join(outDir, 'runs.json'), node: process.execPath, piCli, gentleShell, claude, repeats, sizes, hosts: running, scenarios, cells };
   writeFileSync(planFile, JSON.stringify(plan));
   const measuring = await execute([process.execPath, join(bench, 'measure.ts'), planFile], sandbox, [...readonly, planFile], [outDir], scratch);
   if (measuring !== 0) throw new Error(`measure.ts exited ${measuring}`);
-  const runs: RunRecord[] = existsSync(plan.out) ? readJson(plan.out) : [];
+  const output: Output = existsSync(plan.out) ? readJson(plan.out) : { runs: [], scenarios: [] };
 
   if (diagnose.length) {
     const probePlan = join(scratch, 'probe-plan.json');
@@ -149,16 +178,16 @@ async function main(): Promise<void> {
   }
 
   const date = new Date().toISOString().slice(0, 10);
-  // A run with fewer repeats, one size or some projects is a look, not a result: it does not take the place of the full run's files.
-  const stem = repeats < 5 || only || sizes.length < SIZES.length ? `${date}-partial` : date;
+  // A run with fewer repeats, one size, some projects, one host or some scenarios is a look, not a result: it does not take the place of the full run's files.
+  const stem = isPartial(options, only) ? `${date}-partial` : date;
   const git = (...args: string[]) => run('git', args, root).trim();
   const result: Result = {
-    schema: 1, date, settings: { repeats, sizes, sandbox: sandbox ? 'bubblewrap: no network but loopback, no real home' : unsandboxed ? 'none (BENCH_UNSANDBOXED=1)' : 'none' },
+    schema: 2, date, settings: { repeats, sizes, hosts, scenarios, sandbox: sandbox ? 'bubblewrap: no network but loopback, no real home' : unsandboxed ? 'none (BENCH_UNSANDBOXED=1)' : 'none' },
     environment: {
       os: `${platform()} ${release().split('-')[0]} ${arch()}`, cpu: `${cpus()[0]?.model.trim() ?? 'unknown'} x${cpus().length}`, node: process.version,
-      pi: PI_VERSION, claudeCode: CLAUDE_CODE_VERSION, 'pi-provider-claude': `${readJson(join(root, 'package.json')).version} at ${git('rev-parse', '--short', 'HEAD')}${git('status', '--porcelain', '--', 'src') ? ' (src modified)' : ''}`,
+      pi: PI_VERSION, ...(hostEntries.find((h) => h.id === 'gentle-shell')?.version ? { 'gentle-pi': hostEntries.find((h) => h.id === 'gentle-shell')!.version!.replace('gentle-pi ', '') } : {}), claudeCode: CLAUDE_CODE_VERSION, 'pi-provider-claude': `${readJson(join(root, 'package.json')).version} at ${git('rev-parse', '--short', 'HEAD')}${git('status', '--porcelain', '--', 'src') ? ' (src modified)' : ''}`,
     },
-    projects, runs,
+    hosts: hostEntries, projects, runs: output.runs, scenarios: output.scenarios,
   };
   const text = JSON.stringify(result, null, 1);
   const leaked = findPath(text);
