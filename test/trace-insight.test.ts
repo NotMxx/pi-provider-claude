@@ -102,7 +102,7 @@ test('new processes: with no skip, the last process end explains it: cause, age,
   const s = summarizeTrace(GONE);
   assert.deepEqual(s.newProcesses.map((p) => p.reasons), [['no warm process (context notes: none-kept)'], [`${WHY} (context notes: none-kept)`]]);
   const out = text(GONE);
-  assert.match(out, new RegExp(`^ {2}2026-12-14T07:13:00\\.100Z {2}bbbbbbbb {2}${WHY.replace(/[().]/g, '\\$&')} \\(context notes: none-kept\\)$`, 'm'));
+  assert.match(out, new RegExp(`^ {2}2026-12-14T07:13:00\\.100Z {2}bbbbbbbb {2}${WHY.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} \\(context notes: none-kept\\)$`, 'm'));
   assert.deepEqual(s.breaks.map((b) => [b.tokens, b.expired]), [[50_000, true]]);
   assert.deepEqual(section(out, 'Cache breaks'), [
     'Cache breaks (more than 10,000 tokens, and more than 25%, of what the call before had cached were not read): 1, 50,000 tokens not read (1 expired by time, 50,000 tokens)',
