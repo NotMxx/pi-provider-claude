@@ -6,6 +6,7 @@ import { scriptTest as test } from '../fixtures/platform.ts';
 import * as lib from '../../src/binary.ts';
 import { installedBinary } from '../../src/binary.ts';
 import { scratch, HOUR, DAY, OLD, NEW, clock, place, folderOf, markUsed, userEntry, deadPid, NO_PROC, startOf, installPin, sleep, lockOf } from '../fixtures/binary-store.ts';
+import { until } from '../fixtures/until.ts';
 
 
 type Noted = { event: string; fields: Record<string, unknown> };
@@ -25,8 +26,9 @@ test('trace: a lock that is free gives no event; a wait for a live holder record
   const waiting = noter();
   let release!: () => void;
   const held = new Promise<void>((r) => { release = r; });
-  const holder = lib.withBinaryLock(paths, async () => { await held; });
-  await sleep(50);
+  let holding = false;
+  const holder = lib.withBinaryLock(paths, async () => { holding = true; await held; });
+  await until(() => holding, 'the holder to take the lock');
   const waiter = lib.withBinaryLock(paths, async () => {}, { note: waiting.note });
   await sleep(150);
   release();
