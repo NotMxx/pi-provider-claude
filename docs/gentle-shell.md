@@ -2,7 +2,7 @@
 
 In Gentle Shell this extension adds the `claude-subscription` provider, shows your plan usage in the usage panel (`alt+u`) and the status bar, lets subagents use it, and adds its web tools to the `gentle-ai-explore` agent. Install it as a package, not with `-e`, or subagents will not load it.
 
-Checked with Gentle Shell (npm `gentle-pi`) 5.3.0 on pi 1.10.0: CI runs the [contract tests](maintaining.md#gentle-shell-updates) against the version in `.github/gentle-shell-version.json` (5.3.0), and the [benchmark](../bench/results/2026-12-18.md) ran it on 2026-12-18. Earlier: 4.7.0 on pi 1.5.2 and its main branch (2026-11-11, pi 1.4.0), subagents, judges, reviewers, routing, compaction and fallback included. Its subagent questions, the launcher's `-e` forwarding and the child marker this extension relies on were read in its code and docs (`lib/agents-runner.ts`, `runtime/gentle-shell-launcher.mjs`, `docs/gentle-shell.md`), not run; its fallback was not checked again after 4.7.0.
+Checked with Gentle Shell (npm `gentle-pi`) 5.4.0 on pi 1.10.0: CI runs the [contract tests](maintaining.md#gentle-shell-updates) against the version in `.github/gentle-shell-version.json` (5.3.0), and the [benchmark](../bench/results/2026-12-18.md) ran it on 2026-12-18. Earlier: 4.7.0 on pi 1.5.2 and its main branch (2026-11-11, pi 1.4.0), subagents, judges, reviewers, routing, compaction and fallback included. Its subagent questions, the launcher's `-e` forwarding and the child marker this extension relies on were read in its code and docs (`lib/agents-runner.ts`, `runtime/gentle-shell-launcher.mjs`, `docs/gentle-shell.md`), not run; its fallback was not checked again after 4.7.0.
 
 ## Install and first use
 
