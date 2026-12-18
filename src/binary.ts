@@ -20,7 +20,7 @@
 // from the process that used a version or held the lock.
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, link, mkdir, open, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -174,17 +174,83 @@ const answered = new Map<string, { file: string; version: string }>();
 // update offer, the first turn), and one `claude --version` answers all of them. A file that changed meanwhile has another key.
 const checking = new Map<string, Promise<string | undefined>>();
 
-/** The version the binary at `bin` reports, run again only when the file changed or its last check failed; callers that ask while it runs share the one check. */
+/** Where the answers of the checks are kept across pi starts, in the data folder. */
+const checksFile = (paths: DataPaths) => join(paths.data, 'binary-versions.json');
+
+/** What names a binary file for its record: inode, size and modification time. A file that was changed or replaced has another one. */
+const identityOf = (path: string): string | undefined => {
+  try {
+    const { ino, size, mtimeMs } = statSync(path);
+    return `${ino}:${size}:${mtimeMs}`;
+  } catch {
+    return undefined;
+  }
+};
+
+type Checks = Record<string, { file: string; version: string }>;
+
+/** The records on disk: `{ <binary path>: { file, version } }`. A file that is missing, cannot be read or is not that shape holds nothing, and so does each entry that is not. */
+function readChecks(paths: DataPaths): Checks {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(checksFile(paths), 'utf8'));
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+    const checks: Checks = {};
+    for (const [path, entry] of Object.entries(parsed)) {
+      const { file, version } = (entry ?? {}) as Record<string, unknown>;
+      if (typeof file === 'string' && typeof version === 'string' && /^\S+$/.test(version)) checks[path] = { file, version };
+    }
+    return checks;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Keeps the version `bin` reported, for the file named by `file`, in the data folder (written whole to a temporary file and
+ * renamed into place, so a crash leaves the old record or the new one). Records of files that are gone are dropped. Another pi
+ * session writing at the same moment can undo this one: the file is then asked again. Never fails: a record that cannot be
+ * written only means the next start asks.
+ */
+function recordCheck(paths: DataPaths, bin: string, file: string, version: string): void {
+  const target = checksFile(paths);
+  const temp = `${target}.${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    const checks = readChecks(paths);
+    for (const path of Object.keys(checks)) if (!existsSync(path)) delete checks[path];
+    checks[bin] = { file, version };
+    mkdirSync(paths.data, { recursive: true, mode: 0o700 });
+    writeFileSync(temp, JSON.stringify(checks), { mode: 0o600 });
+    renameSync(temp, target);
+  } catch {
+    try { rmSync(temp, { force: true }); } catch { /* nothing to remove */ }
+  }
+}
+
+/**
+ * The version the binary at `bin` reports. Asked once per file, not once per pi start: the answer is kept in memory and in the
+ * data folder, keyed by the path and the file's identity (inode, size and modification time), so a file that did not change
+ * is not run again, and one that was changed or replaced, or whose record cannot be read, is. Callers that ask while it runs
+ * share the one check; a check that failed is not kept.
+ */
 export async function checkedVersion(paths: DataPaths, bin: string): Promise<string | undefined> {
   const { ino, size, mtimeMs } = statSync(bin);
   const file = `${ino}:${size}:${mtimeMs}`;
   const last = answered.get(bin);
   if (last?.file === file) return last.version;
+  const kept = readChecks(paths)[bin];
+  if (kept?.file === file) {
+    answered.set(bin, { file, version: kept.version });
+    return kept.version;
+  }
   const key = `${bin}\0${file}`;
   let pending = checking.get(key);
   if (!pending) {
     pending = reportedVersion(bin, paths).then((version) => {
-      if (version !== undefined) answered.set(bin, { file, version });
+      // Only for the file that was asked: one replaced while it ran is asked again.
+      if (version !== undefined && identityOf(bin) === file) {
+        answered.set(bin, { file, version });
+        recordCheck(paths, bin, file, version);
+      }
       return version;
     }).finally(() => checking.delete(key));
     checking.set(key, pending);
@@ -435,11 +501,14 @@ async function install(paths: DataPaths, bin: string, binary: Buffer, version: s
     await chmod(temp, 0o700);
     const reported = await reportedVersion(temp, paths);
     if (reported !== version) throw new Error(`The downloaded Claude Code reports ${reported ?? 'no version'}, expected ${version}`);
+    const checked = identityOf(temp);
     made = !existsSync(folder);
     await mkdir(folder, { recursive: true, mode: 0o700 });
     // Files a former install moved aside and could not remove while they ran.
     if (isWindows(ctx.platform)) for (const name of await readdir(folder).catch(() => [] as string[])) if (name.startsWith(`${basename(bin)}.old-`)) await rm(join(folder, name), { force: true }).catch(() => {});
     await moveIn(temp, bin, isWindows(ctx.platform));
+    // The file that was just checked is the one in place (a rename keeps its identity), so the first start has nothing to ask.
+    if (checked !== undefined && identityOf(bin) === checked) recordCheck(paths, bin, checked, version);
   } catch (error) {
     await rm(temp, { force: true });
     if (made) await rm(folder, { recursive: true, force: true });
