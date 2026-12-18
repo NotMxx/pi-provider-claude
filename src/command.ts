@@ -82,9 +82,16 @@ const API_COST = {
 
 const PRINT_MAX = 8000;
 const PROMPT = /Paste code here if prompted\s*>\s*$/;
+// What turning it on costs, measured on the first request, context on vs off (bench/results/2026-12-18.md): system prompt
+// 7,401 vs 2,811 bytes, messages 1,882 vs 1,195; and Claude Code puts the account email in with it on only.
 const CONTEXT = {
-  on: 'on (Claude Code keeps its own system prompt and pi\'s is added to it)',
+  on: 'on (Claude Code keeps its own system prompt and pi\'s is added to it: +4,590 bytes of system prompt and +687 bytes of messages in the first request, measured, and your account email is sent)',
   off: 'off (pi\'s system prompt replaces Claude Code\'s)',
+};
+// What is said after a choice is saved: the choice was shown with its cost, so it is not repeated.
+const CONTEXT_SAVED = {
+  on: 'on (Claude Code keeps its own system prompt and pi\'s is added to it)',
+  off: CONTEXT.off,
 };
 const EXTRA_USAGE: Record<ExtraUsageMode, string> = {
   strict: 'strict (a turn billed to Extra Usage is stopped, never let through)',
@@ -306,7 +313,7 @@ async function settingsMenu(owner: Owner, paths: DataPaths, out: ReturnType<type
       if (value === null) continue;
       const on = value === CONTEXT.on;
       await save(paths, { claudeCodeContext: on });
-      out.say(`Claude Code context: ${on ? CONTEXT.on : CONTEXT.off}; it applies from the next Claude turn.`);
+      out.say(`Claude Code context: ${on ? CONTEXT_SAVED.on : CONTEXT_SAVED.off}; it applies from the next Claude turn.`);
     } else if (picked === 1) {
       const canAllowSession = Boolean(session && deps.allowSession);
       const options = [...EXTRA_USAGE_MODES.map((m) => EXTRA_USAGE[m]), ...(canAllowSession ? [ALLOW_SESSION] : [])];

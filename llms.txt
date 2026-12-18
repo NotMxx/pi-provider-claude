@@ -1,0 +1,27 @@
+# pi-provider-claude
+
+> A pi and Gentle Shell extension that serves your own Claude subscription as the model provider `claude-subscription`, through Anthropic's unmodified Claude Code binary (pinned, downloaded from npm after the user agrees, checked against a pinned hash). pi runs the tools, approvals and subagents. Unofficial; for one person's own plan. Release candidate: Linux stable, macOS and Windows experimental.
+
+Facts for agents:
+
+- Install (ask the user first): `pi install npm:pi-provider-claude@next` or `gentle-shell install npm:pi-provider-claude@next` (releases); `git:github.com/smugtoast/pi-provider-claude` instead follows `main`. In Gentle Shell install it as a package, never with `-e`, so subagents load it. Updates: `pi update --extensions`.
+- Requirements: Node.js 22.19+, pi 1.2.0+ (tested up to 1.10.0) or Gentle Shell, a Claude plan, 300 to 330 MB of disk for Claude Code.
+- The user signs in themselves with `/claude-login` (it asks before downloading). Never run it for them, never ask for tokens, passwords or codes, and never read `~/.claude` or the extension's data folder.
+- Then pick a model with `/model`, e.g. `claude-subscription/claude-opus-5-5`. `/claude-status` shows version, sign-in, plan usage, settings and the install channel; `/claude-settings` changes settings.
+
+## Docs
+
+- [README](README.md): what it is, measured comparison, install, commands, settings, terms
+- [Install and platforms](docs/install.md)
+- [Gentle Shell](docs/gentle-shell.md)
+- [Commands and settings](docs/commands-and-settings.md)
+- [Plan usage and cost](docs/plan-usage-and-cost.md)
+- [Data and privacy](docs/data-and-privacy.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Terms and sources](docs/terms.md)
+
+## Optional
+
+- [Benchmark and results](bench/README.md)
+- [How it works](docs/how-it-works.md)
+- [Contributing](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for changing this repository

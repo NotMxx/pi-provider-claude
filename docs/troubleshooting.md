@@ -1,5 +1,7 @@
 # Troubleshooting
 
+Start with `/claude-status`: it says whether Claude Code is downloaded, whether you are signed in, your plan usage and your settings. The checks below start there.
+
 ## First checks
 
 - `/claude-status` shows Claude Code's version, whether you are signed in, the plan usage, the settings and the data folder. A chip in pi's footer says what needs your action: see [Plan usage in `/claude-status` and the footer](plan-usage-and-cost.md#plan-usage-in-claude-status-and-the-footer).

@@ -9,7 +9,7 @@ The plan usage reaches you in every pi harness, not only where Gentle Shell's us
 - **`/claude-status`** shows the plan usage the extension knows, from the same snapshot it gives Gentle Shell's usage source (`UsageTracker.snapshot`, after reading what other sessions of the data folder shared): each limit with its windows' percent and reset time, the Fable limit as its own line, and a reached limit marked. Before anything is known it says "usage arrives with the first response". It prints the same text in the UI (a notification) and in print or RPC text mode (stdout). Like the panel, the numbers are as of the last response. For example:
 
   ```text
-  Claude Code 2.1.348: downloaded
+  Claude Code 2.1.352: downloaded
   Signed in: yes
   Plan usage (as of the last response):
     claude: 5h 42% (resets 2026-12-16 14:30), week 18% (resets 2026-12-20 09:00)

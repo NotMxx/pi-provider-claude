@@ -350,7 +350,9 @@ test('status shows the version, the sign-in, the settings (defaults: context off
   assert.equal(fake.spawned.length, 0);
 });
 
-const CONTEXT_ON = "on (Claude Code keeps its own system prompt and pi's is added to it)";
+// The cost is the measured difference of the first request, context on vs off (bench/results/2026-12-18.md: system prompt
+// 7,401 vs 2,811 bytes, messages 1,882 vs 1,195), and the account email that Claude Code adds only with it on.
+const CONTEXT_ON = "on (Claude Code keeps its own system prompt and pi's is added to it: +4,590 bytes of system prompt and +687 bytes of messages in the first request, measured, and your account email is sent)";
 const CONTEXT_OFF = "off (pi's system prompt replaces Claude Code's)";
 const STRICT = 'strict (a turn billed to Extra Usage is stopped, never let through)';
 const ASK = 'ask (you are warned and asked; a yes holds for that pi session only)';
@@ -395,7 +397,7 @@ test('settings: Claude Code context is switched and saved, and the menu comes ba
     menu('off', 'ask', 'on'),
   ]);
   assert.deepEqual(owner.printed, [
-    `Claude Code context: ${CONTEXT_ON}; it applies from the next Claude turn.`,
+    `Claude Code context: on (Claude Code keeps its own system prompt and pi's is added to it); it applies from the next Claude turn.`,
     `Claude Code context: ${CONTEXT_OFF}; it applies from the next Claude turn.`,
   ]);
   assert.deepEqual(readClaudeSettings(paths.data), { claudeCodeContext: false, extraUsage: 'ask', webTools: true, contextWindow: '400k', trace: false, idleCompaction: '200k', apiCost: false });
