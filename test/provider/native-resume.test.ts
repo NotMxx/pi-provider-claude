@@ -83,6 +83,8 @@ test('(1) a process restart (idle close, then a new turn) resumes natively at th
     messages.push(await step(env, messages), user('third'));
     const [first] = spawns(env);
     await until(() => !isAlive(first.pid) && kept(env).length === 2, 'the idle close');
+    // The files are kept before the record is removed from Claude Code's folder, and the process has exited (its end is traced) after both.
+    await until(() => env.trace().some((e) => e.event === 'process-end' && e.process === flag(first.args, '--session-id').slice(0, 8)), 'the process to have exited');
     assert.deepEqual(readdirSync(join(env.paths.configDir, 'projects', '-fake')), [], 'the record Claude Code made is moved out of its folder');
     assert.equal(statSync(env.paths.transcriptDir).mode & 0o777, 0o700);
     for (const name of kept(env)) assert.equal(statSync(join(env.paths.transcriptDir, name)).mode & 0o777, 0o600, name);
@@ -383,7 +385,9 @@ test('(W1) a process that ends by itself keeps its transcript before the next tu
   try {
     const messages: Message[] = [user('hi')];
     messages.push(await step(env, messages), user('second'));
-    // The first process exits right after its answer, on its own: the turn comes while it is still handing its record over.
+    // The first process exits right after its answer, on its own: the turn comes once the exit is seen (the turn's own wait for it
+    // is 100 ms, which a slow machine can overrun), while it is still handing its record over.
+    await until(() => !isAlive(spawns(env)[0].pid), 'the first process to have exited');
     const reply = await step(env, messages);
     assert.equal(reply.stopReason, 'stop', reply.errorMessage);
     assert.equal(spawns(env).length, 2);

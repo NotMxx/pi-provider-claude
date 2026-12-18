@@ -12,7 +12,7 @@ import { dataPaths } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
 import { ContinuationError, openClaudeService, type ExtraUsageHooks, type ServiceOptions } from '../../src/provider/provider.ts';
-import { rssKb } from '../../src/provider/observe.ts';
+import { BILLING_WAIT_MS, rssKb } from '../../src/provider/observe.ts';
 import { until } from '../fixtures/until.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
@@ -291,7 +291,10 @@ test('a billing wait that Claude Code\'s next response cut short ends with next,
   try {
     await step(exit, [user('Go')]);
     const [end] = named(exit.trace(), 'turn-end');
-    assert.equal(end.billingEnd, 'exit');
+    // The wait ends at the exit or at the ceiling, whichever comes first. Linux sees the exit well within it, so the exit is what it
+    // must record there; a slower runner (macOS in CI) can see the exit later, and then only a ceiling that really ran out may end it.
+    if (process.platform === 'linux' || end.billingEnd !== 'timeout') assert.equal(end.billingEnd, 'exit', JSON.stringify(end));
+    else assert.ok(end.billingMs >= BILLING_WAIT_MS - 1, JSON.stringify(end));
     assert.ok(whole(end.billingMs) && end.billingMs < 1000, JSON.stringify(end));
   } finally { await exit.service.close(); }
 });
