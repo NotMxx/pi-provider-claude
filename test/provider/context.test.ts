@@ -4,8 +4,8 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { CONTEXT_TTL_MS, inspectTranscript, keepContext, keepTranscript, keptContext, markOf, notesOf, pruneContext, restoreTranscript, touchContext } from '../../src/provider/context.ts';
-import { sessionFile, toAnthropic } from '../../src/provider/history.ts';
+import { CONTEXT_TTL_MS, inspectTranscript, keepContext, keepTranscript, keptContext, keptSystem, markOf, notesOf, pruneContext, restoreTranscript, touchContext } from '../../src/provider/context.ts';
+import { fingerprint, sessionFile, systemKey, toAnthropic } from '../../src/provider/history.ts';
 import { assertMode } from '../fixtures/platform.ts';
 
 const roots: string[] = [];
@@ -124,4 +124,32 @@ test('inspecting a transcript never throws, whatever the index holds', () => {
   assert.ok('mark' in inspectTranscript(root, 'k', 'other', false, false, ['a', 'b', 'c']));
   assert.deepEqual(inspectTranscript(root, 'k', 'm', true, false, ['a', 'b', 'c']), { miss: 'other-model' });
   assert.deepEqual(inspectTranscript(root, 'k', 'other', true, true, ['a', 'b', 'c']), { miss: 'other-model' }, 'thinking is checked before the context');
+});
+
+// A transcript saved by the code before the rolling digest (test/fixtures/old-digests.json: the marks that code wrote for
+// this conversation, digests included) resumes, so the digest of a saved index never changes.
+const OLD = JSON.parse(readFileSync(new URL('../fixtures/old-digests.json', import.meta.url), 'utf8')) as {
+  system: any[]; messages: any[]; keys: string[]; fingerprints: string[]; marks: ReturnType<typeof markOf>[];
+};
+
+test('a transcript saved with the digests of the old code resumes from its newest mark, and its system messages are the ones it was told', () => {
+  const fps = [...OLD.system, ...OLD.messages].map(fingerprint);
+  assert.deepEqual(fps, OLD.fingerprints, 'the fingerprints are the ones the old code made');
+  assert.deepEqual(OLD.system.map(systemKey), OLD.keys);
+  const root = dir();
+  const newest = OLD.marks.at(-1)!;
+  keepTranscript(root, 'k', { session: SESSION, folder: '-work', model: 'm', thinking: false, context: false, marks: OLD.marks }, OLD.marks.map((m) => `{"uuid":"${m.uuid}"}`).join('\n') + '\n');
+  // pi's history now: the whole conversation (one message after the newest answer), or a branch from the middle of it.
+  const found = inspectTranscript(root, 'k', 'm', false, false, fps);
+  assert.ok('mark' in found);
+  assert.deepEqual(found.mark, newest);
+  assert.equal(found.mark.messages, fps.length - 1);
+  assert.deepEqual(keptSystem(found.mark, OLD.keys), { spawn: 2, told: 2 });
+  const branched = [...fps.slice(0, 6), fingerprint({ role: 'user', content: 'another turn', timestamp: 1 } as any), 'x', 'y'];
+  const middle = inspectTranscript(root, 'k', 'm', false, false, branched);
+  assert.ok('mark' in middle);
+  assert.equal(middle.mark.messages, 6, 'the newest answer still a leading part of the branch');
+  assert.deepEqual(middle.mark, OLD.marks[1]);
+  assert.deepEqual(inspectTranscript(root, 'k', 'm', false, false, [...fps.slice(0, 3), 'x', ...fps.slice(4)]), { miss: 'history-mismatch' });
+  assert.deepEqual(keptSystem(found.mark, [OLD.keys[0]!, 'edited']), { miss: 'messages-differ' });
 });

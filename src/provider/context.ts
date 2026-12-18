@@ -19,7 +19,61 @@ type Kept = { model: string; claudeCodeContext: boolean; day: string; messages: 
 
 /** The local day, as Claude Code dates its note. */
 const dayOf = (time: number) => { const d = new Date(time); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
-const digest = (fingerprints: string[]) => createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex');
+const digest = (fingerprints: readonly string[]) => createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex');
+
+/**
+ * `digest` of a growing list of strings without hashing the whole list again at each answer. The sha256 of `JSON.stringify(list)`
+ * is the sha256 of `[`, the JSON of each element with `,` between them, and `]`, so the state after the elements fed so far is
+ * kept and only the elements added since are fed. `of(list)` is `digest(list)`; a list that does not start with the elements fed
+ * before (every one is compared) is hashed from the start.
+ */
+export class RollingDigest {
+  private hash = createHash('sha256').update('[');
+  /** The elements fed, to compare the next list with. */
+  private fed: string[] = [];
+  /** The keys `system` last digested, and their digest. */
+  private keys: string[] = [];
+  private keysDigest = digest([]);
+
+  of(list: readonly string[]): string {
+    let same = 0;
+    while (same < this.fed.length && same < list.length && this.fed[same] === list[same]) same++;
+    if (same < this.fed.length) { this.hash = createHash('sha256').update('['); this.fed = []; same = 0; }
+    try {
+      for (let i = same; i < list.length; i++) {
+        if (i) this.hash.update(',');
+        this.hash.update(JSON.stringify(list[i]));
+        this.fed.push(list[i]!);
+      }
+    } catch (error) {
+      // A list that could not be hashed whole leaves the hash part-fed: start again next time.
+      this.hash = createHash('sha256').update('['); this.fed = [];
+      throw error;
+    }
+    return this.hash.copy().update(']').digest('hex');
+  }
+
+  /** `digest(keys)`, not computed again while the keys are the same (the system messages can be large and rarely change). */
+  system(keys: readonly string[]): string {
+    if (keys.length !== this.keys.length || keys.some((k, i) => k !== this.keys[i])) { this.keys = [...keys]; this.keysDigest = digest(this.keys); }
+    return this.keysDigest;
+  }
+}
+
+/** `digest(fingerprints.slice(0, n))` for each n of `lengths` (each from 0 to `fingerprints.length`), hashing the list once. */
+function prefixDigests(fingerprints: readonly string[], lengths: readonly number[]): Map<number, string> {
+  const wanted = new Set(lengths);
+  const out = new Map<number, string>();
+  const most = lengths.reduce((a, b) => Math.max(a, b), 0);
+  const hash = createHash('sha256').update('[');
+  if (wanted.has(0)) out.set(0, hash.copy().update(']').digest('hex'));
+  for (let i = 0; i < most; i++) {
+    if (i) hash.update(',');
+    hash.update(JSON.stringify(fingerprints[i]));
+    if (wanted.has(i + 1)) out.set(i + 1, hash.copy().update(']').digest('hex'));
+  }
+  return out;
+}
 const fileOf = (dir: string, key: string) => join(dir, `${createHash('sha256').update(key).digest('hex').slice(0, 32)}.json`);
 
 /**
@@ -185,9 +239,9 @@ const baseOf = (dir: string, key: string) => join(dir, createHash('sha256').upda
  * The mark of an answer: pi's conversation `fingerprints` up to and including it, its last entry's `uuid` and the tool calls
  * (ids) it made, with the process's system messages: `spawn` of them made its prompt and `told` (the keys `told`) it has been given.
  */
-export const markOf = (fingerprints: string[], uuid: string, calls: string[], spawn?: number, told?: string[]): Mark => ({
-  messages: fingerprints.length, prefix: digest(fingerprints), uuid, calls,
-  ...(spawn !== undefined && told ? { system: { spawn, told: told.length, prefix: digest(told) } satisfies SystemMarks } : {}),
+export const markOf = (fingerprints: string[], uuid: string, calls: string[], spawn?: number, told?: string[], rolling?: RollingDigest): Mark => ({
+  messages: fingerprints.length, prefix: rolling ? rolling.of(fingerprints) : digest(fingerprints), uuid, calls,
+  ...(spawn !== undefined && told ? { system: { spawn, told: told.length, prefix: rolling ? rolling.system(told) : digest(told) } satisfies SystemMarks } : {}),
 });
 
 /** Why a native resume cannot start with the previous process's system prompt. */
@@ -243,8 +297,10 @@ export function inspectTranscript(dir: string, key: string, _model: string, thin
     // Not the model: the signatures of one model's thinking were accepted by another in a real-API spike, and a return to the first reads its cache.
     if (saved.thinking !== thinking) return { miss: 'other-model' };
     if (saved.context !== claudeCodeContext) return { miss: 'context-changed' };
-    for (const mark of [...saved.marks].sort((a, b) => b.messages - a.messages)) {
-      if (mark.messages < fingerprints.length && digest(fingerprints.slice(0, mark.messages)) === mark.prefix) return { saved, mark };
+    const candidates = [...saved.marks].sort((a, b) => b.messages - a.messages).filter((mark) => mark.messages < fingerprints.length);
+    const digests = prefixDigests(fingerprints, candidates.map((mark) => mark.messages));
+    for (const mark of candidates) {
+      if (digests.get(mark.messages) === mark.prefix) return { saved, mark };
     }
     return { miss: 'history-mismatch' };
   } catch {
