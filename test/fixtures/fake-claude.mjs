@@ -39,6 +39,9 @@
 // An entry may list `refuseModels`, which `set_model` refuses, and `models`, which `initialize` reports; and `exitDelayMs`, how
 // long the process takes to exit once it is told to (an interrupt, or the end of its input): a slow retiring process.
 // `initDelayMs` is how long `initialize` takes to answer: a slow process start.
+// `mcp_status` (the control request the extension sends after a message that calls tools, to learn when the billing report is
+// behind it) is answered with `{ mcpServers: [] }` as the real binary does; it comes after the billing report, which the fake writes
+// with the message. An entry's `statusDelayMs` delays that answer; `statusReply: 'none'` never answers it, and `'error'` answers with an error.
 // `log.jsonl` there: JSON lines of what happened. Besides the raw stdin, `tool-answer` is the host's answer to a tool call (in
 // stdin order, so it can be compared with a `stdin` user message). As in Claude Code (2.1.346), a user message that arrives
 // while a turn runs is queued (`queued-user`) and goes into the turn's next request (`injected-user`); one that arrives
@@ -317,6 +320,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       else { model = r.model; ok(null); }
     }
     else if (r.subtype === 'apply_flag_settings') { ok(null); }
+    else if (r.subtype === 'mcp_status') {
+      const reply = script[entry]?.statusReply;
+      const answer = () => reply === 'error' ? out({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: 'no status' } }) : ok({ mcpServers: [] });
+      if (reply !== 'none') { if (script[entry]?.statusDelayMs) setTimeout(answer, script[entry].statusDelayMs); else answer(); }
+    }
     else if (r.subtype === 'mcp_message' && r.message.method === 'notifications/tools/list_changed') { ok({ mcp_response: { jsonrpc: '2.0', result: {}, id: 0 } }); await listTools(); }
     else if (r.subtype === 'interrupt') { ok(null); leave(); }
     else out({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: 'unsupported in fake' } });
