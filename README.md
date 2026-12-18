@@ -1,10 +1,43 @@
 # pi-provider-claude
 
-An extension for [pi](https://github.com/earendil-works/pi) and [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell) that lets you use your own Claude subscription as a model provider, `claude-subscription`. It runs Anthropic's unmodified Claude Code binary, while pi keeps running the tools, approvals and subagents. It is unofficial: see [Terms](#terms).
+Use your own Claude subscription in [pi](https://github.com/earendil-works/pi) and [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell), through Anthropic's unmodified Claude Code. It adds the `claude-subscription` provider; pi keeps running the tools, approvals and subagents. Unofficial: see [Terms](#terms).
 
-It is for people who pay for a Claude plan and want to use it inside pi, with the prompt cache kept warm across a long conversation.
+Status: release candidate (1.0.0-rc). Linux is ready for daily use; macOS and Windows are experimental until they are tested on real machines. [Report what you find](https://github.com/smugtoast/pi-provider-claude/issues/new/choose).
 
-Status: release candidate (1.0.0-rc). Linux is ready for daily use. macOS and Windows work is new and still being tested on real machines: version 1.0.0 comes after that. Testers are welcome: [report what you find](https://github.com/smugtoast/pi-provider-claude/issues/new/choose).
+## Why this one, measured
+
+Every number below comes from one offline [benchmark](bench/README.md) run on 2026-12-18: the same conversation, the same Claude Code (2.1.352) and a scripted API, in pi 1.10.0 and in Gentle Shell 5.3.0, 5 runs each, medians. It compares this extension with [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) 0.13.3, the most downloaded project of its kind on npm (320,676 downloads in the month to 2026-12-17), both with their default settings. Full tables: [results of 2026-12-18](bench/results/2026-12-18.md).
+
+| | This extension | pi-claude-bridge |
+|---|---|---|
+| Requests that carried your account email | **0 of 3** | 3 of 3 |
+| Follow-up prompt to the API, pi / Gentle Shell | **28 ms / 46 ms** | 180 ms / 225 ms |
+| First request, pi | **8.3 KB** | 12.8 KB |
+| Claude Code conversation processes for one conversation with a pi restart | **2** | 3 |
+| pi ready to take a prompt, pi | **2.02 s** | 2.20 s |
+
+- **Your email stays out of the prompt.** By default Claude Code's own context is off, and no request carried the account's email. Turning that context on sends it, as it does for the other project in both of its settings.
+- **Follow-ups start sooner.** One Claude Code process stays warm per conversation, so the next prompt reaches the API about 6 times sooner in pi and 5 times in Gentle Shell.
+- **A smaller first request by default.** pi's system prompt replaces Claude Code's. With Claude Code's prompt turned off in pi-claude-bridge too (`systemPromptPreset: false`), both send about 8.2 to 8.3 KB.
+
+The same in both, in both shells: the share of a request that repeats the one before after pi restarts (97 to 98% in a short conversation and 95% in a long one, in pi; the precondition for a prompt-cache read), no Claude Code process left after pi quits, a turn aborted mid-answer followed by a prompt that completes, and 8 tool calls in one turn with the tools offered every time.
+
+Where this extension is slower or bigger, measured the same way:
+
+- **After a tool call**, the request with the results reaches the API in 177 ms against 55 ms in pi (213 against 87 in Gentle Shell). After a turn that calls tools, the extension waits 100 ms for Claude Code's billing report, which is how a request billed to Extra Usage can be stopped before more follow (see [Plan usage and cost](docs/plan-usage-and-cost.md)).
+- **The first prompt** reaches the API in 245 ms against 200 ms in pi. In Gentle Shell it is the other way: 244 against 269.
+- **One `claude --version` check** on the first start of a binary, none after; the other project runs none.
+- **A Claude Code process stays running between turns** of an open conversation: that is what makes follow-ups fast. It exits with pi.
+
+Also, not compared in the benchmark:
+
+- A pinned Claude Code release, downloaded from npm after you agree and checked against a pinned hash.
+- A sign-in kept apart from your `~/.claude`.
+- Plan usage in `/claude-status`, pi's footer and Gentle Shell's usage panel.
+- A question before a request is billed to Extra Usage.
+- Two web tools on the same sign-in.
+- Idle compaction before the 1-hour cache expires.
+- A trace of why cache reads drop.
 
 ## Requirements
 
@@ -128,22 +161,14 @@ This is an unofficial extension. It is not made or endorsed by Anthropic or by p
 
 ## Similar projects
 
-Other projects serve a Claude subscription to pi. They differ in how, and the right one depends on what you need. Facts below come from each project's own README, npm page and license file, checked on 2026-12-16. All are MIT licensed. Read their terms notes and Anthropic's pages before you choose.
+Two well-known projects serve a Claude subscription to pi in other ways. Facts below come from their own READMEs, checked on 2026-12-16; both are MIT licensed. Read their terms notes and Anthropic's pages before you choose.
 
-| Project | Install | How it reaches Claude | Choose it when |
-|---|---|---|---|
-| [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) | `pi install npm:pi-claude-bridge` | Runs Claude Code through the Agent SDK, with your own Claude Code login. | You already have Claude Code installed and logged in, or want its options for the system prompt and MCP servers. |
-| [pi-doppelclaude](https://github.com/thurstonsand/pi-doppelclaude) | `pi install npm:pi-doppelclaude` | Runs Claude models through the Agent SDK. A fork of pi-claude-bridge; you write your own system prompt replacements. | You want that prompt control, or its HTTP frontend for Amp. |
-| [pi-claude-subscription](https://github.com/jkeskikangas/pi-claude-subscription) | `pi install npm:pi-claude-subscription` | Agent SDK with pi's own loop, tools and prompt. Its README links a benchmark. | You want its design and its published benchmark. |
-| [pi-claude-agent-sdk](https://github.com/pi-pod/pi-claude-agent-sdk) | `pi install npm:pi-claude-agent-sdk` | A fork of pi-claude-bridge that signs in with pi's own Anthropic login. | You prefer pi's login to Claude Code's. |
-| [pi-claude-code](https://github.com/earendil-works/pi-claude-code) | `pi install https://github.com/earendil-works/pi-claude-code` | Routes requests through the Claude Code CLI you installed, in non-interactive mode (`claude -p`). Under the same GitHub organization as pi. | You want a simple design on your own Claude Code install. Its README says its future is uncertain. |
-| [pi-anthropic-oauth](https://github.com/leohenon/pi-anthropic-oauth) | `pi install npm:pi-anthropic-oauth` | Claude Pro/Max login from pi's `/login`; its README says no Claude Code installation is needed. | You do not want Claude Code on your machine. |
-| [pi-anthropic-auth](https://github.com/gotgenes/pi-anthropic-auth) | `pi install npm:@gotgenes/pi-anthropic-auth` | Adds compatibility fixes for Anthropic OAuth to pi's built-in Anthropic provider. | You want pi's built-in provider with OAuth. |
-| [opencode-with-claude](https://github.com/ianjwhite99/opencode-with-claude) | OpenCode plugin | Runs the Meridian proxy for OpenCode. | You use OpenCode, not pi. |
+| Project | How it reaches Claude | Choose it when |
+|---|---|---|
+| [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) (`pi install npm:pi-claude-bridge`) | Runs Claude Code through the Agent SDK, with your own Claude Code login. | You already have Claude Code installed and logged in, or want its options for the system prompt and MCP servers. |
+| [pi-claude-code](https://github.com/earendil-works/pi-claude-code) (`pi install https://github.com/earendil-works/pi-claude-code`) | Routes requests through the Claude Code CLI you installed, in non-interactive mode (`claude -p`). Under the same GitHub organization as pi. | You want a simple design on your own Claude Code install. Its README says its future is uncertain. The benchmark could not measure it offline: its requests go only to api.anthropic.com. |
 
-Choose this project when you want a pinned, hash-checked Claude Code binary with a sign-in kept apart from `~/.claude`, a warm process that resumes Claude Code's own transcript to keep reading the cache, and the plan usage, Extra Usage brake and trace described above. Choose another when you need macOS or Windows to be stable today, want to use the Claude Code you already installed, or do not want a download of Claude Code at all. The list is not complete: the [pi package gallery](https://pi.dev/packages) has more.
-
-An [offline benchmark](bench/README.md) runs four of these projects, this one included, through the same conversation in a real pi ([results of 2026-12-16](bench/results/2026-12-16.md)). It counts request sizes, how much of each request repeats the one before, process starts and added delay, not dollars or real cache hits. In short: this extension repeats 97% of the earlier request after pi restarts (95% in a long conversation) and answers a follow-up from a warm process. It also sends the largest first request of its group, because its two web tools are on by default, and takes about 0.1 seconds longer after a tool call, which matches the time it waits for Claude Code's billing report.
+Choose another project when you need macOS or Windows to be stable today, want to use the Claude Code you already installed, or do not want a download of Claude Code at all. The [pi package gallery](https://pi.dev/packages) lists more.
 
 ## Documentation
 
