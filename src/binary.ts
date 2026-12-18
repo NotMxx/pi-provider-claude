@@ -722,6 +722,23 @@ async function registerUse(paths: DataPaths, version: string, ctx: Context): Pro
   const entry = join(folder, '.users', String(process.pid));
   const last = refreshed.get(entry);
   if (last !== undefined && ctx.now() - last >= 0 && ctx.now() - last < REFRESH_MS && existsSync(entry) && existsSync(bin)) return true;
+  // Callers of this process that come while a registration of the same entry runs (the footer, the update offer and the first turn
+  // do, at start) share it: each would otherwise queue on the file lock, polled every 25 ms, to write the same record again.
+  // The answer is the one the registration reaches at its end, which is after the call: the record was written before it, and a
+  // cleanup that ran since either saw it or left the version out of it. The cross-process lock and the record are the registration's own.
+  const key = `${entry}\0${bin}`;
+  const running = registering.get(key);
+  if (running) return running;
+  const shared = register(paths, version, folder, bin, entry, ctx).finally(() => registering.delete(key));
+  registering.set(key, shared);
+  return shared;
+}
+
+/** The registrations of this process that are running, by record and binary: one each, whoever asks meanwhile. */
+const registering = new Map<string, Promise<boolean>>();
+
+/** One registration: the record written under the lock (and without it when the lock cannot be had), the binary looked for again after it. */
+async function register(paths: DataPaths, version: string, folder: string, bin: string, entry: string, ctx: Context): Promise<boolean> {
   const write = async () => {
     const swept = { sweptRecords: 0 };
     try {
