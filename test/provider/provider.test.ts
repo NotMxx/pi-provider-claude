@@ -163,11 +163,50 @@ test("the binary runs with all of Claude Code's own features off, pi's prompt re
     assert.equal(spawned.env.CLAUDE_CODE_DISABLE_FAST_MODE, '1', 'fast mode, which bills at a higher rate, is off');
     assert.equal(spawned.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '9000');
     assert.deepEqual(env.log().find((l) => l.kind === 'mcp-list').tools,
-      tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters, _meta: { 'anthropic/maxResultSizeChars': 500000 } })));
+      tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters, _meta: { 'anthropic/maxResultSizeChars': 500000 } })),
+      'every tool lifts Claude Code\'s 50,000-character limit on one result to the documented most (500,000), so a large result reaches the model and not a saved file it cannot read');
     // The process reports its folder by its real path (the system's temp folder may be a link, as on macOS).
     assert.ok(spawned.cwd.startsWith(realpathSync(env.paths.workDir) + sep), 'a working folder of its own');
     assert.deepEqual(readdirSync(spawned.cwd), [], 'an empty working folder');
   } finally { delete process.env.PPC_SECRET_FOR_TEST; await env.service.close(); }
+});
+
+test('Claude Code gets pi\'s prompt without its <tools> list and the tools with slimmer schemas: the same names, descriptions and parameters', async () => {
+  const closedTool = { name: 'edit_note', description: 'Edit a note.', parameters: {
+    type: 'object', additionalProperties: false, required: ['name', 'mode'],
+    properties: { name: { type: 'string' }, mode: { anyOf: [{ const: 'append', type: 'string' }, { const: 'replace', type: 'string' }], description: 'How' } },
+  } };
+  const withTools = [tools[0]!, closedTool];
+  const listed = '<tools>\n- read_note: Read a note.\n- edit_note: Edit a note.\n\nAdditional tools may be available.\n</tools>';
+  const systemPrompt = `You are pi.\n\n${listed}\n\n<rules>\n- Use read_note first.\n</rules>`;
+  const env = setup([{ steps: [{ text: 'Done.' }] }]);
+  try {
+    await step(env, [user('Hi')], { tools: withTools, systemPrompt });
+    const log = env.log();
+    const init = log.find((l) => l.kind === 'initialize');
+    assert.deepEqual(init.systemPrompt, ['You are pi.\n\n<rules>\n- Use read_note first.\n</rules>'], 'only the list of the tools the request offers anyway is gone');
+    assert.deepEqual(log.find((l) => l.kind === 'mcp-list').tools.map((t: any) => t.name), ['read_note', 'edit_note']);
+    const [read, edit] = log.find((l) => l.kind === 'mcp-list').tools;
+    assert.equal(read.description, 'Read a note.');
+    assert.equal(edit.description, 'Edit a note.');
+    assert.deepEqual(read.inputSchema, tools[0]!.parameters, 'a schema with nothing to slim is as pi wrote it');
+    assert.deepEqual(edit.inputSchema, {
+      type: 'object', required: ['name', 'mode'],
+      properties: { name: { type: 'string' }, mode: { description: 'How', type: 'string', enum: ['append', 'replace'] } },
+    });
+    // pi still holds the original schema, which it checks the call against.
+    assert.equal(closedTool.parameters.additionalProperties, false);
+    assert.ok('anyOf' in closedTool.parameters.properties.mode);
+  } finally { await env.service.close(); }
+});
+
+test('a prompt whose <tools> list names a tool the request does not offer is sent whole', async () => {
+  const systemPrompt = 'You are pi.\n\n<tools>\n- read_note: Read a note.\n- ghost: Not offered.\n\nAdditional tools may be available.\n</tools>\n\n<rules>\n- x\n</rules>';
+  const env = setup([{ steps: [{ text: 'Done.' }] }]);
+  try {
+    await step(env, [user('Hi')], { systemPrompt });
+    assert.deepEqual(env.log().find((l) => l.kind === 'initialize').systemPrompt, [systemPrompt]);
+  } finally { await env.service.close(); }
 });
 
 test('a new process (after a restart) gets the whole conversation as a native session, tool calls included, foreign or unsigned thinking left out', async () => {

@@ -74,6 +74,12 @@ export const SWITCHES = {
   DISABLE_AUTO_COMPACT: '1', // pi owns compaction
   DISABLE_COMPACT: '1',
   CLAUDE_CODE_DISABLE_FAST_MODE: '1', // fast mode bills at a higher rate; this is Claude Code's documented switch (code.claude.com/docs/en/env-vars)
+  // Documented in code.claude.com/docs/en/env-vars. The sign-in of this extension is its own, in a folder that is new on every first start:
+  // without these, that start registers the official plugin marketplace, may fetch the claude.ai connectors of the account (more tools and a
+  // request in front of the first prompt) and makes a small-model request for a terminal title the extension never shows.
+  CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1',
+  ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
+  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
   MCP_TOOL_TIMEOUT: String(24 * 3600_000), // a tool call waits as long as pi's tool takes
 };
 

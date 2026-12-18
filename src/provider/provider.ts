@@ -68,6 +68,7 @@ import {
   apiFailure, CacheWatch, checkpoints, classifyFailure, endedBy, failure, impliedSignal, PLATEAU_STREAK, reasoned, toolUseAccounting,
   type Drift, type Failure, type Stage, type ToolUseAccounting,
 } from './observe.ts';
+import { slimSchema, withoutToolList } from './lighten.ts';
 import { TOOL_PREFIX, fingerprint, liveInput, sessionFile, systemKey, systemReminder, toAnthropic, toAnthropicWithIds, toolId, type Message } from './history.ts';
 
 export { ASK_QUESTION, EXTRA_USAGE_WARNING, type ExtraUsageHooks } from '../billing.ts';
@@ -454,9 +455,11 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
       if (model.provider !== PROVIDER_ID) throw failure('wrong-provider', `this extension serves ${PROVIDER_ID}, not ${model.provider}`);
       signal?.throwIfAborted();
       start();
-      const systemPrompt = piAi.getCurrentSystemPrompt(context.messages);
-      // The JSON round trip drops what is not part of a tool's schema on the wire (TypeBox's symbol keys).
-      const tools: McpTool[] = piAi.getCurrentTools(context.messages).map((t) => ({ name: t.name, description: t.description, inputSchema: JSON.parse(JSON.stringify(t.parameters ?? {})) }));
+      // The JSON round trip drops what is not part of a tool's schema on the wire (TypeBox's symbol keys). The model gets the schema slimmed
+      // (lighten.ts) and the prompt without its list of the same tools: both are in every request. pi still checks a call against its own schema.
+      const tools: McpTool[] = piAi.getCurrentTools(context.messages).map((t) => ({ name: t.name, description: t.description, inputSchema: slimSchema(JSON.parse(JSON.stringify(t.parameters ?? {}))) }));
+      const toolNames = tools.map((t) => t.name);
+      const systemPrompt = withoutToolList(piAi.getCurrentSystemPrompt(context.messages), toolNames);
       const conversation = context.messages.filter((m) => m.role !== 'system') as unknown as Message[];
       const effort = effortOf(model, opts.reasoning);
       const maxTokens = opts.maxTokens;
@@ -566,7 +569,7 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
             const at = (input as Array<{ type?: string }>).findIndex((b) => b?.type !== 'tool_result');
             const carried = later && at >= 0;
             const sent = kept && carried ? [...input.slice(0, at), { type: 'text', text: later }, ...input.slice(at)] : input;
-            const keptPrompt = kept ? piAi.getCurrentSystemPrompt(system.messages.slice(0, kept.spawn)) : undefined;
+            const keptPrompt = kept ? withoutToolList(piAi.getCurrentSystemPrompt(system.messages.slice(0, kept.spawn)), toolNames) : undefined;
             const attempt = kept
               ? launch({ resume: { id: found.saved.session, at: found.mark.uuid }, systemPrompt: keptPrompt }, undefined,
                 { keys: carried || !later ? system.keys : system.keys.slice(0, kept.told), spawned: kept.spawn, reminded: already.length + (carried ? later.length : 0) })
