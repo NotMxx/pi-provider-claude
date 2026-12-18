@@ -18,7 +18,7 @@ In `/claude-settings`, choose a setting, then its value: it is saved and the men
 
 Off (the default), pi's system prompt replaces Claude Code's. On (in `/claude-settings`), Claude Code keeps its own system prompt and pi's is added after it.
 
-**What turning it on costs.** Measured by the [benchmark](../bench/results/2026-12-18.md) (first request of a short conversation, 2026-12-18; Gentle Shell shows the same differences): the system prompt grows from 2,811 to 7,401 bytes (+4,590) and the messages from 1,195 to 1,882 bytes (+687) in pi, and the account email is sent. With it off, no request body carried the email (0 of 3); with it on, all did (3 of 3). The menu text says the same in one line.
+**What turning it on costs.** Measured by the [benchmark](../bench/results/2026-12-18.md) (first request of a short conversation, 2026-12-18; Gentle Shell shows the same differences): the system prompt grows from 2,418 to 7,008 bytes (+4,590) and the messages from 1,195 to 1,882 bytes (+687) in pi, and the account email is sent. With it off, no request body carried the email (0 of 3); with it on, all did (3 of 3). The menu text says the same in one line.
 
 Claude Code puts your account's email in front of each conversation, for commit authorship. Off, the extension removes it from its Claude Code config before Claude Code starts, so the model does not see it (signing in again writes it back, and the next start removes it). On, Claude Code keeps it. The web tools follow the same setting.
 
