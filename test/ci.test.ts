@@ -122,7 +122,7 @@ test('no npm ci or npm install in CI runs the install scripts of what it install
   assert.ok(seen >= 8, `only ${seen} installs found: the pattern no longer matches the workflows`);
 });
 
-test('the setup action and the release verify job check the registry signatures of what npm ci installed', () => {
+test('the release verify job checks the registry signatures of what npm ci installed, as the setup action does', () => {
   const release = read('.github/workflows/release.yml');
   assert.match(release, /run: npm ci --no-audit --no-fund --ignore-scripts\n\s+- run: npm audit signatures\n/);
 });
@@ -132,7 +132,7 @@ test('the versions pinned by hand, which Dependabot does not see, are the same e
   const actionlint = new Set<string>();
   for (const [, text] of automation()) {
     for (const m of text.matchAll(/npm@(\d+\.\d+\.\d+)/g)) npm.add(m[1]!);
-    for (const m of text.matchAll(/default: '(\d+\.\d+\.\d+)'/g)) npm.add(m[1]!);
+    for (const m of text.matchAll(/npm-version:\n(?:.*\n)*?    default: '(\d+\.\d+\.\d+)'/g)) npm.add(m[1]!);
     for (const m of text.matchAll(/actionlint[ _/v]+(\d+\.\d+\.\d+)/g)) actionlint.add(m[1]!);
     for (const m of text.matchAll(/download\/v(\d+\.\d+\.\d+)\/actionlint/g)) actionlint.add(m[1]!);
   }
