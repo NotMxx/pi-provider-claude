@@ -218,3 +218,17 @@ test('a long transcript is encoded a slice at a time and the bytes are those of 
     }
   }
 });
+
+test('a keep that a /claude-logout overtakes leaves nothing: before it writes, or after, it removes what it wrote', async () => {
+  for (const flipAt of [1, 2]) {
+    const dir = join(scratch(), 'transcripts');
+    let asked = 0;
+    // The keep asks whether it is still wanted before it writes and once its writes are done; the logout lands before the `flipAt`-th ask.
+    await keepTranscript(dir, 'k', saved([markFor(1)]), record(3, [1]), () => ++asked < flipAt);
+    assert.deepEqual(existsSync(dir) ? readdirSync(dir) : [], [], `nothing is left when the logout came before ask ${flipAt}`);
+    assert.equal(asked, flipAt, 'it asked until the answer was no');
+  }
+  const dir = join(scratch(), 'transcripts');
+  await keepTranscript(dir, 'k', saved([markFor(1)]), record(3, [1]), () => true);
+  assert.deepEqual(readdirSync(dir).map((f) => f.replace(/^[0-9a-f]+/, '')).sort(), ['.json', '.jsonl'], 'a keep still wanted keeps the transcript and its index');
+});

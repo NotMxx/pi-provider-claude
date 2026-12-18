@@ -306,16 +306,19 @@ const keeping = new Map<string, Promise<void>>();
  * the same way, and the promise settles when they are. Keeps for one conversation in one process go one at a time, so the
  * transcript and the index that are left are always those of one call, the last one asked for.
  */
-export function keepTranscript(dir: string, key: string, saved: SavedTranscript, text: string): Promise<void> {
+export function keepTranscript(dir: string, key: string, saved: SavedTranscript, text: string, wanted: () => boolean = () => true): Promise<void> {
   const base = baseOf(dir, key);
   const run = (keeping.get(base) ?? Promise.resolve()).then(async () => {
     const marks = await marksIn(text, saved.marks);
-    if (!marks.length) return;
+    // `wanted` is asked again now and once the files are written (a /claude-logout may come while this waits or writes): a keep
+    // it overtook writes nothing, or removes what it wrote, so no conversation is left on disk after the logout removed it.
+    if (!marks.length || !wanted()) return;
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await chmod(dir, 0o700);
     // The transcript first: an index that names a transcript is never written before it, and one the transcript lost an entry of is refused.
     await writePrivateAsync(`${base}.jsonl`, text);
     await writePrivateAsync(`${base}.json`, JSON.stringify({ ...saved, marks }));
+    if (!wanted()) await Promise.all([rm(`${base}.jsonl`, { force: true }), rm(`${base}.json`, { force: true })]);
   });
   const tail = run.catch(() => {}).then(() => { if (keeping.get(base) === tail) keeping.delete(base); });
   keeping.set(base, tail);

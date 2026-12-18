@@ -532,7 +532,8 @@ export function openClaudeService(options: ServiceOptions): ClaudeService {
               // Not after a /claude-logout: it removed what is kept, and this process (still running, or still exiting) would write it again.
               if (latest.get(conversationKey) === made.sessionId && !loggedOutSince(paths.data, born)) {
                 await keepTranscript(paths.transcriptDir, conversationKey,
-                  { session: made.sessionId, folder, model: made.model, thinking: Boolean(made.effort), context: config.claudeCodeContext, marks: made.marks }, text);
+                  { session: made.sessionId, folder, model: made.model, thinking: Boolean(made.effort), context: config.claudeCodeContext, marks: made.marks }, text,
+                  () => !loggedOutSince(paths.data, born));
               }
             } : undefined,
           }), {
