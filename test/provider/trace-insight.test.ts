@@ -11,7 +11,8 @@ import { normalizeContext, type AssistantMessageEvent, type Message, type Simple
 import { dataPaths } from '../../src/env.ts';
 import { claudeModel } from '../../src/models.ts';
 import type { ClaudeSettings } from '../../src/settings.ts';
-import { openClaudeService, type ServiceOptions } from '../../src/provider/provider.ts';
+import { ContinuationError, openClaudeService, type ExtraUsageHooks, type ServiceOptions } from '../../src/provider/provider.ts';
+import { rssKb } from '../../src/provider/observe.ts';
 import { until } from '../fixtures/until.ts';
 
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
@@ -195,4 +196,111 @@ test('ask: the owner\'s yes is accepted, a session that said yes is allowed, and
     assert.equal((await step(no, [user('Hi')])).msg.stopReason, 'error');
     assert.deepEqual(extra(no).map((e) => [e.mode, e.decision]), [['ask', 'declined']]);
   } finally { await no.service.close(); }
+});
+
+// ---------------------------------------------------------------- the rest of the outcomes the trace records
+
+/** The fake's late billing report (`billingDelayMs`) has been sent, and the provider has had time to read it. */
+async function lateReport(env: Env) {
+  const log = join(env.paths.configDir, 'log.jsonl');
+  await until(() => existsSync(log) && readFileSync(log, 'utf8').includes('"late-billing"'), 'the late billing report');
+  await new Promise((r) => setTimeout(r, 50));
+}
+/** The `extra-usage` events without their time and process: exactly the fields the trace holds. */
+const decisions = (env: Env) => extra(env).map(({ t: _t, event: _e, process: id, ...fields }) => { assert.match(id, /^[0-9a-f]{8}$/); return fields; });
+const askHooks = (answer: ExtraUsageHooks['ask']): ExtraUsageHooks => ({ ask: answer, allowed: new Set(), declined: new Set(), blocked: new Map(), warn: () => {} });
+
+test('strict: a billing report that came after the answer is recorded as a late block, before the next request goes out', async () => {
+  const env = setup([{ steps: [{ ...billed, billingDelayMs: 1000, toolCalls: [call] }, { text: 'never' }] }], { settings: () => settings({ extraUsage: 'strict' }) });
+  try {
+    const messages: Message[] = [user('Go')];
+    const first = await step(env, messages);
+    assert.equal(first.msg.stopReason, 'toolUse');
+    assert.deepEqual(extra(env), [], 'the report had not come yet');
+    await lateReport(env);
+    messages.push(first.msg, result('toolu_fake_1_0', 'eggs'));
+    assert.equal((await step(env, messages)).msg.stopReason, 'error');
+    assert.deepEqual(decisions(env), [{ mode: 'strict', decision: 'blocked', late: true }]);
+  } finally { await env.service.close(); }
+});
+
+test('ask: a late report is asked about before the next request (late, accepted), and the turn that reads it records its own event', async () => {
+  const env = setup([{ steps: [{ ...billed, billingDelayMs: 1000, toolCalls: [call] }, { ...billed, text: 'Done.' }] }],
+    { settings: () => settings({ extraUsage: 'ask' }), extraUsage: askHooks(async () => true) });
+  try {
+    const messages: Message[] = [user('Go')];
+    const first = await step(env, messages);
+    await lateReport(env);
+    messages.push(first.msg, result('toolu_fake_1_0', 'eggs'));
+    assert.equal((await step(env, messages)).msg.stopReason, 'stop');
+    assert.deepEqual(decisions(env), [{ mode: 'ask', decision: 'accepted', late: true }, { mode: 'ask', decision: 'allowed' }]);
+  } finally { await env.service.close(); }
+});
+
+const ASK_SUMMARY = 'SUMMARIZE-NOW';
+async function conversation(env: Env): Promise<void> {
+  const messages: Message[] = [user('hello')];
+  messages.push((await step(env, messages)).msg, user('more'));
+  await step(env, messages);
+}
+
+test('a side turn (an idle compaction summary) is not asked in ask mode: its billed response records not-asked, and so does a late report', async () => {
+  const asked: string[] = [];
+  const hooks = askHooks(async (session) => { asked.push(session); return true; });
+  const env = setup([{ steps: [{ text: 'one' }, { text: 'two' }, { ...billed, text: 'SUMMARY' }] }], { settings: () => settings({ extraUsage: 'ask' }), extraUsage: hooks });
+  try {
+    await conversation(env);
+    await assert.rejects(env.service.continueConversation('s1', ASK_SUMMARY), (e: unknown) => e instanceof ContinuationError && e.reason === 'extra-usage');
+    assert.deepEqual(decisions(env), [{ mode: 'ask', decision: 'not-asked' }]);
+    assert.deepEqual(asked, [], 'nobody was asked');
+  } finally { await env.service.close(); }
+
+  const late = setup([{ steps: [{ text: 'one' }, { ...billed, billingDelayMs: 300, text: 'two' }, { text: 'never' }] }], { settings: () => settings({ extraUsage: 'ask' }), extraUsage: askHooks(async () => true) });
+  try {
+    await conversation(late);
+    await lateReport(late);
+    await assert.rejects(late.service.continueConversation('s1', ASK_SUMMARY), (e: unknown) => e instanceof ContinuationError && e.reason === 'extra-usage');
+    assert.deepEqual(decisions(late), [{ mode: 'ask', decision: 'not-asked', late: true }]);
+  } finally { await late.service.close(); }
+});
+
+test('a turn aborted while the owner is asked records that it was aborted, not a yes or a no', async () => {
+  const controller = new AbortController();
+  const env = setup([{ steps: [{ ...billed, text: 'billed' }] }],
+    { settings: () => settings({ extraUsage: 'ask' }), extraUsage: askHooks(async () => { controller.abort(); return true; }) });
+  try {
+    const r = await step(env, [user('Hi')], { signal: controller.signal });
+    assert.equal(r.msg.stopReason, 'aborted');
+    assert.deepEqual(decisions(env), [{ mode: 'ask', decision: 'aborted' }]);
+  } finally { await env.service.close(); }
+});
+
+test('a billing wait that Claude Code\'s next response cut short ends with next, and the process leaving ends it with exit', async () => {
+  // An empty response: Claude Code asks again by itself, so the wait of the first response ends at the next one. The second fails the turn,
+  // which keeps the phases it had reached.
+  const next = setup([{ steps: [{ empty: true }, { error: 'boom' }] }]);
+  try {
+    assert.equal((await step(next, [user('Go')])).msg.stopReason, 'error');
+    const [end] = named(next.trace(), 'turn-end');
+    assert.equal(end.reason, 'api-error');
+    assert.equal(end.billingEnd, 'next');
+    assert.ok(whole(end.billingMs) && whole(end.sendMs), JSON.stringify(end));
+  } finally { await next.service.close(); }
+
+  const exit = setup([{ steps: [{ toolCalls: [call], exitAfterMessage: true }] }]);
+  try {
+    await step(exit, [user('Go')]);
+    const [end] = named(exit.trace(), 'turn-end');
+    assert.equal(end.billingEnd, 'exit');
+    assert.ok(whole(end.billingMs) && end.billingMs < 1000, JSON.stringify(end));
+  } finally { await exit.service.close(); }
+});
+
+test('memory is read from /proc on Linux only: a positive whole number of kilobytes there, nothing anywhere else or for a process that is gone', () => {
+  for (const platform of ['darwin', 'win32', 'freebsd']) assert.equal(rssKb(process.pid, platform), undefined, platform);
+  assert.equal(rssKb(undefined, 'linux'), undefined);
+  assert.equal(rssKb(2 ** 22 + 1, 'linux'), undefined, 'a pid that is not running');
+  const own = rssKb(process.pid);
+  if (process.platform === 'linux') assert.ok(Number.isInteger(own) && own! > 0, String(own));
+  else assert.equal(own, undefined);
 });
