@@ -101,7 +101,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - env:
           PI_VERSION: ${{ steps.version.outputs.version }}
-        run: npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" "@earendil-works/pi-coding-agent@$PI_VERSION" # zizmor: ignore[adhoc-packages] pi-versions.json pins the exact pi version under test
+        run: npm install --no-save --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" "@earendil-works/pi-coding-agent@$PI_VERSION" # zizmor: ignore[adhoc-packages] pi-versions.json pins the exact pi version under test
       - run: PI_CLI="$RUNNER_TEMP/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" node --test test/e2e/pi.test.ts
 
   # What the extension depends on in Claude Code, on the real binary of the pin (test/conformance): the extension's own

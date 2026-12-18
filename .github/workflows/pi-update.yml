@@ -104,12 +104,12 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
-      - run: npm ci --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund --ignore-scripts
       # Both packages at the new version, over the dev ones and not saved: the types, the tests and pi itself all see it.
       - id: install
         env:
           PI_VERSION: ${{ needs.resolve.outputs.version }}
-        run: npm install --no-save --no-audit --no-fund "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-ai@$PI_VERSION" # zizmor: ignore[adhoc-packages] the exact pi version under test
+        run: npm install --no-save --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-ai@$PI_VERSION" # zizmor: ignore[adhoc-packages] the exact pi version under test
       # Gates like any other check: a new pi whose types no longer fit the extension's code is a break to fix before
       # "newest" moves, and ci.yml's own typecheck would fail the same way on the PR.
       - id: typecheck

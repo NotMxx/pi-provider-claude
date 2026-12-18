@@ -117,7 +117,8 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
-      - run: npm ci --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - run: npm audit signatures
       - run: npm run typecheck
       # The whole suite, which includes test/package.test.ts (what the package contains) and test/release.test.ts.
       - run: npm test

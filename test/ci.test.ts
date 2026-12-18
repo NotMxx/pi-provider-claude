@@ -96,11 +96,48 @@ test('the composite setup action pins every version, passes its inputs through e
   assert.match(action, /node-version:\n(?:.*\n)*?    default: '24'/);
   assert.match(action, /npm-version:\n(?:.*\n)*?    default: '12\.1\.0'/);
   assert.match(action, /run: npm install -g "npm@\$NPM_VERSION"/);
-  assert.match(action, /run: npm ci --no-audit --no-fund\n/);
+  assert.match(action, /run: npm ci --no-audit --no-fund --ignore-scripts\n/);
+  assert.match(action, /run: npm audit signatures\n/);
   const runs = action.match(/^\s+run: /gm)!.length;
   assert.equal(action.match(/^\s+(?:- )?shell: bash$/gm)?.length, runs, 'a composite step needs its shell, and bash is on the Windows runners too');
   // No input in a script: it would be template injection.
   for (const line of action.split('\n').filter((l) => /^\s+run: /.test(l))) assert.doesNotMatch(line, /\$\{\{/);
+});
+
+/** The workflows and the composite action, as [name, text]. */
+const automation = (): [string, string][] => [
+  ...readdirSync(new URL('../.github/workflows', import.meta.url)).filter((f) => f.endsWith('.yml')).map((f): [string, string] => [f, read(`.github/workflows/${f}`)]),
+  ['actions/setup/action.yml', read('.github/actions/setup/action.yml')],
+];
+
+test('no npm ci or npm install in CI runs the install scripts of what it installs, except npm itself', () => {
+  let seen = 0;
+  for (const [name, text] of automation()) {
+    for (const line of text.split('\n').filter((l) => /^\s+(?:- )?run: npm (?:ci|install)\b/.test(l))) {
+      if (/npm install -g "?npm@/.test(line)) continue;
+      seen++;
+      assert.match(line, / --ignore-scripts\b/, `${name}: ${line.trim()}`);
+    }
+  }
+  assert.ok(seen >= 8, `only ${seen} installs found: the pattern no longer matches the workflows`);
+});
+
+test('the release verify job checks the registry signatures of what npm ci installed, as the setup action does', () => {
+  const release = read('.github/workflows/release.yml');
+  assert.match(release, /run: npm ci --no-audit --no-fund --ignore-scripts\n\s+- run: npm audit signatures\n/);
+});
+
+test('the versions pinned by hand, which Dependabot does not see, are the same everywhere they are written', () => {
+  const npm = new Set<string>();
+  const actionlint = new Set<string>();
+  for (const [, text] of automation()) {
+    for (const m of text.matchAll(/npm@(\d+\.\d+\.\d+)/g)) npm.add(m[1]!);
+    for (const m of text.matchAll(/npm-version:\n(?:.*\n)*?    default: '(\d+\.\d+\.\d+)'/g)) npm.add(m[1]!);
+    for (const m of text.matchAll(/actionlint[ _/v]+(\d+\.\d+\.\d+)/g)) actionlint.add(m[1]!);
+    for (const m of text.matchAll(/download\/v(\d+\.\d+\.\d+)\/actionlint/g)) actionlint.add(m[1]!);
+  }
+  assert.equal(npm.size, 1, `npm is pinned to several versions: ${[...npm].join(', ')}`);
+  assert.equal(actionlint.size, 1, `actionlint is named with several versions: ${[...actionlint].join(', ')}`);
 });
 
 test('Dependabot keeps the pins of the composite action current too, and leaves the pi pins to the pi workflow', () => {
