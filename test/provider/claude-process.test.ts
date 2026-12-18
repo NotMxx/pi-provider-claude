@@ -1,6 +1,6 @@
 // The warm process wrapper on its own, against tiny stand-in binaries.
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { getEventListeners, EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
@@ -74,6 +74,105 @@ test('a process that ignores the interrupt is killed after the grace period', { 
   await proc.stop();
   assert.equal(proc.alive, false);
   assert.ok(Date.now() - started < 5_000, 'stopped within the grace period, not the default 10 s');
+});
+
+// ---- stop() waits for the answer's entry in the record ----
+
+/** A process that exits when its input ends, with a config folder it records its session in, and a `kept` the record it hands over at its end goes to. */
+function recording(entry: string) {
+  const root = scratch();
+  const claudePath = join(root, 'claude');
+  writeFileSync(claudePath, '#!/bin/sh\ncat >/dev/null\n');
+  chmodSync(claudePath, 0o755);
+  const config = join(root, 'config');
+  const folder = join(config, 'projects', '-work');
+  mkdirSync(folder, { recursive: true });
+  const kept: string[] = [];
+  const proc = new ClaudeProcess({
+    claudePath, env: { PATH: process.env.PATH ?? '', CLAUDE_CONFIG_DIR: config }, model: 'm', systemPrompt: 'p', tools: [], cwd: root, runDir: join(root, 'run'),
+    onRecord: (text) => kept.push(text),
+  });
+  proc.entry = entry;
+  return { proc, kept, file: join(folder, `${proc.sessionId}.jsonl`), folder };
+}
+const ENTRY = '99999999-2222-4333-8444-555555555555';
+const line = (uuid: string) => `{"type":"assistant","uuid":"${uuid}"}\n`;
+
+test('stop waits for the answer\'s entry to be appended to the record, and the record kept holds it', { timeout: 10_000 }, async () => {
+  const { proc, kept, file } = recording(ENTRY);
+  writeFileSync(file, line('11111111-2222-4333-8444-000000000001').repeat(2000));
+  const stopping = proc.stop();
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(proc.alive, true, 'not stopped while the entry is not in the record');
+  appendFileSync(file, line('11111111-2222-4333-8444-000000000002'));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(proc.alive, true, 'an entry that is another one does not end the wait');
+  const started = Date.now();
+  appendFileSync(file, line(ENTRY));
+  await stopping;
+  assert.ok(Date.now() - started < 1_500, 'the wait ended when the entry came, not at its limit');
+  assert.equal(proc.alive, false);
+  assert.equal(kept.length, 1);
+  assert.ok(kept[0]!.includes(ENTRY));
+});
+
+test('stop finds an entry the record received in two pieces, with a read between them', { timeout: 10_000 }, async () => {
+  const { proc, kept, file } = recording(ENTRY);
+  writeFileSync(file, line('11111111-2222-4333-8444-000000000001'));
+  const stopping = proc.stop();
+  await new Promise((r) => setTimeout(r, 120));
+  appendFileSync(file, `{"type":"assistant","uuid":"${ENTRY.slice(0, 20)}`);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(proc.alive, true, 'half of the entry is not the entry');
+  appendFileSync(file, `${ENTRY.slice(20)}"}\n`);
+  await stopping;
+  assert.equal(proc.alive, false);
+  assert.ok(kept[0]!.includes(ENTRY));
+});
+
+test('stop finds the entry in a record that is renamed or replaced while it waits, and one that was complete at once', { timeout: 15_000 }, async () => {
+  const early = recording(ENTRY);
+  writeFileSync(early.file, line(ENTRY));
+  const started = Date.now();
+  await early.proc.stop();
+  assert.ok(Date.now() - started < 1_000, 'an entry already there: no wait');
+  assert.ok(early.kept[0]!.includes(ENTRY));
+  // The record is first a temporary file that is renamed, and a shorter file replaces it.
+  const moved = recording(ENTRY);
+  const temporary = `${moved.file}.tmp`;
+  writeFileSync(temporary, line('11111111-2222-4333-8444-000000000001').repeat(50));
+  const stopping = moved.proc.stop();
+  await new Promise((r) => setTimeout(r, 120));
+  renameSync(temporary, moved.file);
+  await new Promise((r) => setTimeout(r, 120));
+  writeFileSync(moved.file, line(ENTRY)); // shorter than what was read
+  await stopping;
+  assert.equal(moved.proc.alive, false);
+  assert.ok(moved.kept[0]!.includes(ENTRY));
+});
+
+test('stop sees an entry already in a record that a larger file replaced by rename, without waiting for its limit', { timeout: 10_000 }, async () => {
+  const { proc, kept, file } = recording(ENTRY);
+  writeFileSync(file, line('11111111-2222-4333-8444-000000000001').repeat(100));
+  const stopping = proc.stop();
+  await new Promise((r) => setTimeout(r, 120));
+  const other = `${file}.new`;
+  writeFileSync(other, line(ENTRY) + line('11111111-2222-4333-8444-000000000003').repeat(200));
+  const started = Date.now();
+  renameSync(other, file);
+  await stopping;
+  assert.ok(Date.now() - started < 1_000, 'the new file was read from its start');
+  assert.ok(kept[0]!.includes(ENTRY));
+});
+
+test('stop gives up waiting for an entry that never comes, after two seconds, and still ends the process', { timeout: 15_000 }, async () => {
+  const { proc, file } = recording(ENTRY);
+  writeFileSync(file, line('11111111-2222-4333-8444-000000000001'));
+  const started = Date.now();
+  await proc.stop();
+  const took = Date.now() - started;
+  assert.ok(took >= 1_900 && took < 6_000, `waited ${took} ms`);
+  assert.equal(proc.alive, false);
 });
 
 // ---- Windows: no console window, and the whole tree is ended ----

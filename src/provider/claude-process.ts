@@ -9,7 +9,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { killTree } from '../process-tree.ts';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { canonical, toolId, userBlocks, type ImagePart, type TextPart } from './history.ts';
@@ -424,6 +424,41 @@ export class ClaudeProcess {
     return this.record()?.text ?? '';
   }
 
+  /**
+   * Whether the record holds `entry`, as `transcript().includes(entry)` says it, reading only what Claude Code wrote since the last
+   * ask (`seen`: the file it found the record in and how much of it was read): a record only grows, and a long conversation's is
+   * megabytes. It backs up by the entry's length less one byte to find an entry the last read cut in two.
+   */
+  private recordHolds(entry: string, seen: { file?: string; ino?: number; size: number }): boolean {
+    const needle = Buffer.from(entry);
+    for (const file of seen.file ? [seen.file] : this.configDir ? recordFiles(this.configDir, this.sessionId) : []) {
+      let fd: number | undefined;
+      try {
+        fd = openSync(file, 'r');
+        const { size, ino } = fstatSync(fd);
+        // A record that is another file than the one read (renamed over it), or shorter than what was read, was replaced: read it whole.
+        const from = file === seen.file && ino === seen.ino && size >= seen.size ? Math.max(0, seen.size - needle.length + 1) : 0;
+        const buffer = Buffer.alloc(size - from);
+        let read = 0;
+        while (read < buffer.length) {
+          const n = readSync(fd, buffer, read, buffer.length - read, from + read);
+          if (!n) break;
+          read += n;
+        }
+        seen.file = file;
+        seen.ino = ino;
+        seen.size = from + read;
+        return buffer.subarray(0, read).includes(needle);
+      } catch {
+        // Not this folder, or the record moved (the temporary file was renamed): look for it again.
+        if (file === seen.file) { seen.file = undefined; seen.ino = undefined; seen.size = 0; return this.recordHolds(entry, seen); }
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+      }
+    }
+    return false;
+  }
+
   /** Asks Claude Code to stop the turn and exit; it gets time to clean up after itself before a kill. */
   async stop() {
     if (this.closed) return;
@@ -431,7 +466,8 @@ export class ClaudeProcess {
     // that is kept for the next process must have it.
     if (this.keeps && this.entry) {
       const end = Date.now() + 2000;
-      while (!this.closed && Date.now() < end && !this.transcript().includes(this.entry)) await new Promise((r) => setTimeout(r, 25));
+      const seen: { file?: string; ino?: number; size: number } = { size: 0 };
+      while (!this.closed && Date.now() < end && !this.recordHolds(this.entry, seen)) await new Promise((r) => setTimeout(r, 25));
       if (this.closed) return;
     }
     void this.request({ subtype: 'interrupt' });
