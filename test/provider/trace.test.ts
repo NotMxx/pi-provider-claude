@@ -305,7 +305,9 @@ test('another session\'s process is recorded as other-session whatever its state
     assert.equal(named(idle.trace('s1'), 'process-end').length, 0);
   } finally { await idle.service.close(); }
 
-  const busy = setup([{ steps: [{ text: 'x'.repeat(40), slowMs: 100 }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings() });
+  // The first answer streams for about 3 s, so its process is still busy during the two steps below even on a slow runner
+  // (0.5 s was not enough on macOS Intel).
+  const busy = setup([{ steps: [{ text: 'x'.repeat(80), slowMs: 300 }, { text: 'b' }, { text: 'c' }] }], { settings: () => settings() });
   try {
     const first = busy.service.streamSimple(claudeModel('claude-haiku-5-5')!, normalizeContext({ systemPrompt: 'You are pi.', messages: [user('one')], tools }), { sessionId: 's1' });
     for await (const e of first) if (e.type === 'text_delta') break; // its process is busy now
