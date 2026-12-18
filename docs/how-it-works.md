@@ -6,7 +6,7 @@ The extension serves pi from Claude Code, the pinned binary, one warm process pe
 - pi runs every tool: Claude Code's own tools are off, and pi's tools reach Claude through an in-process MCP bridge. pi's approvals, extensions and subagents apply. Parallel tool calls, images both ways, thinking, abort and several conversations at once work.
 - Two web tools, `claude_web_search` and `claude_web_fetch`, search the web and read pages with Claude Code's own `WebSearch` and `WebFetch`, on the same sign-in (see [Web tools](web-tools.md#web-tools)).
 - A long conversation left idle on the plan is summarized shortly before its 1-hour prompt cache expires, asking for the summary as a continuation of the cached conversation, so the cache is read, not rewritten (see [Idle compaction](idle-compaction.md#idle-compaction)).
-- It uses a pinned Claude Code release (the version is in the README) from the npm registry, checked against a pinned hash. It downloads it only when you run `/claude-login` and say yes.
+- It uses a pinned Claude Code release (the version is in the README) from the npm registry, checked against a pinned hash. It downloads it only when you run `/claude-login` and say yes. Before it runs a binary, it checks that the binary reports the pinned version (`claude --version`); the answer is kept for that exact file (its path, inode, size and modification time) in `binary-versions.json`, so a start with an unchanged binary runs no check, and a file that changed or was replaced is checked again.
 - You sign in through Claude Code's own login, in a folder of the extension's own, separate from your `~/.claude`.
 
 ## System prompt changes and the cache
