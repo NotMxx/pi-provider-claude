@@ -76,7 +76,10 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
   });
 }
 
-test('a SIGKILL sent to the process the caller started kills the binary, as without the wrapper: no process is left running', async () => {
+// The benchmark counts running processes from /proc, which only Linux has.
+const NO_PROC: string | false = process.platform === 'linux' ? false : 'the benchmark reads running processes from /proc, which only Linux has';
+
+test('a SIGKILL sent to the process the caller started kills the binary, as without the wrapper: no process is left running', { skip: NO_PROC }, async () => {
   const { dir, wrapper, log } = setup('exec sleep 60\n');
   try {
     const child = spawn(wrapper, ['-p'], { stdio: ['pipe', 'ignore', 'ignore'] });
