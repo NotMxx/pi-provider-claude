@@ -11,21 +11,22 @@ Every number below comes from one offline [benchmark](bench/README.md) run on 20
 | | This extension | pi-claude-bridge |
 |---|---|---|
 | Requests that carried your account email | **0 of 3** | 3 of 3 |
-| Follow-up prompt to the API, pi / Gentle Shell | **28 ms / 46 ms** | 180 ms / 225 ms |
-| First request, pi | **8.3 KB** | 12.8 KB |
+| Follow-up prompt to the API, pi / Gentle Shell | **17 ms / 36 ms** | 181 ms / 220 ms |
+| First prompt to the API, pi / Gentle Shell | **187 ms / 241 ms** | 204 ms / 260 ms |
+| First request, pi | **7.9 KB** | 12.8 KB |
 | Claude Code conversation processes for one conversation with a pi restart | **2** | 3 |
-| pi ready to take a prompt, pi | **2.02 s** | 2.20 s |
+| pi ready to take a prompt, pi | **2.09 s** | 2.19 s |
 
 - **Your email stays out of the prompt.** By default Claude Code's own context is off, and no request carried the account's email. Turning that context on sends it, as it does for the other project in both of its settings.
-- **Follow-ups start sooner.** One Claude Code process stays warm per conversation, so the next prompt reaches the API about 6 times sooner in pi and 5 times in Gentle Shell.
-- **A smaller first request by default.** pi's system prompt replaces Claude Code's. With Claude Code's prompt turned off in pi-claude-bridge too (`systemPromptPreset: false`), both send about 8.2 to 8.3 KB.
+- **Follow-ups start sooner.** One Claude Code process stays warm per conversation, so the next prompt reaches the API about 10 times sooner in pi and 6 times in Gentle Shell.
+- **A smaller first request by default.** pi's system prompt replaces Claude Code's. With Claude Code's prompt turned off in pi-claude-bridge too (`systemPromptPreset: false`), this extension's is still smaller: 7.9 KB against 8.2 KB.
 
 The same in both, in both shells: the share of a request that repeats the one before after pi restarts (97 to 98% in a short conversation and 95% in a long one, in pi; the precondition for a prompt-cache read), no Claude Code process left after pi quits, a turn aborted mid-answer followed by a prompt that completes, and 8 tool calls in one turn with the tools offered every time.
 
-Where this extension is slower or bigger, measured the same way:
+After a tool call the request with the results reaches the API in 48 ms against 54 ms in pi, and about the same in Gentle Shell (91 against 87 ms): the extension no longer waits a fixed 100 ms after a turn that calls tools, it asks Claude Code and goes on at the answer, which comes after the billing report, so a request billed to Extra Usage can still be stopped (see [Plan usage and cost](docs/plan-usage-and-cost.md)).
 
-- **After a tool call**, in the 2026-12-18 benchmark the request with the results reaches the API in 177 ms against 55 ms in pi (213 against 87 in Gentle Shell). Those figures are from before the extension stopped waiting a fixed 100 ms after a turn that calls tools: it now asks Claude Code a question and goes on at the answer, which Claude Code writes after its billing report, so a request billed to Extra Usage can still be stopped before more follow, and keeps 100 ms as the longest wait (see [Plan usage and cost](docs/plan-usage-and-cost.md)). On the real Claude Code against a scripted API, the wait after a message that calls tools, which was 100 ms every time, now ends in a few milliseconds (a median under 6 ms in the conformance runs); the benchmark has not been run again since.
-- **The first prompt** reaches the API in 245 ms against 200 ms in pi. In Gentle Shell it is the other way: 244 against 269.
+Where this extension does more, measured the same way:
+
 - **One `claude --version` check** on the first start of a binary, none after; the other project runs none.
 - **A Claude Code process stays running between turns** of an open conversation: that is what makes follow-ups fast. It exits with pi.
 

@@ -27,17 +27,17 @@ From [bench/results/2026-12-18.md](../bench/results/2026-12-18.md), host Gentle 
 | Short conversation, Gentle Shell | This extension | pi-claude-bridge |
 |---|---|---|
 | Requests that carried your account email (first two prompts) | **0 of 3** | 3 of 3 |
-| First prompt to the API | **244 ms** | 269 ms |
-| Follow-up to the API | **46 ms** | 225 ms |
-| After a tool call, to the API | 213 ms | **87 ms** |
-| Prompt after restarting pi, to the API | **226 ms** | 252 ms |
+| First prompt to the API | **241 ms** | 260 ms |
+| Follow-up to the API | **36 ms** | 220 ms |
+| After a tool call, to the API | 91 ms | **87 ms** |
+| Prompt after restarting pi, to the API | **227 ms** | 247 ms |
 | `claude` processes for the conversation (restart included) | **2** | 3 |
 | Version checks (`claude --version`) | 1 | **0** |
 | Repeated prefix of the request after the restart | 99.7% | 99.8% |
-| pi ready to take a prompt | **17.7 s** | 18.0 s |
+| pi ready to take a prompt | **17.7 s** | 17.8 s |
 
-- **The first request is 100,922 bytes** (pi alone: 8,314). Its 38 tools are 38,108 bytes and its system prompt 60,955 bytes (pi alone: 6 tools, 3,644 bytes, and 2,811 bytes); the messages are 1,195. With Claude Code context on, the system prompt grows by 4,590 bytes and the messages by 687, the same as in pi, and the email goes with it (3 of 3).
-- **pi was ready after 17.7 s** in this setup against 2.0 s in plain pi. Both projects wait about the same in Gentle Shell (17.7 s and 18.0 s); the benchmark does not break the time down.
+- **The first request is 98,183 bytes** (pi alone: 7,859). Its 38 tools are 36,751 bytes and its system prompt 59,573 bytes (pi alone: 6 tools, 3,582 bytes, and 2,418 bytes); the messages are 1,195. With Claude Code context on, the system prompt grows by 4,590 bytes and the messages by 687, the same as in pi, and the email goes with it (3 of 3).
+- **pi was ready after 17.7 s** in this setup against 2.0 s in plain pi. Both projects wait about the same in Gentle Shell (17.7 s and 17.8 s); the benchmark does not break the time down.
 - **The same as the other project** in Gentle Shell: no `claude` process left running after pi exits, a turn aborted in the middle of an answer followed by a prompt that completes (5 of 5), and 8 tool calls in one turn with every request still offering the tools (38 of them).
 - **Not measured:** real network latency, cost, real prompt-cache hit rates, Gentle Shell's own companion packages, or its subagents. The numbers say how requests are built, not how fast the API answers.
 
