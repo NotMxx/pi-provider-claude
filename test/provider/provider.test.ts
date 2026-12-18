@@ -680,6 +680,17 @@ test('the pool keeps at most maxProcesses: the least recently used idle process 
   } finally { await env.service.close(); }
 });
 
+test('by default the pool keeps at most 4 warm processes: a fifth conversation stops the least recently used one', async () => {
+  const env = setup([{ steps: ['a', 'b', 'c', 'd', 'e'].map((text) => ({ text })) }]);
+  try {
+    for (const id of ['s1', 's2', 's3', 's4', 's5']) await step(env, [user(id)], { sessionId: id });
+    const pids = env.log().filter((l) => l.kind === 'spawn').map((l) => l.pid);
+    assert.equal(pids.length, 5, 'one process per conversation');
+    await until(() => !isAlive(pids[0]), 'the oldest process to be stopped');
+    for (const pid of pids.slice(1)) assert.doesNotThrow(() => process.kill(pid, 0), 'the four newest stay warm');
+  } finally { await env.service.close(); }
+});
+
 test('an idle process is stopped after idleMs; one awaiting a tool result is kept', async () => {
   const env = setup([{ steps: [{ text: 'a' }, { toolCalls: [{ name: 'read_note', args: { name: 'n' } }] }] }], { idleMs: 100 });
   try {
