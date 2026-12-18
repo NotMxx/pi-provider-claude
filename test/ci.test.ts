@@ -95,7 +95,7 @@ test('the composite setup action pins every version, passes its inputs through e
   assert.match(action, /uses: actions\/setup-node@[0-9a-f]{40} # v\d+\.\d+\.\d+\n/);
   assert.match(action, /package-manager-cache: false/);
   assert.match(action, /node-version:\n(?:.*\n)*?    default: '24'/);
-  assert.match(action, /npm-version:\n(?:.*\n)*?    default: '12\.1\.0'/);
+  assert.match(action, /npm-version:\n(?:.*\n)*?    default: '12\.2\.3'/);
   assert.match(action, /run: npm install -g "npm@\$NPM_VERSION"/);
   assert.match(action, /run: npm ci --no-audit --no-fund --ignore-scripts\n/);
   assert.match(action, /run: npm audit signatures\n/);

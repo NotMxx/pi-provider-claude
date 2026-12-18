@@ -225,6 +225,6 @@ test('pi-update.yml lands the dev bump with the newest one: the lock file comes 
   const commit = update.indexOf('git commit -am');
   assert.ok(pin > 0 && lock > pin && commit > lock, 'pin, then npm install for the lock file, then the commit');
   assert.doesNotMatch(update.slice(lock, commit), /package-lock\.json.*(sed|>|tee)/, 'the lock file is never edited by hand');
-  assert.match(update.slice(0, pin), /npm install -g npm@12\.1\.0/, 'the lock is written by the same npm as ci');
+  assert.match(update.slice(0, pin), /npm install -g npm@12\.2\.3/, 'the lock is written by the same npm as ci');
   assert.match(update, /package-lock\.json/, 'the pull request says the lock file moves');
 });

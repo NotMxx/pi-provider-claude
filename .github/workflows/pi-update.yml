@@ -103,7 +103,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
+      - run: npm install -g npm@12.2.3 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       - run: npm ci --no-audit --no-fund --ignore-scripts
       # Both packages at the new version, over the dev ones and not saved: the types, the tests and pi itself all see it.
       - id: install
@@ -165,7 +165,7 @@ jobs:
           else
             echo '::warning::Could not list the open pi-update issues; the PR will not close them.'
           fi
-      - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
+      - run: npm install -g npm@12.2.3 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
       # The tested version itself, not `latest` again: a pi released since the canary ran has not been tested.
       - id: pin
         env:

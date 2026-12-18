@@ -15,7 +15,7 @@ inputs:
       npm that ships with Node: npm 12 does not run on every Node the extension supports (it needs 22.22.2 or later), so the
       job that tests the oldest Node leaves it empty.
     required: false
-    default: '12.1.0'
+    default: '12.2.3'
 
 runs:
   using: composite
