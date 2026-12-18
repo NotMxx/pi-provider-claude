@@ -7,7 +7,7 @@ Merging a release pull request tags the commit, creates the GitHub release and p
 1. Every push to `main`, release-please keeps one pull request open, `chore(main): release X`: the version, `CHANGELOG.md`, `package.json`, the lock file and the manifest. It is opened with the GitHub App of the other workflows, so `ci` runs on it and the required checks apply.
 2. **You merge that pull request**, and later approve the `npm` environment. Those are the two manual gates. release-please then creates the tag `vX` and a **draft** GitHub release (marked pre-release when the version has a hyphen).
 3. `verify`: the tag equals the version in `package.json` and in the manifest, the tagged commit is on `main`, then `npm run typecheck`, `npm test` (which includes `test/package.test.ts`, the packed contents, and `test/release.test.ts`). Beside it, `pack` makes the tarball from a clean checkout with no dependency installed.
-4. `publish`, in the GitHub environment `npm`, with only `id-token: write` and `contents: read` and no secret, publishes that tarball with provenance. A version with a hyphen goes to the dist-tag `next`, any other to `latest`. A version already on npm is not published twice, and must be the same file, so a re-run is safe. A stable version older than `latest` is refused.
+4. `publish`, in the GitHub environment `npm`, with only `id-token: write` and `contents: read` and no secret, publishes that tarball with provenance. A version with a hyphen goes to the dist-tag `next`, any other to `latest`. Until a stable version exists, `latest` then follows the newest pre-release too (`npm dist-tag add`, which npm 12.2 also authorizes with the OIDC token), so an install with no tag gets it; it only moves forward, and once `latest` is a stable version, pre-releases stay on `next`. If npm refuses the move, the release still completes and the run warns with the command to run by hand. A version already on npm is not published twice, and must be the same file, so a re-run is safe. A stable version older than `latest` is refused.
 5. `publish-release` turns the draft into the published release. It runs last on purpose: a failed npm publish leaves a draft, never a published release without its package. If anything after the tag fails, is rejected or is cancelled, `alert` opens the issue "Release vX did not finish".
 
 While `publish` waits for your approval, no other run of this workflow starts, so the release pull request is not updated. GitHub drops an approval after 30 days.
@@ -38,7 +38,7 @@ After the first version (one-time step 6), never run `npm publish`, `gh release 
    ```
 
    Then approve the waiting `publish` job. It sees the same file on npm, does not publish it again, and the GitHub release is published. This one version has no provenance; every later one does.
-7. **Trusted publisher, less than 2 days before the next release** (npm expires a configuration whose first publish does not happen in 2 days; then delete it and create it again). On npmjs.com, package, Settings, Trusted publishing, GitHub Actions: user `smugtoast`, repository `pi-provider-claude`, workflow filename `release.yml`, environment `npm`, allowed action `npm publish`. Or `npm trust github pi-provider-claude --file release.yml --repo smugtoast/pi-provider-claude --env npm --allow-publish`. npm does not check it when you save: a typo shows up only as a failed publish.
+7. **Trusted publisher, less than 2 days before the next release** (npm expires a configuration whose first publish does not happen in 2 days; then delete it and create it again). On npmjs.com, package, Settings, Trusted publishing, GitHub Actions: user `smugtoast`, repository `pi-provider-claude`, workflow filename `release.yml`, environment `npm`, allowed actions `npm publish` and `npm dist-tag` (the second moves `latest` to a release candidate while there is no stable version). `npm trust github pi-provider-claude --file release.yml --repo smugtoast/pi-provider-claude --env npm --allow-publish` sets the first; npm 12.2.3 has no flag for the second, so tick it on the website. npm does not check it when you save: a typo shows up only as a failed publish.
 8. After the first publish from the workflow: package Settings, Publishing access, "Require two-factor authentication and disallow tokens". Trusted publishing keeps working.
 
 ## The first changelog
@@ -73,7 +73,7 @@ Checked with release-please 17.12.1's own release builder on a copy of this hist
 
 ## From 1.0.0-rc.1 to 1.0.0
 
-rc.1 is on npm as `next` and a GitHub pre-release (`pi install npm:pi-provider-claude@next`, or `@1.0.0-rc.1`), and `latest` is not moved by it. When the checks on a Mac and on Windows are done:
+rc.1 is on npm as `next` and a GitHub pre-release (`pi install npm:pi-provider-claude@next`, or `@1.0.0-rc.1`), and `latest` points to rc.1, set by npm at the first publish; from rc.3 on, the release moves `latest` to each candidate until 1.0.0. When the checks on a Mac and on Windows are done:
 
 ```sh
 git switch -c chore/stable origin/main
@@ -119,8 +119,7 @@ The recovery run (`workflow_dispatch` with `tag`) needs the tag to exist and be 
 
 ## Not proven without publishing
 
-- The OIDC publish itself and its provenance, and whether `latest` stays untouched: the first real run is the test.
-- Whether npm gives `latest` to the first version of a package even with `--tag next` (the docs say only that `latest` is set "unless the `--tag` option is used"). If it does, `latest` is rc.1 until 1.0.0 replaces it; the publish job prints the dist-tags and warns.
+- `npm dist-tag add` with the OIDC token (npm 12.2.3 exchanges it for `dist-tag` too, and the trusted publisher allows `npm dist-tag`): the next release candidate is the first real run; if it is refused, the run warns and `latest` is moved by hand.
 - Whether npm accepts the name `pi-provider-claude` (its similarity check ran on no publish).
 - release-please against the live GitHub API (pull request, labels, tag, draft release), and the App's permissions: taken from GitHub's permission table (labels are covered by Pull requests write).
 - A draft release published with `gh release edit` when its tag already exists (`force-tag-creation`) under immutable releases: GitHub's documentation recommends draft, then publish, but it was not tried.
