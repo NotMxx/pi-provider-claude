@@ -2,6 +2,7 @@
 // last answer were answered, and a cache that keeps being written. Pure helpers: they hold no conversation text and give only
 // enumerated words, counts and short hashes, so everything they return may go into the trace as it is.
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { constants } from 'node:os';
 import { toolId, type Message } from './history.ts';
 
@@ -240,4 +241,50 @@ export class CacheWatch {
     for (const old of this.last.keys()) { if (this.last.size <= WATCHED) break; this.last.delete(old); this.streaks.delete(old); }
     return { streak, newProcess: before !== undefined && before.process !== shape.process };
   }
+}
+
+// ---------------------------------------------------------------- phase times of a turn, and a process's memory
+
+/**
+ * How long a turn waits after its message ends for Claude Code's billing report, which follows the message within a
+ * millisecond (2.1.346). A turn that ends with a result stops waiting there; one that calls pi's tools has nothing else
+ * coming (Claude Code waits for pi), so it waits for the answer to a control request it is sent after the message (the
+ * report is written before that answer, 2.1.352), and at most this long if the answer does not come. A response
+ * that shows nothing, or whose calls Claude Code answered itself, is followed by another request or a result, so it is
+ * waited for without this limit (a loaded machine takes longer than it). `/claude-trace` shows it as the bound of the wait.
+ */
+export const BILLING_WAIT_MS = 100;
+
+/** How the wait after a message ended: the control answer came (`answer`), the ceiling was reached (`timeout`), the turn's `result` came (`result`), the next response began (`next`), or the process ended (`exit`). */
+export type BillingEnd = 'answer' | 'timeout' | 'result' | 'next' | 'exit';
+
+/**
+ * Clock marks of a turn (`performance.now()`), taken only while the trace is on: the request written to Claude Code (`sent`), the first
+ * response event (`started`), the first text shown (`firstText`), the end of the response's message (`stopped`, the last one of the turn),
+ * and how long the wait for the billing report took and how it ended (of the same response). Nothing else is read or written on the way.
+ */
+export interface Phases { sent?: number; started?: number; firstText?: number; stopped?: number; billingMs?: number; billingEnd?: BillingEnd }
+
+/**
+ * The phases as the turn's end records them, in whole milliseconds, only those the turn reached: `sendMs` (request written to the
+ * first response event), `firstTextMs` (request written to the first text), `billingMs` and `billingEnd` (the wait after the message), and
+ * `settleMs` (the message's end to `end`, the turn's end: it holds the billing wait, and what is left is the extension's own work).
+ */
+export function phaseTimes(p: Phases, end: number): { sendMs?: number; firstTextMs?: number; billingMs?: number; billingEnd?: BillingEnd; settleMs?: number } {
+  const ms = (from: number | undefined, to: number | undefined) => from !== undefined && to !== undefined ? Math.max(0, Math.round(to - from)) : undefined;
+  const fields = { sendMs: ms(p.sent, p.started), firstTextMs: ms(p.sent, p.firstText), billingMs: p.billingMs === undefined ? undefined : Math.max(0, Math.round(p.billingMs)),
+    billingEnd: p.billingMs === undefined ? undefined : p.billingEnd, settleMs: ms(p.stopped, end) };
+  return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
+}
+
+/**
+ * The resident memory of a process in kilobytes, read from `/proc/<pid>/status` (Linux only; elsewhere there is no cheap way, and
+ * the trace leaves the figure out). It is read when the extension stops a process, never on a turn: a process that has gone has none.
+ */
+export function rssKb(pid: number | undefined, platform: string = process.platform): number | undefined {
+  if (pid === undefined || platform !== 'linux') return undefined;
+  try {
+    const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'));
+    return match ? Number(match[1]) : undefined;
+  } catch { return undefined; }
 }

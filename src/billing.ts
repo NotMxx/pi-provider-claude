@@ -171,23 +171,40 @@ export const classifiedMessage = (original: string) =>
   `Claude Code's own system prompt) or change pi's system prompt. Original error: ${original}`;
 
 /**
- * What the `extraUsage` setting says for a request billed to Extra Usage: go on (with a warning) or throw. Shared by
- * conversation turns and the web tools, so both answer to the same mode and the same session's yes or no.
+ * What the guard decided for a request billed to Extra Usage, for the diagnostic trace: `allowed` (the mode allows it, or the session
+ * accepted it before), `accepted` (the owner said yes now), `declined` (the owner said no, or could not be asked), `blocked`
+ * (strict: the request stopped and the session is blocked). A guard that throws gives its decision to the error as
+ * `extraUsageDecision`; an error with none (the request was aborted while the owner decided) has not decided.
  */
-export async function guardExtraUsage(hooks: ExtraUsageHooks, current: ClaudeSettings, session: string, signal?: AbortSignal, info?: RateLimitInfo, subject: Subject = 'turn'): Promise<void> {
+export type ExtraUsageDecision = 'allowed' | 'accepted' | 'declined' | 'blocked';
+const decided = <E extends Error>(error: E, decision: ExtraUsageDecision): E => Object.assign(error, { extraUsageDecision: decision });
+
+/**
+ * What the `extraUsage` setting says for a request billed to Extra Usage: go on (with a warning) or throw. Shared by
+ * conversation turns and the web tools, so both answer to the same mode and the same session's yes or no. It returns what it
+ * decided when it goes on (`guardExtraUsage` is the same without the answer).
+ */
+export async function decideExtraUsage(hooks: ExtraUsageHooks, current: ClaudeSettings, session: string, signal?: AbortSignal, info?: RateLimitInfo, subject: Subject = 'turn'): Promise<ExtraUsageDecision> {
+  let decision: ExtraUsageDecision = 'allowed';
   if (current.extraUsage === 'strict') {
     blockSession(hooks, session, info);
-    throw new Error(strictMessage(subject));
+    throw decided(new Error(strictMessage(subject)), 'blocked');
   }
   if (current.extraUsage === 'ask' && !hooks.allowed?.has(session)) {
     // Claude Code keeps streaming while the owner decides; its events wait in the queue.
     const yes = await (hooks.ask?.(session, ASK_QUESTION, signal) ?? Promise.resolve(false)).catch(() => false);
     // A turn aborted while the owner decided ends aborted, and a late yes allows nothing.
     signal?.throwIfAborted();
-    if (!yes) { hooks.declined?.add(session); throw new Error(declinedMessage(subject, hooks.interactive?.() ?? true)); }
+    if (!yes) { hooks.declined?.add(session); throw decided(new Error(declinedMessage(subject, hooks.interactive?.() ?? true)), 'declined'); }
     hooks.allowed?.add(session);
+    decision = 'accepted';
   }
   hooks.warn?.(EXTRA_USAGE_WARNING);
+  return decision;
+}
+
+export async function guardExtraUsage(...args: Parameters<typeof decideExtraUsage>): Promise<void> {
+  await decideExtraUsage(...args);
 }
 
 /** Blocks the session after its first request billed to Extra Usage, until the plan window's reset when that is reported and still ahead. */
