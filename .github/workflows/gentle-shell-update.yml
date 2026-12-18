@@ -100,7 +100,7 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm install -g npm@12.1.0 # zizmor: ignore[adhoc-packages] the npm major is pinned to an exact version on purpose
-      - run: npm ci --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund --ignore-scripts
       - id: install
         env:
           GENTLE_SHELL_VERSION: ${{ needs.resolve.outputs.version }}

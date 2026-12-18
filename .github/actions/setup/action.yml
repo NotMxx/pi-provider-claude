@@ -30,5 +30,9 @@ runs:
       env:
         NPM_VERSION: ${{ inputs.npm-version }}
       run: npm install -g "npm@$NPM_VERSION" # zizmor: ignore[adhoc-packages] the npm version is pinned to an exact one by the caller or the default
+    # No install scripts: no dependency needs one, and they are the usual way a compromised package runs its code.
     - shell: bash
-      run: npm ci --no-audit --no-fund
+      run: npm ci --no-audit --no-fund --ignore-scripts
+    # Every installed package carries the registry's signature, and its provenance attestation when it has one.
+    - shell: bash
+      run: npm audit signatures
