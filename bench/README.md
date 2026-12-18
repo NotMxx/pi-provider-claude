@@ -1,6 +1,6 @@
-# Benchmark: this extension and the other pi providers for Claude Code
+# Benchmark: this extension and the best-known pi provider for Claude Code
 
-An offline, repeatable comparison of how pi-provider-claude and its neighbours talk to the Anthropic API when a conversation goes
+An offline, repeatable comparison of how pi-provider-claude and pi-claude-bridge talk to the Anthropic API when a conversation goes
 through Claude Code. Everything runs in a real pi against a scripted API on `127.0.0.1`: no account, no network, no cost.
 
 ```sh
@@ -59,24 +59,16 @@ answered with tool calls, the second carrying a `tool_result`). Any other run is
 |---|---|---|
 | this checkout (pi-provider-claude) | the working tree | `claudeCodeContext` off (default), on |
 | [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) | npm `pi-claude-bridge@0.13.3` | default (`systemPromptPreset` "claude_code": Claude Code's prompt, pi's appended); `systemPromptPreset: false` |
-| [pi-claude-subscription](https://github.com/JanWosnitza/pi-claude-subscription) | npm `pi-claude-subscription@0.2.4` | default (`promptMode` "claude"); `promptMode: "pi"` |
-| [pi-doppelclaude](https://github.com/thurstonsand/pi-doppelclaude) | npm `pi-doppelclaude@0.15.2` | default (`systemPromptMode` "pi"); `systemPromptMode: "append"` |
 | [earendil-works/pi-claude-code](https://github.com/earendil-works/pi-claude-code) | git commit `d5b5e04c314d` (`npm ci`) | not measured (below) |
 
 - *Nearest context setting*: ours is `claudeCodeContext`, which keeps Claude Code's own system prompt
-  and adds pi's, or replaces it with pi's. pi-claude-bridge's `systemPromptPreset` and pi-doppelclaude's `systemPromptMode` do the same
-  switch (bridge default and doppelclaude "append" keep Claude Code's prompt; bridge `false` and doppelclaude "pi" do not). pi-claude-subscription
-  has no such switch: its `promptMode` chooses between a prompt it wrote for Claude and pi's default one, so it is the nearest, not an equal.
-- pi-claude-subscription: the npm package is by Jarno Keskikangas (`jkeskikangas/pi-claude-subscription`); the JanWosnitza repository is a fork whose
-  `main` (checked 2026-12-16) is the same commit as the npm release's `gitHead`, `7a50335d6edf`. The npm release is what runs.
-- pi-doppelclaude will not start without the user's own system-prompt wording (its README, "Read this part"). The run uses a neutral text written for
-  the benchmark (`projects.ts`, `DOPPEL_REPLACEMENTS`); it replaces three sentences of pi's prompt and is about the same size.
+  and adds pi's, or replaces it with pi's. pi-claude-bridge's `systemPromptPreset` does the same
+  switch (the default keeps Claude Code's prompt; `false` does not).
 - Every project is installed with `npm install --ignore-scripts` (or `npm ci --ignore-scripts` for a git commit) into **its own new folder under the OS
   temp folder**, and its exact version, `gitHead`, lockfile integrity and Agent SDK version are written in the JSON. pi itself is 1.10.0, installed the same way.
-- **One Claude Code binary for all**: the pinned 2.1.348 that this extension downloads and verifies (`src/binary.ts`). Each project is pointed at it with
-  the setting it documents (`pathToClaudeCodeExecutable` in pi-claude-bridge's and pi-doppelclaude's settings, `PI_CLAUDE_SDK_CLAUDE_PATH` for
-  pi-claude-subscription), and ours finds it in its own data folder. It is a small script that logs the start, points `ANTHROPIC_BASE_URL` at the scripted API
-  and runs the real binary. The three Agent-SDK projects carry their own copy of Claude Code in the SDK; it is not used.
+- **One Claude Code binary for all**: the pinned 2.1.348 that this extension downloads and verifies (`src/binary.ts`). pi-claude-bridge is pointed at it with
+  the setting it documents (`pathToClaudeCodeExecutable` in its settings), and ours finds it in its own data folder. It is a small script that logs the start, points `ANTHROPIC_BASE_URL` at the scripted API
+  and runs the real binary. pi-claude-bridge carries its own copy of Claude Code in the Agent SDK; it is not used.
 - Every project is loaded the same way, `pi -ne -e <entry file of the package>` (no other extension, no pi built-ins), not through `pi install`, so that the
   install needs no network at run time. Nothing else of pi differs between projects.
 
@@ -88,10 +80,8 @@ answered with tool calls, the second carrying a `tool_result`). Any other run is
   reach the scripted API (the relay fails with `getaddrinfo EAI_AGAIN api.anthropic.com`). With the redirect that every other project gets, the request
   does reach the scripted API but bypasses the relay, and the project then rejects the answer ("final response differs from its incremental stream"): that
   would not be a measurement of the project. This is a limit of an offline benchmark, not a verdict on the project.
-- **Not tried**: ExaDev/pi-claude-agent-sdk, chrisseto/pi-claude-code, markdlabrecque/pi-claude-subscription, zottiben/pi-claude-subscription and
-  5omeOtherGuy/pi-claude-subscription (not looked at: time, not a finding). pi-pod's `pi-claude-agent-sdk@0.12.1` was read but not run: its README says it
-  signs in with pi's own Anthropic login (`/login`), not Claude Code's, which would need a made-up pi credential and a refresh that must never leave the machine.
-  Projects that only handle sign-in (`pi-anthropic-auth`, `pi-anthropic-oauth`) and OpenCode plugins do the same job in another host and are outside this scenario.
+- **Not included**: only the two best-known projects are compared with this one: pi-claude-bridge (npm, 320,676 downloads in the last month and 909 GitHub stars on 2026-12-17) and
+  earendil-works/pi-claude-code (492 stars on the same date, git only, by pi's authors). Other projects are not measured, which says nothing about them.
 
 ## Isolation: third-party code runs here
 
@@ -109,8 +99,7 @@ The projects are other people's code. They run with:
 ## Reproduce and check
 
 Needs Node ≥ 22.19, npm, git, bubblewrap (`bwrap`; Linux) and a network for the install step only. `npm run bench` takes about ten minutes.
-The install folders are removed at the end unless `BENCH_KEEP=1`. `BENCH_REPEATS` (a positive whole number), `BENCH_SIZES` (`short,long`), `BENCH_ONLY` (project ids: `ours`, `pi-claude-bridge`, `pi-claude-subscription`, `pi-doppelclaude`,
-`pi-claude-code`) and `BENCH_UNSANDBOXED=1` change the run. A repeat count or a size that is not valid stops the run before anything is installed, with one line on stderr and exit code 1. The JSON holds, per run and per request, the bytes, the prefix and share, where a prefix ends, the times and
+The install folders are removed at the end unless `BENCH_KEEP=1`. `BENCH_REPEATS` (a positive whole number), `BENCH_SIZES` (`short,long`), `BENCH_ONLY` (project ids: `ours`, `pi-claude-bridge`, `pi-claude-code`) and `BENCH_UNSANDBOXED=1` change the run. A repeat count or a size that is not valid stops the run before anything is installed, with one line on stderr and exit code 1. The JSON holds, per run and per request, the bytes, the prefix and share, where a prefix ends, the times and
 the `claude` starts, so the tables can be recomputed: `node bench/report.ts bench/results/<date>.json`. It holds no absolute path (the runner refuses to write one).
 
 | File | What |
@@ -127,30 +116,9 @@ the `claude` starts, so the tables can be recomputed: `node bench/report.ts benc
 | `pi-rpc.ts` | a small client for pi's RPC mode |
 | `report.ts` | JSON to tables |
 
-## What the 2026-12-16 run showed
+## Results
 
-Tables: [`results/2026-12-16.md`](results/2026-12-16.md). Short conversation unless said; medians of 5 runs; the sizes did not vary.
-
-- **After the restart, ours, pi-claude-bridge and pi-claude-subscription send a request that starts with the whole one before it** (97% of it, or 95% in
-  the long conversation). pi-doppelclaude rewrites Claude Code's record of the conversation from the tool results on (they come back as a string instead
-  of a list of blocks): 83.8% repeated in the short conversation, **10.0% in the long one**. A rewrite is a place where a real cache read would stop.
-- **Request 2 never extends request 1 whole, for any project** (it repeats 73–85%, or 10–16% in the long conversation, where the tool results are the new part).
-  The cause is in Claude Code 2.1.348, the same binary for all: its environment note, sent as a list of blocks the first time, is a string from the next request on.
-- **Where ours is larger.** The first request is the largest of its group, with Claude Code's context off (8,463 B against 7,422–8,255) and on (13,740 B against 12,012–12,845).
-  Of that, 920 B are the two web tools (`claude_web_search`, `claude_web_fetch`: 6 tools, 3,683 B, against 4–5 tools, 2,801–3,006 B; on by default, `src/settings.ts:16`, `:63`,
-  registered in `src/extension.ts:100`); the rest is a system prompt 200–800 B longer than the others'. The same part of ours is smaller in one respect: its first message
-  is 665 B shorter than the others' (1,195 B against 1,860 B; 1,882 B with the context on) because the reminder that holds the account email is not sent when the context is off
-  (`src/privacy.ts`, `src/provider/claude-process.ts:176`).
-- **Where ours is slower.** From the answer with the tool calls to the request with their results: 176–190 ms, against 56–90 ms in the others, about the 100 ms that a tool call waits
-  for Claude Code's billing report before it is handed to pi (`BILLING_WAIT_MS`, `src/provider/provider.ts:239`, used at `:919`). Not isolated by removing the wait. The follow-up prompt,
-  on the other side, is fast with ours (27–34 ms, the warm process; pi-claude-subscription 14–16 ms, pi-doppelclaude 17–24 ms) and slow with pi-claude-bridge (174–230 ms), which starts a new
-  `claude` for it.
-- **Processes.** Ours starts 2 conversation processes (one per pi start) and **6 `claude --version` probes**, 3 for each pi start; the others start no probe. Two of the three
-  run at the same moment at session start (1921 and 1926 ms after pi starts, in a one-off check): the version cache keeps an answer only after a probe finished
-  (`src/binary.ts:128`–`139`) while `src/extension.ts:146` and `:257` both ask. A third runs before the first conversation process; I did not find its caller.
-  pi-claude-subscription starts 2 processes; pi-claude-bridge 3 (the follow-up resumes in a new one); pi-doppelclaude 3 (the first, `--no-session-persistence`, is its model-catalog probe).
-- **Auxiliary requests: none, for every project** (0 titles, quota checks or other API paths). Whether that is because the setup turns Claude Code's non-essential traffic off (ours does, `SWITCHES` in `src/env.ts`) or because this scenario does not trigger it was not separated.
-- **Not distinguishable:** the first prompt (184–233 ms for all) and the prompt after a restart (ours 196–203 ms, the others 196–366 ms with wider spreads); pi's own start (ours 1.9 s; 1.5–3.0 s across projects).
+The tables are in [`results/`](results/), one Markdown report and one JSON file per run. This README holds no result numbers: they are quoted from there, with the date of the run.
 
 ## Limits
 
