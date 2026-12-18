@@ -8,6 +8,7 @@ import { CLAUDE_CODE_VERSION } from '../../src/env.ts';
 import { fakeClaudeSource, fakePackage, tar } from '../fixtures/tarball.ts';
 import { gzipSync } from 'node:zlib';
 import { scratch, stubFetch, pinned, refuses, DAY, OLD, NEW, clock, place, markUsed } from '../fixtures/binary-store.ts';
+import { escapeRegExp } from '../fixtures/regexp.ts';
 
 
 const URL_X64 = `https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${CLAUDE_CODE_VERSION}.tgz`;
@@ -78,7 +79,7 @@ test('ensureBinary refuses bytes that do not match the pin, naming both hashes',
   const pkg = fakePackage();
   const { fetch } = stubFetch(pkg.tgz);
   const expected = PINNED['linux-x64']!.integrity;
-  const message = new RegExp(`expected ${expected.replace(/[+/]/g, '\\$&')}.*got ${pkg.integrity.replace(/[+/]/g, '\\$&')}`);
+  const message = new RegExp(`expected ${escapeRegExp(expected)}.*got ${escapeRegExp(pkg.integrity)}`);
   await refuses(paths, { fetch, platform: 'linux-x64' }, message);
 });
 

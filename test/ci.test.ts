@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { GPG, gpgSkip } from './fixtures/platform.ts';
+import { escapeRegExp } from './fixtures/regexp.ts';
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 const ci = read('.github/workflows/ci.yml');
@@ -146,7 +147,7 @@ test('Dependabot keeps the pins of the composite action current too, and leaves 
   assert.deepEqual(actions, ['setup']);
   assert.match(dependabot, /package-ecosystem: github-actions\n(?:.*\n)*?    directories:\n      - \/\n      - \/\.github\/actions\/\*\n/);
   const npm = dependabot.slice(dependabot.indexOf('package-ecosystem: npm'));
-  for (const pinned of ["'@earendil-works/*'", 'typebox']) assert.match(npm, new RegExp(`dependency-name: ${pinned.replace(/[*/]/g, '\\$&')}\\n`), `${pinned} is moved by pi-update.yml`);
+  for (const pinned of ["'@earendil-works/*'", 'typebox']) assert.match(npm, new RegExp(`dependency-name: ${escapeRegExp(pinned)}\\n`), `${pinned} is moved by pi-update.yml`);
   assert.match(npm, /dependency-name: '\*'\n\s+update-types: \['version-update:semver-major'\]/);
 });
 
