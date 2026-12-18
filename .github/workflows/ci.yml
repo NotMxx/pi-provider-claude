@@ -46,6 +46,38 @@ jobs:
         shell: bash
         run: npm test | node test/fixtures/require-tests.mjs
 
+  # Report only, not a required check: the line, branch and function coverage of every file and the 15 slowest tests, in the
+  # run's summary. The suite runs once more for it, on one Linux runner, through require-tests like the test job.
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup # zizmor: ignore[self-repository] actionlint 1.7.12 does not accept the $/ form yet; the checkout step is kept in every job
+      - shell: bash
+        run: |
+          node --test --test-timeout=120000 --experimental-test-coverage \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination="$RUNNER_TEMP/junit.xml" \
+            "test/**/*.test.ts" | tee "$RUNNER_TEMP/spec.txt" | node test/fixtures/require-tests.mjs
+      - if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          {
+            echo '## Coverage'
+            echo '```text'
+            sed -n '/start of coverage report/,/end of coverage report/p' "$RUNNER_TEMP/spec.txt" | sed 's/^ℹ //'
+            echo '```'
+            # sed reads all of sort's output: with head, sort gets SIGPIPE and pipefail fails the step.
+            echo '## The 15 slowest tests (seconds)'
+            echo '```text'
+            grep -o '<testcase name="[^"]*" time="[^"]*"' "$RUNNER_TEMP/junit.xml" \
+              | sed -E 's/<testcase name="(.*)" time="(.*)"/\2\t\1/' | sort -rn | sed -n '1,15p'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # The same typecheck and tests on Node 22.19.0, the floor of `engines` in package.json (every other job runs Node 24). It keeps
   # the npm that ships with that Node: npm 12 needs Node 22.22.2 or later.
   node-floor:

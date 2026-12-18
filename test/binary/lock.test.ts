@@ -275,7 +275,8 @@ test('lock: a holder that heartbeats is not taken over by a waiter, however long
   const hold = async () => { most = Math.max(most, ++inside); await sleep(600); inside--; };
   await Promise.all([
     lib.withBinaryLock(paths, hold, seams),
-    sleep(50).then(() => lib.withBinaryLock(paths, hold, { ...seams, lockWaitMs: 5_000 })),
+    // The second starts once the first holds the lock, whatever the machine's speed.
+    until(() => inside > 0, 'the first holder to be inside').then(() => lib.withBinaryLock(paths, hold, { ...seams, lockWaitMs: 5_000 })),
   ]);
   assert.equal(most, 1);
 });

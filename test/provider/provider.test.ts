@@ -692,17 +692,23 @@ test('an idle process is stopped after idleMs; one awaiting a tool result is kep
   } finally { await env.service.close(); }
 });
 
-/** Runs a warm process through `minutes` of fake time, in one-minute steps, and says whether it is still running after each. */
-async function aliveAfter(env: Env, pid: number, minutes: number[]) {
-  const alive: boolean[] = [];
+/**
+ * Runs a warm process through fake time and checks it at each step: `[minute, alive]`. A process that must be closed is
+ * waited for until it exits (the real process exits on its own clock, which a slow machine stretches); one that must stay
+ * is checked after 400 ms in which it had the chance to exit.
+ */
+async function expectAlive(pid: number, steps: [number, boolean][]) {
   let at = 0;
-  for (const m of minutes) {
+  for (const [m, alive] of steps) {
     mock.timers.tick((m - at) * 60_000);
     at = m;
-    await new Promise((r) => setTimeout(r, 400)); // the real process exits on its own clock
-    try { process.kill(pid, 0); alive.push(true); } catch { alive.push(false); }
+    if (alive) {
+      await new Promise((r) => setTimeout(r, 400));
+      assert.ok(isAlive(pid), `the warm process is still running at ${m} minutes`);
+    } else {
+      await until(() => !isAlive(pid), `the warm process to be closed at ${m} minutes`);
+    }
   }
-  return alive;
 }
 
 test('a warm process is kept 55 minutes by default, inside the 1-hour cache lifetime, and closed after it', async () => {
@@ -711,7 +717,7 @@ test('a warm process is kept 55 minutes by default, inside the 1-hour cache life
   try {
     await step(env, [user('hello')]);
     const pid = env.log().find((l) => l.kind === 'spawn').pid;
-    assert.deepEqual(await aliveAfter(env, pid, [10, 54, 56]), [true, true, false], 'alive at 10 and 54 minutes, closed by 56');
+    await expectAlive(pid, [[10, true], [54, true], [56, false]]);
   } finally { mock.timers.reset(); await env.service.close(); }
 });
 
@@ -721,7 +727,7 @@ test('an explicit idleMs still decides when a warm process is closed', async () 
   try {
     await step(env, [user('hello')]);
     const pid = env.log().find((l) => l.kind === 'spawn').pid;
-    assert.deepEqual(await aliveAfter(env, pid, [4, 6]), [true, false]);
+    await expectAlive(pid, [[4, true], [6, false]]);
   } finally { mock.timers.reset(); await env.service.close(); }
 });
 
